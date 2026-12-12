@@ -1,4 +1,5 @@
 mod job;
+mod native_probe;
 mod resources;
 use resources::BootResources;
 
@@ -287,6 +288,10 @@ fn run() -> Result<(), String> {
                 env::consts::ARCH
             );
             probe()
+        }
+        Some("native-probe") if args.len() == 1 => native_probe::run(false),
+        Some("native-probe") if args.len() == 2 && args[1] == "--batched" => {
+            native_probe::run(true)
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
         Some("boot-test") if args.len() >= 4 => {

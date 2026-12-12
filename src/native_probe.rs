@@ -1,0 +1,244 @@
+//! Isolated diagnostic for ARM64 WHP execution and synthetic MMIO.
+//! Only executes internally generated instructions, never external guest code.
+use super::{
+    GicParameters, Partition, WHvCreatePartition, WHvCreateVirtualProcessor,
+    WHvSetPartitionProperty, WHvSetupPartition, check,
+};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+type Handle = *mut c_void;
+const BASE: u64 = 0x40200000;
+const MMIO: u64 = 0x09000000;
+const SIZE: usize = 65536;
+const X0: u32 = 0x20000;
+const PC: u32 = 0x20022;
+const PSTATE: u32 = 0x20023;
+const ACTIVITY: u32 = 4;
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct Value {
+    low: u64,
+    high: u64,
+}
+#[repr(C, align(16))]
+struct ExitContext([u8; 272]);
+#[link(name = "WinHvPlatform")]
+unsafe extern "system" {
+    fn WHvMapGpaRange(p: Handle, address: *mut c_void, gpa: u64, size: u64, flags: u32) -> i32;
+    fn WHvRunVirtualProcessor(p: Handle, vp: u32, context: *mut c_void, size: u32) -> i32;
+    fn WHvCancelRunVirtualProcessor(p: Handle, vp: u32, flags: u32) -> i32;
+    fn WHvSetVirtualProcessorRegisters(
+        p: Handle,
+        vp: u32,
+        names: *const u32,
+        count: u32,
+        values: *const Value,
+    ) -> i32;
+    fn WHvGetVirtualProcessorRegisters(
+        p: Handle,
+        vp: u32,
+        names: *const u32,
+        count: u32,
+        values: *mut Value,
+    ) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(
+        address: *mut c_void,
+        size: usize,
+        allocation: u32,
+        protect: u32,
+    ) -> *mut c_void;
+    fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+}
+struct Memory(Handle);
+impl Drop for Memory {
+    fn drop(&mut self) {
+        unsafe {
+            VirtualFree(self.0, 0, 0x8000);
+        }
+    }
+}
+fn set(p: Handle, names: &[u32], values: &[u64]) -> Result<(), String> {
+    assert_eq!(names.len(), values.len());
+    let v: Vec<Value> = values.iter().map(|&low| Value { low, high: 0 }).collect();
+    check(
+        unsafe {
+            WHvSetVirtualProcessorRegisters(p, 0, names.as_ptr(), names.len() as u32, v.as_ptr())
+        },
+        "set VP registers",
+    )
+}
+fn get(p: Handle, names: &[u32]) -> Result<Vec<Value>, String> {
+    let mut v = vec![Value::default(); names.len()];
+    check(
+        unsafe {
+            WHvGetVirtualProcessorRegisters(
+                p,
+                0,
+                names.as_ptr(),
+                names.len() as u32,
+                v.as_mut_ptr(),
+            )
+        },
+        "get VP registers",
+    )?;
+    Ok(v)
+}
+fn word(b: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
+}
+
+pub fn run(batched: bool) -> Result<(), String> {
+    let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
+    if ram.0.is_null() {
+        return Err("Guest allocation failed".into());
+    }
+    // Partition drops before its mapped memory allocation.
+    let mut p = Partition(ptr::null_mut());
+    check(unsafe { WHvCreatePartition(&mut p.0) }, "create partition")?;
+    let count = 1u32;
+    let gic = GicParameters {
+        mode: 1,
+        reserved: 0,
+        distributor: 0x08000000,
+        its_translator: 0x08080000,
+        reserved2: 0,
+        lpi_bits: 0,
+        timer_ppi: 27,
+        pmu_ppi: 23,
+        reserved3: [0; 6],
+    };
+    check(
+        unsafe { WHvSetPartitionProperty(p.0, 0x1fff, (&count as *const u32).cast(), 4) },
+        "set processor count",
+    )?;
+    check(
+        unsafe { WHvSetPartitionProperty(p.0, 0x1012, (&gic as *const GicParameters).cast(), 64) },
+        "set GIC",
+    )?;
+    check(unsafe { WHvSetupPartition(p.0) }, "setup partition")?;
+    check(unsafe { WHvCreateVirtualProcessor(p.0, 0, 0) }, "create VP")?;
+    // x0=synthetic device address, x3=loop count. Read two registers,
+    // accumulate iterations, then write a completion marker to the device.
+    let code: [u32; 7] = [
+        0xb9401804, 0xb9403005, 0x910006f7, 0xf1000463, 0x54ffff81, 0xb9000001, 0x14000000,
+    ];
+    unsafe {
+        ptr::copy_nonoverlapping(code.as_ptr().cast::<u8>(), ram.0.cast(), code.len() * 4);
+    }
+    check(
+        unsafe { WHvMapGpaRange(p.0, ram.0, BASE, SIZE as u64, 5) },
+        "map read/execute guest code",
+    )?;
+    let original_sctlr = get(p.0, &[0x40002])?[0].low;
+    set(
+        p.0,
+        &[PC, PSTATE, X0, X0 + 1, X0 + 3, X0 + 23, 0x40002, ACTIVITY],
+        &[
+            BASE,
+            0x3c5,
+            MMIO,
+            0x4d4f5250,
+            4096,
+            0,
+            original_sctlr & !1,
+            0,
+        ],
+    )?;
+    let handle = p.0 as usize;
+    let (done_tx, done_rx) = mpsc::channel();
+    // The watchdog is joined before partition deletion, even on an error.
+    let watchdog = std::thread::spawn(move || {
+        if done_rx.recv_timeout(Duration::from_secs(12)).is_err() {
+            unsafe {
+                WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+            }
+        }
+    });
+    let result = (|| {
+        let start = Instant::now();
+        let mut reads = 0u64;
+        let mut activity_nonzero = 0u64;
+        for _ in 0..8200 {
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err("Guest execution deadline exceeded".into());
+            }
+            let mut context = ExitContext([0; 272]);
+            check(
+                unsafe {
+                    WHvRunVirtualProcessor(p.0, 0, (&mut context as *mut ExitContext).cast(), 272)
+                },
+                "run VP",
+            )?;
+            let b = &context.0;
+            let reason = u32::from_le_bytes(b[..4].try_into().unwrap());
+            if !matches!(reason, 0x80000000 | 0x80000001) {
+                return Err(format!("Unexpected exit {reason:#x}"));
+            }
+            // SDK: 16-byte exit prefix, then 64-byte ARM64 memory context.
+            let pc = word(b, 24);
+            let gpa = word(b, 64);
+            let syndrome = word(b, 72);
+            if !(BASE..BASE + 28).contains(&pc)
+                || syndrome >> 26 & 0x3f != 0x24
+                || syndrome & (1 << 24) == 0
+            {
+                return Err(format!(
+                    "Unexpected MMIO context pc={pc:#x} gpa={gpa:#x} syndrome={syndrome:#x}"
+                ));
+            }
+            let activity = get(p.0, &[ACTIVITY])?[0].low;
+            if activity != 0 {
+                activity_nonzero += 1;
+            }
+            if syndrome & (1 << 6) != 0 {
+                if gpa != MMIO || pc != BASE + 20 {
+                    return Err("Unexpected guest write".into());
+                }
+                let v = get(p.0, &[X0 + 1, X0 + 23])?;
+                if v[0].low != 0x4d4f5250 || v[1].low != 4096 || reads != 8192 {
+                    return Err("Guest completion mismatch".into());
+                }
+                println!(
+                    "PASS: {reads} MMIO reads, {} ms, activity_nonzero={activity_nonzero}, batched={batched}",
+                    start.elapsed().as_millis()
+                );
+                return Ok(());
+            }
+            let reg = ((syndrome >> 16) & 31) as u32;
+            if !matches!((gpa, reg), (0x09000018, 4) | (0x09000030, 5)) {
+                return Err(format!("Unexpected guest read {gpa:#x}, register {reg}"));
+            }
+            let val = if gpa == MMIO + 0x18 { 0x90 } else { 0xf01 };
+            if batched {
+                set(p.0, &[X0 + reg, PC], &[val, pc + 4])?;
+            } else {
+                set(p.0, &[X0 + reg], &[val])?;
+                set(p.0, &[PC], &[pc + 4])?;
+            }
+            reads += 1;
+        }
+        Err("Maximum exit count exceeded".into())
+    })();
+    let _ = done_tx.send(());
+    let _ = watchdog.join();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sdk_layouts() {
+        assert_eq!(std::mem::size_of::<Value>(), 16);
+        assert_eq!(std::mem::align_of::<Value>(), 16);
+        assert_eq!(std::mem::size_of::<ExitContext>(), 272);
+    }
+}
