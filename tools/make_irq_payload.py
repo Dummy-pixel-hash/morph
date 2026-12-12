@@ -122,9 +122,11 @@ if '--poll' in sys.argv:
     if '--mask-mmio' in sys.argv:
         emit(0xd50342df)  # msr daifset,#2: mask IRQ around MMIO
     load(14, 12 if '--poll-ram' in sys.argv else 0, 0x18)  # RAM or UARTFR
-    emit(0xd5033dbf)  # dmb ld
+    if '--no-barriers' not in sys.argv:
+        emit(0xd5033dbf)  # dmb ld
     load(14, 12 if '--poll-ram' in sys.argv else 0, 0x30)  # RAM or UARTCR
-    emit(0xd5033dbf)
+    if '--no-barriers' not in sys.argv:
+        emit(0xd5033dbf)
     if '--mask-mmio' in sys.argv:
         emit(0xd50342ff)  # msr daifclr,#2
         isb()
