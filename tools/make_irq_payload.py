@@ -101,7 +101,9 @@ isb()
 uart('G\nW\n')
 # Program virtual timer to expire after 1/16 second.
 mrs(3, 3, 14, 0, 0, 6)  # CNTFRQ_EL0
-emit(0xd346fcc6 if '--slow-period' in sys.argv else (0xd34afcc6 if '--stress' in sys.argv else 0xd344fcc6))  # counter frequency / 1024 or / 16
+emit(0xd344fcc6 if '--very-slow-period' in sys.argv else (0xd346fcc6 if '--slow-period' in sys.argv else (0xd34afcc6 if '--stress' in sys.argv else 0xd344fcc6)))
+mrs(3, 3, 14, 0, 0, 26)  # Record architectural counter frequency
+mrs(3, 3, 14, 0, 2, 24)  # Record starting counter  # counter frequency / 1024 or / 16
 if '--absolute' in sys.argv:
     mrs(3, 3, 14, 0, 2, 17)  # CNTVCT_EL0
     emit(0x8b060231)  # add x17,x17,x6
@@ -117,21 +119,30 @@ emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
 label('wait')
 emit(0x91000610)  # add x16,x16,#1
 if '--poll' in sys.argv:
+    if '--mask-mmio' in sys.argv:
+        emit(0xd50342df)  # msr daifset,#2: mask IRQ around MMIO
     load(14, 0, 0x18)  # UARTFR
     emit(0xd5033dbf)  # dmb ld
     load(14, 0, 0x30)  # UARTCR
     emit(0xd5033dbf)
+    if '--mask-mmio' in sys.argv:
+        emit(0xd50342ff)  # msr daifclr,#2
+        isb()
 elif '--spin' not in sys.argv:
     emit(0xd503207f)  # wfi
 branch('wait')
 label('irq')
+mrs(3, 0, 4, 0, 1, 28)  # ELR_EL1: interrupted instruction address
+branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
+emit(0xaa1c03fb)  # mov x27,x28: first interrupt return address
+label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
 emit(0x71006cff)  # cmp w7,#27
 branch('fail', 0x54000001, 19, 5)  # b.ne
 if '--early-eoi' in sys.argv:
     msr(3, 0, 12, 12, 1, 7)  # EDK2-style early EOI
     isb()
-if '--stress' in sys.argv:
+if '--stress' in sys.argv and '--no-callback' not in sys.argv:
     mov(15, 1 if '--light' in sys.argv else 64)
     label('callback')
     load(14, 0, 0x18)
@@ -164,6 +175,7 @@ if '--periodic' in sys.argv:
     isb()
     emit(0xd69f03e0)  # eret
 label('done')
+mrs(3, 3, 14, 0, 2, 25)  # Record final counter
 uart('PASS\n')
 branch('idle')
 label('fail')
@@ -189,3 +201,4 @@ if __name__ == '__main__':
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(struct.pack('<' + 'I'*len(words), *words))
     print(f'Generated {len(words)*4} bytes: {output}')
+    print('Labels:', {name: hex(0x40200000 + offset*4) for name, offset in labels.items()})

@@ -61,3 +61,11 @@ Serial input injection, disabling the serial backend, direct BIOS loading and a 
 Repeated virtual timer interrupts passed with both early and late EOI, including UART-heavy callbacks. In the quiet, light-callback absolute-timer workload, the WHPX foreground UART loop completed one iteration versus approximately 3.6 million under TCG; replacing foreground MMIO with a pure CPU loop allowed approximately 867,000 WHPX iterations. This demonstrates starvation in this synthetic workload, not definitive causation of the firmware stall.
 
 A fixed 4,096-iteration benchmark (`tools/make_mmio_benchmark.py`) measured two UART register reads per iteration with load barriers, using the guest architectural counter. TCG took 1.089 ms and WHPX took 297.634 ms. The corresponding RAM workload took 0.087 ms and 1.250 ms respectively. These single-run measurements are preliminary; guest counter timing and host scheduling require further validation. No host security mitigations were disabled.
+
+### Further interrupt isolation
+
+Debian EDK2 2022.11 and 2025.02 firmware images reached their shell under TCG but did not reach it within 100–120 seconds under WHPX. The 2025 release stopped partway through the same console escape sequence as the bundled firmware. These older releases are diagnostic controls, not production firmware recommendations.
+
+With interrupt-handler serial output removed, relative and absolute timer rearming both exhibited severe foreground MMIO starvation. At a 62.5 ms timer interval, the no-callback workload delivered 64 interrupts in approximately four guest seconds, but completed only 32 foreground iterations under WHPX. Explicitly masking IRQs around the two MMIO reads increased this to 64, without resolving starvation. One separate early-EOI trial timed out without delivering its first interrupt; reproducibility requires further investigation.
+
+The fixed MMIO benchmark with CPU exceptions masked completed 4096 iterations under WHPX in 295–301 ms, regardless of whether the virtual timer was off, masked or pending. This distinguishes pending timer state alone from the interaction with actual interrupt delivery and guest execution. The root cause remains unresolved.

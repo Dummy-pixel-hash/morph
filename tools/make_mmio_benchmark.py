@@ -10,6 +10,7 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('output', type=pathlib.Path)
 p.add_argument('--mode', choices=['ram','uart','spin'], required=True)
 p.add_argument('--count', type=int, default=4096)
+p.add_argument('--timer', choices=['off','masked','pending'], default='off')
 a = p.parse_args()
 assert 1 <= a.count <= 65535
 words = []
@@ -30,6 +31,13 @@ mov(2,0x40100000 if a.mode=='ram' else 0x09000000)
 mov(3,a.count)
 mov(23,0)
 uart('START\n')
+if a.timer != 'off':
+    emit(0xd5034fdf)  # Keep CPU exceptions masked
+    mov(7, 1)
+    emit(0xd51be307)  # CNTV_TVAL_EL0
+    mov(7, 3 if a.timer == 'masked' else 1)
+    emit(0xd51be327)  # CNTV_CTL_EL0
+    emit(0xd5033fdf)
 emit(0xd53be016)  # CNTFRQ_EL0 x22
 emit(0xd5033fdf)  # ISB
 emit(0xd53be054)  # CNTVCT_EL0 x20
