@@ -26,7 +26,8 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
     free = available_mib()
     if free < memory + 768:
         raise RuntimeError(f'Insufficient available host RAM: {free} MiB; require {memory + 768} MiB for this probe')
-    run = root / (accel + '-' + time.strftime('%Y%m%d-%H%M%S'))
+    # Multiple short bare-metal probes may finish within the same second.
+    run = root / (accel + '-' + time.strftime('%Y%m%d-%H%M%S') + f'-{time.time_ns() % 1000000000:09d}')
     run.mkdir(parents=True, exist_ok=False)
     share = qemu.parent / 'share'
     firmware = firmware_override or (share / 'edk2-aarch64-code.fd')
@@ -140,7 +141,13 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                     try:
                         execute('screendump', {'filename': str(run / f'frame-{elapsed:04d}.png'), 'format': 'png'})
                     except RuntimeError as exc:
-                        print('Framebuffer capture:', exc, flush=True)
+                        if 'PNG support' in str(exc):
+                            try:
+                                execute('screendump', {'filename': str(run / f'frame-{elapsed:04d}.ppm'), 'format': 'ppm'})
+                            except RuntimeError as fallback_exc:
+                                print('Framebuffer capture:', fallback_exc, flush=True)
+                        else:
+                            print('Framebuffer capture:', exc, flush=True)
                     next_capture = time.monotonic()+15
                 if payload is not None and serial.exists() and b'PASS\n' in serial.read_bytes():
                     print('Bare-metal payload PASS', flush=True)
