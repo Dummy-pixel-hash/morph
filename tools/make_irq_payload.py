@@ -73,6 +73,7 @@ store(31, 10, 0x14)  # GICR_WAKER: clear ProcessorSleep
 label('wake')
 load(7, 10, 0x14)
 branch('wake', 0x37100007, 14, 5)  # tbnz w7,#2 (ChildrenAsleep)
+external = '--external-irq' in sys.argv
 mov(1, 1 << 27)
 store(1, 11, 0x80)   # GICR_IGROUPR0: timer PPI as group 1
 store(1, 11, 0x180)  # GICR_ICENABLER0
@@ -80,6 +81,20 @@ store(1, 11, 0x280)  # GICR_ICPENDR0
 mov(2, 0x80)
 store(2, 11, 0x41b, byte=True)  # PPI 27 priority
 store(1, 11, 0x100)  # GICR_ISENABLER0
+if external:
+    # SPI 32, group 1, edge triggered, routed to affinity 0.
+    mov(1, 1)
+    store(1, 9, 0x84)
+    store(1, 9, 0x184)
+    store(1, 9, 0x284)
+    mov(2, 0x80)
+    store(2, 9, 0x420, byte=True)
+    mov(2, 2)
+    store(2, 9, 0xc08)
+    mov(2, 0x08006100)
+    store(31, 2)
+    store(31, 2, 4)
+    store(1, 9, 0x104)
 dsb()
 mov(1, 0x13)
 store(1, 9)  # GICD_CTLR: affinity routing and group enable
@@ -110,8 +125,8 @@ if '--absolute' in sys.argv:
     msr(3, 3, 14, 3, 2, 17)  # CNTV_CVAL_EL0
 else:
     msr(3, 3, 14, 3, 0, 6)  # CNTV_TVAL_EL0
-mov(8, 1)
-msr(3, 3, 14, 3, 1, 8)  # CNTV_CTL_EL0: ENABLE, unmasked
+mov(8, 0 if external else 1)
+msr(3, 3, 14, 3, 1, 8)  # Timer stays disabled for external interrupts
 isb()
 mov(13, 0)  # Count delivered interrupts
 mov(16, 0)  # Count foreground loop iterations
@@ -157,7 +172,7 @@ branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0xaa1c03fb)  # mov x27,x28: first interrupt return address
 label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
-emit(0x71006cff)  # cmp w7,#27
+emit(0x710080ff if external else 0x71006cff)  # cmp w7,#32 or #27
 branch('fail', 0x54000001, 19, 5)  # b.ne
 rearm_first = '--rearm-before-eoi' in sys.argv
 if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
@@ -189,7 +204,9 @@ elif '--periodic' in sys.argv:
     emit(0x910005ad)  # add x13,x13,#1
     emit(0xf10101bf if '--stress' in sys.argv else 0xf10021bf)  # cmp x13,#64 or #8
     branch('done', 0x54000000, 19, 5)  # b.eq
-    if '--absolute' in sys.argv:
+    if external:
+        pass
+    elif '--absolute' in sys.argv:
         mrs(3, 3, 14, 0, 2, 18)
         label('catch_up')
         emit(0x8b060231)  # add x17,x17,x6

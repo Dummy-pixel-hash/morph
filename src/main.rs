@@ -302,7 +302,9 @@ fn run() -> Result<(), String> {
             if args.len() == 2
                 && matches!(
                     args[1].to_str(),
-                    Some("--refresh-ctl" | "--refresh-cval" | "--refresh-pstate")
+                    Some(
+                        "--refresh-ctl" | "--refresh-cval" | "--refresh-pstate" | "--external-irq"
+                    )
                 ) =>
         {
             native_probe::run(

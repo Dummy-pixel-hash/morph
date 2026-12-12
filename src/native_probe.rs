@@ -27,8 +27,17 @@ struct Value {
 }
 #[repr(C, align(16))]
 struct ExitContext([u8; 272]);
+#[repr(C)]
+struct InterruptControl {
+    target_partition: u64,
+    control: u64,
+    destination: u64,
+    vector: u32,
+    reserved: u32,
+}
 #[link(name = "WinHvPlatform")]
 unsafe extern "system" {
+    fn WHvRequestInterrupt(p: Handle, control: *const InterruptControl, size: u32) -> i32;
     fn WHvMapGpaRange(p: Handle, address: *mut c_void, gpa: u64, size: u64, flags: u32) -> i32;
     fn WHvRunVirtualProcessor(p: Handle, vp: u32, context: *mut c_void, size: u32) -> i32;
     fn WHvCancelRunVirtualProcessor(p: Handle, vp: u32, flags: u32) -> i32;
@@ -130,7 +139,12 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let code: [u32; 7] = [
         0xb9401804, 0xb9403005, 0x910006f7, 0xf1000463, 0x54ffff81, 0xb9000001, 0x14000000,
     ];
-    let irq_code = include_bytes!("native_irq.bin");
+    let external = refresh == "--external-irq";
+    let irq_code = if external {
+        include_bytes!("native_external_irq.bin")
+    } else {
+        include_bytes!("native_irq.bin")
+    };
     let code_size = if irq { irq_code.len() } else { code.len() * 4 };
     unsafe {
         let source = if irq {
@@ -188,6 +202,44 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         println!("Guest stage-1 MMU enabled");
     }
     let handle = p.0 as usize;
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_ready = ready.clone();
+    let (irq_stop_tx, irq_stop_rx) = mpsc::channel::<()>();
+    let injector = if external {
+        Some(std::thread::spawn(move || -> Result<u32, String> {
+            let start = Instant::now();
+            let mut injected = 0;
+            while start.elapsed() < Duration::from_secs(9) && injected < 64 {
+                match irq_stop_rx.recv_timeout(Duration::from_millis(62)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if !thread_ready.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                let mut control = InterruptControl {
+                    target_partition: 0,
+                    control: 1u64 << 34,
+                    destination: 0,
+                    vector: 32,
+                    reserved: 0,
+                };
+                check(
+                    unsafe { WHvRequestInterrupt(handle as Handle, &control, 32) },
+                    "assert synthetic SPI",
+                )?;
+                control.control = 0;
+                check(
+                    unsafe { WHvRequestInterrupt(handle as Handle, &control, 32) },
+                    "deassert synthetic SPI",
+                )?;
+                injected += 1;
+            }
+            Ok(injected)
+        }))
+    } else {
+        None
+    };
     let (done_tx, done_rx) = mpsc::channel();
     // The watchdog is joined before partition deletion, even on an error.
     let watchdog = std::thread::spawn(move || {
@@ -273,6 +325,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                             return Err("Invalid IRQ serial marker".into());
                         }
                         serial.push(value as u8);
+                        if external && serial.ends_with(b"G\nW\n") {
+                            ready.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if serial.ends_with(b"FAIL\n") {
                             return Err("IRQ payload reported FAIL".into());
                         }
@@ -364,6 +419,14 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         }
         Err("Maximum exit count exceeded".into())
     })();
+    let _ = irq_stop_tx.send(());
+    if let Some(thread) = injector {
+        match thread.join() {
+            Ok(Ok(count)) => println!("Injected interrupts: {count}"),
+            Ok(Err(err)) => eprintln!("Interrupt injector: {err}"),
+            Err(_) => eprintln!("Interrupt injector panicked"),
+        }
+    }
     let _ = done_tx.send(());
     let _ = watchdog.join();
     result
@@ -377,5 +440,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<Value>(), 16);
         assert_eq!(std::mem::align_of::<Value>(), 16);
         assert_eq!(std::mem::size_of::<ExitContext>(), 272);
+        assert_eq!(std::mem::size_of::<InterruptControl>(), 32);
     }
 }
