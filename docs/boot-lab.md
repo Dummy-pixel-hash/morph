@@ -25,3 +25,7 @@ No Windows disk was installed; TPM/Secure Boot support remains to be validated. 
 - The same ISO reached WinPE in TCG. Repeated WHPX PCs during UEFI and the fw_cfg DMA observation support investigation of firmware/MMIO, CPU state or interrupt delivery. None of these is yet proven causal. Missing TPM is a separate installation requirement, not a demonstrated cause of the pre-boot stall.
 
 Next: isolate firmware-only WHPX boot, then add USB controller, ISO and display one at a time. Compare QEMU's documented NEC xHCI to qemu-xhci; retain matching firmware and NVRAM for each run. Capture serial, guest PC and display at bounded intervals. Do not run multiple guests or disable host security mitigations to force progress.
+
+### Firmware-only WHPX follow-up
+
+With QEMU 11.1.94, one vCPU, 2 GiB, ramfb and no USB controller, ISO, network or disk, firmware reported `ArmTrngLib could not be correctly initialized`, followed by EFI image start failures (`Unsupported`, `Not Found`). Three samples five seconds apart showed changing PCs and resident memory of 215–217 MiB. This rules out a complete CPU freeze during that observation window, but does not establish a successful firmware boot or a root cause. The VM was terminated after collecting the samples. Next compare the same minimal machine with TCG and extend the observation window to distinguish slow firmware progress from a permanent stall.
