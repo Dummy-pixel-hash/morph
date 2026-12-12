@@ -124,9 +124,13 @@ if '--poll' in sys.argv:
     load(14, 12 if '--poll-ram' in sys.argv else 0, 0x18)  # RAM or UARTFR
     if '--no-barriers' not in sys.argv:
         emit(0xd5033dbf)  # dmb ld
-    load(14, 12 if '--poll-ram' in sys.argv else 0, 0x30)  # RAM or UARTCR
-    if '--no-barriers' not in sys.argv:
-        emit(0xd5033dbf)
+    if '--single-load' not in sys.argv:
+        load(14, 12 if '--poll-ram' in sys.argv else 0, 0x30)  # RAM or UARTCR
+        if '--no-barriers' not in sys.argv:
+            emit(0xd5033dbf)
+    if '--four-loads' in sys.argv:
+        load(14, 0, 0x18)
+        load(14, 0, 0x30)
     if '--mask-mmio' in sys.argv:
         emit(0xd50342ff)  # msr daifclr,#2
         isb()
