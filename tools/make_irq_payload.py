@@ -117,6 +117,8 @@ mov(13, 0)  # Count delivered interrupts
 mov(16, 0)  # Count foreground loop iterations
 emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
 label('wait')
+if '--one-then-poll' in sys.argv:
+    branch('post_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0x91000610)  # add x16,x16,#1
 if '--poll' in sys.argv:
     if '--mask-mmio' in sys.argv:
@@ -137,6 +139,18 @@ if '--poll' in sys.argv:
 elif '--spin' not in sys.argv:
     emit(0xd503207f)  # wfi
 branch('wait')
+if '--one-then-poll' in sys.argv:
+    label('post_irq')
+    mov(16, 0)
+    mov(19, 4096)
+    mrs(3, 3, 14, 0, 2, 24)
+    label('post_irq_loop')
+    load(14, 0, 0x18)
+    load(14, 0, 0x30)
+    emit(0x91000610)  # add x16,x16,#1
+    emit(0xf1000673)  # subs x19,x19,#1
+    branch('post_irq_loop', 0x54000001, 19, 5)
+    branch('done')
 label('irq')
 mrs(3, 0, 4, 0, 1, 28)  # ELR_EL1: interrupted instruction address
 branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
@@ -145,6 +159,9 @@ label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
 emit(0x71006cff)  # cmp w7,#27
 branch('fail', 0x54000001, 19, 5)  # b.ne
+rearm_first = '--rearm-before-eoi' in sys.argv
+if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
+    raise SystemExit('--rearm-before-eoi requires periodic absolute timer and late EOI')
 if '--early-eoi' in sys.argv:
     msr(3, 0, 12, 12, 1, 7)  # EDK2-style early EOI
     isb()
@@ -157,14 +174,18 @@ if '--stress' in sys.argv and '--no-callback' not in sys.argv:
     emit(0xd5033dbf)
     emit(0xf10005ef)  # subs x15,x15,#1
     branch('callback', 0x54000001, 19, 5)
-msr(3, 3, 14, 3, 1, 31)  # disable virtual timer
-isb()
-if '--early-eoi' not in sys.argv:
+if not rearm_first:
+    msr(3, 3, 14, 3, 1, 31)  # disable virtual timer
+    isb()
+if '--early-eoi' not in sys.argv and not rearm_first:
     msr(3, 0, 12, 12, 1, 7)  # ICC_EOIR1_EL1
     isb()
 if '--quiet-irq' not in sys.argv:
     uart('I\n')
-if '--periodic' in sys.argv:
+if '--one-then-poll' in sys.argv:
+    emit(0x910005ad)  # one interrupt, timer remains disabled
+    emit(0xd69f03e0)  # eret
+elif '--periodic' in sys.argv:
     emit(0x910005ad)  # add x13,x13,#1
     emit(0xf10101bf if '--stress' in sys.argv else 0xf10021bf)  # cmp x13,#64 or #8
     branch('done', 0x54000000, 19, 5)  # b.eq
@@ -177,10 +198,19 @@ if '--periodic' in sys.argv:
         msr(3, 3, 14, 3, 2, 17)
     else:
         msr(3, 3, 14, 3, 0, 6)  # rearm CNTV_TVAL_EL0
-    msr(3, 3, 14, 3, 1, 8)  # enable timer
+    if not rearm_first:
+        msr(3, 3, 14, 3, 1, 8)  # enable timer
     isb()
+    if rearm_first:
+        msr(3, 0, 12, 12, 1, 7)  # acknowledge after programming next deadline
+        isb()
     emit(0xd69f03e0)  # eret
 label('done')
+if rearm_first:
+    msr(3, 3, 14, 3, 1, 31)
+    isb()
+    msr(3, 0, 12, 12, 1, 7)
+    isb()
 mrs(3, 3, 14, 0, 2, 25)  # Record final counter
 uart('PASS\n')
 branch('idle')
