@@ -1,3 +1,6 @@
+mod resources;
+use resources::BootResources;
+
 use std::{
     env,
     ffi::c_void,
@@ -157,7 +160,15 @@ fn pe_machine(reader: &mut (impl Read + Seek)) -> Option<u16> {
 }
 
 // A read-only installer-media smoke test, not an installed Windows VM.
-fn boot_test(qemu: &Path, iso: &Path, dir: &Path, tcg: bool, headless: bool) -> Result<(), String> {
+fn boot_test(
+    qemu: &Path,
+    iso: &Path,
+    dir: &Path,
+    tcg: bool,
+    headless: bool,
+    resources: &BootResources,
+) -> Result<(), String> {
+    resources.admit()?;
     let qemu = fs::canonicalize(qemu).map_err(|e| format!("QEMU: {e}"))?;
     let iso = fs::canonicalize(iso).map_err(|e| format!("ISO: {e}"))?;
     if !iso.is_file() {
@@ -205,11 +216,11 @@ fn boot_test(qemu: &Path, iso: &Path, dir: &Path, tcg: bool, headless: bool) -> 
             },
             "-cpu",
             "max",
-            "-smp",
-            if tcg { "2" } else { "1" },
-            "-m",
-            "2048",
         ])
+        .arg("-smp")
+        .arg(resources.cpus.to_string())
+        .arg("-m")
+        .arg(resources.memory_mib.to_string())
         .arg("-drive")
         .arg(format!(
             "if=pflash,format=raw,readonly=on,file={}",
@@ -246,7 +257,9 @@ fn boot_test(qemu: &Path, iso: &Path, dir: &Path, tcg: bool, headless: bool) -> 
         cmd.args(["-qmp", "stdio"]);
     }
     eprintln!(
-        "MORPH: 2 GiB installer-only smoke test, {} (no disk, no network); press a key at the ISO boot prompt.",
+        "MORPH: {} MiB, {} vCPU(s), installer-only smoke test, {} (no disk, no network); press a key at the ISO boot prompt.",
+        resources.memory_mib,
+        resources.cpus,
         if tcg {
             "TCG diagnostic"
         } else {
@@ -272,23 +285,58 @@ fn run() -> Result<(), String> {
             probe()
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
-        Some("boot-test")
-            if args.len() >= 4
-                && args[4..]
-                    .iter()
-                    .all(|a| a == "--diagnostic-tcg" || a == "--headless") =>
-        {
+        Some("boot-test") if args.len() >= 4 => {
+            let mut tcg = false;
+            let mut headless = false;
+            let mut cpus = None;
+            let mut memory = None;
+            let mut flags = args[4..].iter();
+            while let Some(flag) = flags.next() {
+                match flag.to_str() {
+                    Some("--diagnostic-tcg") if !tcg => tcg = true,
+                    Some("--headless") if !headless => headless = true,
+                    Some("--cpus") if cpus.is_none() => {
+                        cpus = Some(
+                            flags
+                                .next()
+                                .and_then(|s| s.to_str())
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .ok_or("Invalid --cpus value")?,
+                        );
+                    }
+                    Some("--memory-mib") if memory.is_none() => {
+                        memory = Some(
+                            flags
+                                .next()
+                                .and_then(|s| s.to_str())
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .ok_or("Invalid --memory-mib value")?,
+                        );
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unknown or repeated option: {}",
+                            flag.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            let resources = BootResources {
+                cpus: cpus.unwrap_or(if tcg { 2 } else { 1 }),
+                memory_mib: memory.unwrap_or(2048),
+            };
             boot_test(
                 Path::new(&args[1]),
                 Path::new(&args[2]),
                 Path::new(&args[3]),
-                args[4..].iter().any(|a| a == "--diagnostic-tcg"),
-                args[4..].iter().any(|a| a == "--headless"),
+                tcg,
+                headless,
+                &resources,
             )
         }
         None | Some("--help") => {
             println!(
-                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless]"
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N]"
             );
             Ok(())
         }
