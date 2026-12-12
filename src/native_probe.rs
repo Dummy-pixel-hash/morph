@@ -95,7 +95,7 @@ fn word(b: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
 
-pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool) -> Result<(), String> {
+pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Result<(), String> {
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
         return Err("Guest allocation failed".into());
@@ -222,7 +222,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool) -> Result<(), String
         let max_exits = if irq { 300_000 } else { 8200 };
         for _ in 0..max_exits {
             if start.elapsed() > Duration::from_secs(10) {
-                return Err("Guest execution deadline exceeded".into());
+                return Err(format!(
+                    "Guest execution deadline exceeded: reads={reads}, cancellations={cancellations}, serial={:?}",
+                    String::from_utf8_lossy(&serial)
+                ));
             }
             let mut context = ExitContext([0; 272]);
             let entry = Instant::now();
@@ -335,6 +338,23 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool) -> Result<(), String
             } else {
                 set(p.0, &[X0 + reg], &[val])?;
                 set(p.0, &[PC], &[pc + 4])?;
+            }
+            if irq {
+                match refresh {
+                    "--refresh-ctl" => {
+                        let ctl = get(p.0, &[0x5800e])?[0].low;
+                        set(p.0, &[0x5800e], &[ctl & 3])?;
+                    }
+                    "--refresh-cval" => {
+                        let cval = get(p.0, &[0x5800f])?[0].low;
+                        set(p.0, &[0x5800f], &[cval])?;
+                    }
+                    "--refresh-pstate" => {
+                        let state = get(p.0, &[PSTATE])?[0].low;
+                        set(p.0, &[PSTATE], &[state])?;
+                    }
+                    _ => {}
+                }
             }
             reads += 1;
             max_read_us = max_read_us.max(run_us);

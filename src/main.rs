@@ -289,19 +289,38 @@ fn run() -> Result<(), String> {
             );
             probe()
         }
-        Some("native-probe") if args.len() == 1 => native_probe::run(false, false, false, false),
+        Some("native-probe") if args.len() == 1 => {
+            native_probe::run(false, false, false, false, "")
+        }
         Some("native-irq-probe") if args.len() == 2 && args[1] == "--mmu" => {
-            native_probe::run(true, true, true, false)
+            native_probe::run(true, true, true, false, "")
         }
         Some("native-irq-probe") if args.len() == 2 && args[1] == "--kick" => {
-            native_probe::run(true, true, false, true)
+            native_probe::run(true, true, false, true, "")
         }
-        Some("native-irq-probe") if args.len() == 1 => native_probe::run(false, true, false, false),
+        Some("native-irq-probe")
+            if args.len() == 2
+                && matches!(
+                    args[1].to_str(),
+                    Some("--refresh-ctl" | "--refresh-cval" | "--refresh-pstate")
+                ) =>
+        {
+            native_probe::run(
+                true,
+                true,
+                false,
+                false,
+                args[1].to_str().unwrap_or_default(),
+            )
+        }
+        Some("native-irq-probe") if args.len() == 1 => {
+            native_probe::run(false, true, false, false, "")
+        }
         Some("native-irq-probe") if args.len() == 2 && args[1] == "--batched" => {
-            native_probe::run(true, true, false, false)
+            native_probe::run(true, true, false, false, "")
         }
         Some("native-probe") if args.len() == 2 && args[1] == "--batched" => {
-            native_probe::run(true, false, false, false)
+            native_probe::run(true, false, false, false, "")
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
         Some("boot-test") if args.len() >= 4 => {
