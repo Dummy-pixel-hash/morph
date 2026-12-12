@@ -22,7 +22,7 @@ def available_mib():
     return status.avail_phys // (1024 * 1024)
 
 
-def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, iso=None, controller='nec-usb-xhci', capture=False, vars_template=None, bios=False, payload=None, inspect=False, serial_input=False, machine='virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off', cpus=1, serial_disabled=False, firmware_override=None):
+def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, iso=None, controller='nec-usb-xhci', capture=False, vars_template=None, bios=False, payload=None, inspect=False, serial_input=False, machine='virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off', cpus=1, serial_disabled=False, firmware_override=None, boot_key=False):
     free = available_mib()
     if free < memory + 768:
         raise RuntimeError(f'Insufficient available host RAM: {free} MiB; require {memory + 768} MiB for this probe')
@@ -121,6 +121,8 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
             execute('cont')
             end = time.monotonic()+seconds
             next_capture = time.monotonic()+1
+            next_boot_key = time.monotonic()+0.5
+            boot_key_count = 0
             while time.monotonic() < end and proc.poll() is None:
                 free = available_mib()
                 if free < 256:
@@ -136,6 +138,13 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                     print('Sending diagnostic carriage return to guest serial console', flush=True)
                     connection.sendall(b'\r')
                     sent_input = True
+                if boot_key and boot_key_count < 10 and time.monotonic()-start < 25 and time.monotonic() >= next_boot_key:
+                    serial_text = serial.read_bytes() if serial.exists() else b''
+                    if b'BdsDxe: starting Boot' in serial_text and b'failed to start Boot' not in serial_text:
+                        execute('send-key', {'keys': [{'type': 'qcode', 'data': 'ret'}], 'hold-time': 100})
+                        boot_key_count += 1
+                        print('Sent guest boot confirmation key', boot_key_count, flush=True)
+                    next_boot_key = time.monotonic()+0.5
                 if capture and time.monotonic() >= next_capture:
                     elapsed = int(time.monotonic()-start)
                     try:
@@ -152,7 +161,7 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                 if payload is not None and serial.exists() and b'PASS\n' in serial.read_bytes():
                     print('Bare-metal payload PASS', flush=True)
                     break
-                time.sleep(min(1 if capture and time.monotonic()-start < 15 else 5, max(0, end-time.monotonic())))
+                time.sleep(min(0.5 if boot_key and time.monotonic()-start < 25 else (1 if capture and time.monotonic()-start < 15 else 5), max(0, end-time.monotonic())))
             spontaneous_exit = proc.poll()
             if spontaneous_exit is not None:
                 print(f'Guest process exited before probe deadline: {spontaneous_exit} (0x{spontaneous_exit & 0xffffffff:08x})', flush=True)
@@ -202,6 +211,7 @@ if __name__ == '__main__':
     p.add_argument('--no-dma', action='store_true')
     p.add_argument('--serial-only', action='store_true', help='Avoid guest register reads that may perturb acceleration timing')
     p.add_argument('--iso', type=pathlib.Path)
+    p.add_argument('--boot-key', action='store_true', help='Send bounded guest Enter key presses during ISO boot confirmation')
     p.add_argument('--controller', choices=['nec-usb-xhci', 'qemu-xhci'], default='nec-usb-xhci')
     p.add_argument('--capture', action='store_true')
     p.add_argument('--vars-template', type=pathlib.Path)
@@ -224,6 +234,8 @@ if __name__ == '__main__':
         p.error('--payload requires an existing raw image and excludes firmware overrides and ISO')
     if a.capture and not a.ramfb:
         p.error('--capture requires --ramfb')
+    if a.boot_key and (not a.iso or a.serial_disabled):
+        p.error('--boot-key requires ISO and serial logging')
     if a.iso and not a.iso.is_file():
         p.error('ISO does not exist')
     if a.bios and a.vars_template:
@@ -234,4 +246,4 @@ if __name__ == '__main__':
         p.error('ramfb requires fw_cfg DMA; omit --ramfb when testing --no-dma')
     if not 128 <= a.memory <= 4096 or not 5 <= a.seconds <= 600:
         p.error('memory must be 128–4096 MiB, duration 5–600 seconds')
-    probe(a.qemu.resolve(), a.out.resolve(), a.accel, a.seconds, a.memory, a.ramfb, not a.no_dma, a.serial_only, a.iso.resolve() if a.iso else None, a.controller, a.capture, a.vars_template.resolve() if a.vars_template else None, a.bios, a.payload.resolve() if a.payload else None, a.inspect, a.serial_input, a.machine, a.cpus, a.serial_disabled, a.firmware.resolve() if a.firmware else None)
+    probe(a.qemu.resolve(), a.out.resolve(), a.accel, a.seconds, a.memory, a.ramfb, not a.no_dma, a.serial_only, a.iso.resolve() if a.iso else None, a.controller, a.capture, a.vars_template.resolve() if a.vars_template else None, a.bios, a.payload.resolve() if a.payload else None, a.inspect, a.serial_input, a.machine, a.cpus, a.serial_disabled, a.firmware.resolve() if a.firmware else None, a.boot_key)
