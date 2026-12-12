@@ -95,7 +95,7 @@ fn word(b: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
 
-pub fn run(batched: bool, irq: bool) -> Result<(), String> {
+pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool) -> Result<(), String> {
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
         return Err("Guest allocation failed".into());
@@ -140,6 +140,17 @@ pub fn run(batched: bool, irq: bool) -> Result<(), String> {
         };
         ptr::copy_nonoverlapping(source, ram.0.cast(), code_size);
     }
+    if mmu {
+        // Stage-1 identity mapping: device below 1 GiB, cacheable RAM above it.
+        // Stage-2 mappings remain restricted to the diagnostic guest allocation.
+        let table = unsafe { ram.0.cast::<u8>().add(0x4000).cast::<u64>() };
+        let device = 1u64 | (1 << 10) | (1 << 53) | (1 << 54);
+        let normal = 0x40000000u64 | 1 | (1 << 2) | (1 << 7) | (3 << 8) | (1 << 10);
+        unsafe {
+            table.write(device);
+            table.add(1).write(normal);
+        }
+    }
     check(
         unsafe { WHvMapGpaRange(p.0, ram.0, BASE, SIZE as u64, 5) },
         "map read/execute guest code",
@@ -162,13 +173,41 @@ pub fn run(batched: bool, irq: bool) -> Result<(), String> {
     if irq {
         set(p.0, &[0x63000, 0x5800e], &[0x080a0000, 0])?;
     }
+    if mmu {
+        let tcr = 25u64 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) | (2 << 30);
+        set(
+            p.0,
+            &[0x4000b, 0x40007, 0x40005],
+            &[0xff00, tcr, BASE + 0x4000],
+        )?;
+        set(
+            p.0,
+            &[0x40002],
+            &[original_sctlr | 1 | (1 << 2) | (1 << 12)],
+        )?;
+        println!("Guest stage-1 MMU enabled");
+    }
     let handle = p.0 as usize;
     let (done_tx, done_rx) = mpsc::channel();
     // The watchdog is joined before partition deletion, even on an error.
     let watchdog = std::thread::spawn(move || {
-        if done_rx.recv_timeout(Duration::from_secs(12)).is_err() {
-            unsafe {
-                WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+        let start = Instant::now();
+        let interval = if kick {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_secs(12)
+        };
+        loop {
+            match done_rx.recv_timeout(interval) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    unsafe {
+                        WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+                    }
+                    if !kick || start.elapsed() >= Duration::from_secs(12) {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -177,20 +216,29 @@ pub fn run(batched: bool, irq: bool) -> Result<(), String> {
         let mut reads = 0u64;
         let mut activity_nonzero = 0u64;
         let mut serial = Vec::new();
+        let mut cancellations = 0u64;
+        let mut slow_reads = 0u64;
+        let mut max_read_us = 0u128;
         let max_exits = if irq { 300_000 } else { 8200 };
         for _ in 0..max_exits {
             if start.elapsed() > Duration::from_secs(10) {
                 return Err("Guest execution deadline exceeded".into());
             }
             let mut context = ExitContext([0; 272]);
+            let entry = Instant::now();
             check(
                 unsafe {
                     WHvRunVirtualProcessor(p.0, 0, (&mut context as *mut ExitContext).cast(), 272)
                 },
                 "run VP",
             )?;
+            let run_us = entry.elapsed().as_micros();
             let b = &context.0;
             let reason = u32::from_le_bytes(b[..4].try_into().unwrap());
+            if kick && reason == 0xffffffff {
+                cancellations += 1;
+                continue;
+            }
             if !matches!(reason, 0x80000000 | 0x80000001) {
                 return Err(format!("Unexpected exit {reason:#x}"));
             }
@@ -250,6 +298,9 @@ pub fn run(batched: bool, irq: bool) -> Result<(), String> {
                                 v[5].low,
                                 v[6].low
                             );
+                            println!(
+                                "MMIO run latency: reads over 10ms={slow_reads}, maximum={max_read_us}us, mmu={mmu}, cancellations={cancellations}, kick={kick}"
+                            );
                             return Ok(());
                         }
                     }
@@ -286,6 +337,10 @@ pub fn run(batched: bool, irq: bool) -> Result<(), String> {
                 set(p.0, &[PC], &[pc + 4])?;
             }
             reads += 1;
+            max_read_us = max_read_us.max(run_us);
+            if run_us > 10_000 {
+                slow_reads += 1;
+            }
         }
         Err("Maximum exit count exceeded".into())
     })();
