@@ -89,3 +89,7 @@ The batched MMIO register-update experiment built successfully in Actions run 49
 ### Native MORPH WHP execution
 
 The standalone Rust native-probe command successfully executes internally generated ARM64 instructions through WHvRunVirtualProcessor without QEMU. Both modes completed all 8192 synthetic MMIO reads and validated the completion marker and loop counter. Separate register updates took 391 ms; batched updates took 297 ms in single host-wall-clock measurements. InternalActivityState was zero at every sampled exit. This is a bounded bare-metal diagnostic, not a general-purpose VM or evidence of Windows boot.
+
+The native-irq-probe diagnostic reproduces the same timer-associated MMIO starvation without QEMU: 64 delivered interrupts, 64 MMIO reads and 32 foreground iterations in approximately four seconds, in both separate and batched register-update modes. InternalActivityState remained zero at sampled exits. QEMU is therefore not required to reproduce this behavior. This does not yet distinguish a Windows hypervisor defect from guest configuration or architectural memory-attribute effects.
+
+Regenerate the embedded 4096-byte payload using `python tools/make_irq_payload.py src/native_irq.bin --periodic --stress --absolute --very-slow-period --quiet-irq --no-callback --poll --no-barriers`. Expected SHA256: b15eb1a32e0935baa79dd6a89f812dff797a837f290cc8940943d78f42ad032c.

@@ -289,9 +289,13 @@ fn run() -> Result<(), String> {
             );
             probe()
         }
-        Some("native-probe") if args.len() == 1 => native_probe::run(false),
+        Some("native-probe") if args.len() == 1 => native_probe::run(false, false),
+        Some("native-irq-probe") if args.len() == 1 => native_probe::run(false, true),
+        Some("native-irq-probe") if args.len() == 2 && args[1] == "--batched" => {
+            native_probe::run(true, true)
+        }
         Some("native-probe") if args.len() == 2 && args[1] == "--batched" => {
-            native_probe::run(true)
+            native_probe::run(true, false)
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
         Some("boot-test") if args.len() >= 4 => {

@@ -95,7 +95,7 @@ fn word(b: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
 
-pub fn run(batched: bool) -> Result<(), String> {
+pub fn run(batched: bool, irq: bool) -> Result<(), String> {
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
         return Err("Guest allocation failed".into());
@@ -130,8 +130,15 @@ pub fn run(batched: bool) -> Result<(), String> {
     let code: [u32; 7] = [
         0xb9401804, 0xb9403005, 0x910006f7, 0xf1000463, 0x54ffff81, 0xb9000001, 0x14000000,
     ];
+    let irq_code = include_bytes!("native_irq.bin");
+    let code_size = if irq { irq_code.len() } else { code.len() * 4 };
     unsafe {
-        ptr::copy_nonoverlapping(code.as_ptr().cast::<u8>(), ram.0.cast(), code.len() * 4);
+        let source = if irq {
+            irq_code.as_ptr()
+        } else {
+            code.as_ptr().cast::<u8>()
+        };
+        ptr::copy_nonoverlapping(source, ram.0.cast(), code_size);
     }
     check(
         unsafe { WHvMapGpaRange(p.0, ram.0, BASE, SIZE as u64, 5) },
@@ -152,6 +159,9 @@ pub fn run(batched: bool) -> Result<(), String> {
             0,
         ],
     )?;
+    if irq {
+        set(p.0, &[0x63000, 0x5800e], &[0x080a0000, 0])?;
+    }
     let handle = p.0 as usize;
     let (done_tx, done_rx) = mpsc::channel();
     // The watchdog is joined before partition deletion, even on an error.
@@ -166,7 +176,9 @@ pub fn run(batched: bool) -> Result<(), String> {
         let start = Instant::now();
         let mut reads = 0u64;
         let mut activity_nonzero = 0u64;
-        for _ in 0..8200 {
+        let mut serial = Vec::new();
+        let max_exits = if irq { 300_000 } else { 8200 };
+        for _ in 0..max_exits {
             if start.elapsed() > Duration::from_secs(10) {
                 return Err("Guest execution deadline exceeded".into());
             }
@@ -186,7 +198,7 @@ pub fn run(batched: bool) -> Result<(), String> {
             let pc = word(b, 24);
             let gpa = word(b, 64);
             let syndrome = word(b, 72);
-            if !(BASE..BASE + 28).contains(&pc)
+            if !(BASE..BASE + code_size as u64).contains(&pc)
                 || syndrome >> 26 & 0x3f != 0x24
                 || syndrome & (1 << 24) == 0
             {
@@ -199,6 +211,51 @@ pub fn run(batched: bool) -> Result<(), String> {
                 activity_nonzero += 1;
             }
             if syndrome & (1 << 6) != 0 {
+                if irq {
+                    let reg = ((syndrome >> 16) & 31) as u32;
+                    if reg == 31 || !matches!(gpa, 0x09000000 | 0x0900002c | 0x09000030) {
+                        return Err(format!("Unexpected IRQ guest write {gpa:#x} r{reg}"));
+                    }
+                    let value = get(p.0, &[X0 + reg])?[0].low;
+                    if gpa == MMIO {
+                        if serial.len() >= 64 || value > 127 {
+                            return Err("Invalid IRQ serial marker".into());
+                        }
+                        serial.push(value as u8);
+                        if serial.ends_with(b"FAIL\n") {
+                            return Err("IRQ payload reported FAIL".into());
+                        }
+                        if serial.ends_with(b"PASS\n") {
+                            let v = get(
+                                p.0,
+                                &[
+                                    X0 + 13,
+                                    X0 + 16,
+                                    X0 + 24,
+                                    X0 + 25,
+                                    X0 + 26,
+                                    X0 + 27,
+                                    X0 + 28,
+                                ],
+                            )?;
+                            if v[0].low != 64 || v[4].low == 0 || v[3].low < v[2].low {
+                                return Err("Invalid IRQ completion counters".into());
+                            }
+                            println!(
+                                "PASS: IRQs={}, foreground={}, MMIO reads={reads}, guest seconds={:.6}, host ms={}, activity_nonzero={activity_nonzero}, first/last ELR={:#x}/{:#x}, batched={batched}",
+                                v[0].low,
+                                v[1].low,
+                                (v[3].low - v[2].low) as f64 / v[4].low as f64,
+                                start.elapsed().as_millis(),
+                                v[5].low,
+                                v[6].low
+                            );
+                            return Ok(());
+                        }
+                    }
+                    set(p.0, &[PC], &[pc + 4])?;
+                    continue;
+                }
                 if gpa != MMIO || pc != BASE + 20 {
                     return Err("Unexpected guest write".into());
                 }
@@ -213,7 +270,12 @@ pub fn run(batched: bool) -> Result<(), String> {
                 return Ok(());
             }
             let reg = ((syndrome >> 16) & 31) as u32;
-            if !matches!((gpa, reg), (0x09000018, 4) | (0x09000030, 5)) {
+            let permitted_read = if irq {
+                matches!((gpa, reg), (0x09000018, 14) | (0x09000030, 14))
+            } else {
+                matches!((gpa, reg), (0x09000018, 4) | (0x09000030, 5))
+            };
+            if !permitted_read {
                 return Err(format!("Unexpected guest read {gpa:#x}, register {reg}"));
             }
             let val = if gpa == MMIO + 0x18 { 0x90 } else { 0xf01 };
