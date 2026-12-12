@@ -1,0 +1,108 @@
+name: Experimental native ARM64 QEMU lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [control, batched-mmio]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: CLANGARM64
+          update: true
+          install: >-
+            git make diffutils bison flex patch sed tar
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-glib2
+            mingw-w64-clang-aarch64-pixman
+            mingw-w64-clang-aarch64-pkgconf
+            mingw-w64-clang-aarch64-python
+            mingw-w64-clang-aarch64-python-pip
+            mingw-w64-clang-aarch64-python-setuptools
+            mingw-w64-clang-aarch64-meson
+            mingw-w64-clang-aarch64-ninja
+      - name: Retrieve pinned QEMU source
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v11.2.0-rc4 https://github.com/qemu/qemu.git qemu
+          test "$(git -C qemu rev-parse HEAD)" = 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
+      - name: Apply diagnostic variant
+        shell: msys2 {0}
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euxo pipefail
+          if [ "$VARIANT" = batched-mmio ]; then
+            python tools/patch_whpx_mmio.py qemu
+          fi
+          git -C qemu diff --check
+          git -C qemu diff
+      - name: Build native ARM64 executable
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          cd qemu
+          mkdir build
+          cd build
+          ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --disable-tools --disable-sdl --disable-gtk --disable-werror
+          ninja -j 4 qemu-system-aarch64.exe
+          ./qemu-system-aarch64.exe -accel help | tee accelerators.txt
+          grep -x whpx accelerators.txt
+      - name: Collect binaries and reproducibility information
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          mkdir output
+          cp qemu/build/qemu-system-aarch64.exe qemu/COPYING output/
+          git -C qemu rev-parse HEAD > output/source-commit.txt
+          git -C qemu diff > output/diagnostic.patch
+          python - <<'PY'
+          import pathlib, subprocess, re, shutil
+          output = pathlib.Path('output')
+          dll_dir = pathlib.Path('C:/msys64/clangarm64/bin')
+          compiler = pathlib.Path(shutil.which('clang')).resolve()
+          dll_dir = compiler.parent
+          files = [output / 'qemu-system-aarch64.exe']
+          seen = set()
+          while files:
+              binary = files.pop()
+              listing = subprocess.check_output(['llvm-objdump', '-p', str(binary)], text=True)
+              for name in re.findall(r'DLL Name:\s*(\S+)', listing, re.I):
+                  source = dll_dir / name
+                  if source.is_file() and name.lower() not in seen:
+                      seen.add(name.lower())
+                      dest = output / name
+                      shutil.copy2(source, dest)
+                      files.append(dest)
+          print('Packaged runtime DLLs:', sorted(seen))
+          PY
+          (cd output && sha256sum *.exe *.dll > SHA256SUMS)
+          printf '%s\n' 'Experimental diagnostic binary; not a production release.' > output/NOTICE.txt
+          tar --exclude=.git --exclude=build -czf qemu-corresponding-source.tar.gz -C qemu .
+      - name: Upload experimental executable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qemu-arm64-${{ matrix.variant }}
+          path: output/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload corresponding QEMU source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qemu-source-${{ matrix.variant }}
+          path: qemu-corresponding-source.tar.gz
+          retention-days: 7
+          if-no-files-found: error
