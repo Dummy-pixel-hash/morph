@@ -1,0 +1,28 @@
+# Experimental firmware timer workaround
+
+## Rationale
+
+On the tested Snapdragon X host, native WHP architectural timer interrupts reduce foreground MMIO progress to one read per interrupt. Externally delivered SPI interrupts do not reproduce this severe starvation. The experimental QEMU and EDK2 variants reuse a virtual SP804 timer for firmware boot only.
+
+## Interface
+
+- Guest physical address: 0x090d0000, 4 KiB.
+- Interrupt: GIC INTID 43 (SPI 11), level triggered.
+- Frequency: 1 MHz.
+- Firmware validates the peripheral ID, disables the architectural timer, clears the device interrupt before EOI, and stops the replacement timer at ExitBootServices.
+- The architectural timer and its ACPI description remain unchanged for Windows.
+
+## Acceptance gates
+
+1. Verify the pinned upstream source revisions and downloaded artifact hashes.
+2. Confirm 64 timer interrupts, at least 1000 foreground polling iterations, expected elapsed time, and disabled timer/cleared interrupt status in both TCG and WHPX.
+3. Verify firmware reaches BDS without stalling, including a fresh framebuffer capture.
+4. Boot user-provided Windows ARM64 installation media under explicit WHPX acceleration, first without a guest disk or network.
+5. Confirm the Windows installer or WinPE actually runs. Firmware progress alone is insufficient.
+6. Verify repeated boot, clean shutdown, resource use, and timer behavior after the operating system takes control.
+
+## Limitations
+
+The experimental QEMU machine and firmware must be used together. They are not a stable machine ABI or security-certified configuration. Migration, Secure Boot, TPM, GPU passthrough, and full Windows installation remain unvalidated. The firmware workaround may not solve the same architectural timer problem once Windows takes control. Do not expose physical devices or host directories during these tests.
+
+Build runs: QEMU 49035185598; EDK2 49035268051.
