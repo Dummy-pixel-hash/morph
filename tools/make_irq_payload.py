@@ -101,36 +101,65 @@ isb()
 uart('G\nW\n')
 # Program virtual timer to expire after 1/16 second.
 mrs(3, 3, 14, 0, 0, 6)  # CNTFRQ_EL0
-emit(0xd344fcc6)  # lsr x6,x6,#4
-msr(3, 3, 14, 3, 0, 6)  # CNTV_TVAL_EL0
+emit(0xd346fcc6 if '--slow-period' in sys.argv else (0xd34afcc6 if '--stress' in sys.argv else 0xd344fcc6))  # counter frequency / 1024 or / 16
+if '--absolute' in sys.argv:
+    mrs(3, 3, 14, 0, 2, 17)  # CNTVCT_EL0
+    emit(0x8b060231)  # add x17,x17,x6
+    msr(3, 3, 14, 3, 2, 17)  # CNTV_CVAL_EL0
+else:
+    msr(3, 3, 14, 3, 0, 6)  # CNTV_TVAL_EL0
 mov(8, 1)
 msr(3, 3, 14, 3, 1, 8)  # CNTV_CTL_EL0: ENABLE, unmasked
 isb()
-emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
 mov(13, 0)  # Count delivered interrupts
+mov(16, 0)  # Count foreground loop iterations
+emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
 label('wait')
+emit(0x91000610)  # add x16,x16,#1
 if '--poll' in sys.argv:
     load(14, 0, 0x18)  # UARTFR
     emit(0xd5033dbf)  # dmb ld
     load(14, 0, 0x30)  # UARTCR
     emit(0xd5033dbf)
-else:
+elif '--spin' not in sys.argv:
     emit(0xd503207f)  # wfi
 branch('wait')
 label('irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
 emit(0x71006cff)  # cmp w7,#27
 branch('fail', 0x54000001, 19, 5)  # b.ne
+if '--early-eoi' in sys.argv:
+    msr(3, 0, 12, 12, 1, 7)  # EDK2-style early EOI
+    isb()
+if '--stress' in sys.argv:
+    mov(15, 1 if '--light' in sys.argv else 64)
+    label('callback')
+    load(14, 0, 0x18)
+    emit(0xd5033dbf)
+    load(14, 0, 0x30)
+    emit(0xd5033dbf)
+    emit(0xf10005ef)  # subs x15,x15,#1
+    branch('callback', 0x54000001, 19, 5)
 msr(3, 3, 14, 3, 1, 31)  # disable virtual timer
 isb()
-msr(3, 0, 12, 12, 1, 7)  # ICC_EOIR1_EL1
-isb()
-uart('I\n')
+if '--early-eoi' not in sys.argv:
+    msr(3, 0, 12, 12, 1, 7)  # ICC_EOIR1_EL1
+    isb()
+if '--quiet-irq' not in sys.argv:
+    uart('I\n')
 if '--periodic' in sys.argv:
     emit(0x910005ad)  # add x13,x13,#1
-    emit(0xf10021bf)  # cmp x13,#8
+    emit(0xf10101bf if '--stress' in sys.argv else 0xf10021bf)  # cmp x13,#64 or #8
     branch('done', 0x54000000, 19, 5)  # b.eq
-    msr(3, 3, 14, 3, 0, 6)  # rearm CNTV_TVAL_EL0
+    if '--absolute' in sys.argv:
+        mrs(3, 3, 14, 0, 2, 18)
+        label('catch_up')
+        emit(0x8b060231)  # add x17,x17,x6
+        emit(0xeb12023f)  # cmp x17,x18
+        branch('catch_up', 0x54000009, 19, 5)  # b.ls
+        msr(3, 3, 14, 3, 2, 17)
+    else:
+        msr(3, 3, 14, 3, 0, 6)  # rearm CNTV_TVAL_EL0
     msr(3, 3, 14, 3, 1, 8)  # enable timer
     isb()
     emit(0xd69f03e0)  # eret

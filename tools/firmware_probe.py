@@ -5,6 +5,7 @@ import json
 import pathlib
 import queue
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -21,19 +22,19 @@ def available_mib():
     return status.avail_phys // (1024 * 1024)
 
 
-def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, iso=None, controller='nec-usb-xhci', capture=False, vars_template=None, bios=False, payload=None, inspect=False):
+def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, iso=None, controller='nec-usb-xhci', capture=False, vars_template=None, bios=False, payload=None, inspect=False, serial_input=False, machine='virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off', cpus=1, serial_disabled=False, firmware_override=None):
     free = available_mib()
     if free < memory + 768:
         raise RuntimeError(f'Insufficient available host RAM: {free} MiB; require {memory + 768} MiB for this probe')
     run = root / (accel + '-' + time.strftime('%Y%m%d-%H%M%S'))
     run.mkdir(parents=True, exist_ok=False)
     share = qemu.parent / 'share'
-    firmware = share / 'edk2-aarch64-code.fd'
+    firmware = firmware_override or (share / 'edk2-aarch64-code.fd')
     template = vars_template or next(p for p in (share / 'edk2-aarch64-vars.fd', share / 'edk2-arm-vars.fd') if p.is_file())
     vars_file = run / 'vars.fd'
     if not bios and payload is None:
         shutil.copyfile(template, vars_file)
-    args = [str(qemu), '-L', str(share), '-machine', 'virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off', '-accel', accel, '-cpu', 'max', '-smp', '1', '-m', str(memory), '-drive', f'if=pflash,format=raw,readonly=on,file={firmware}', '-drive', f'if=pflash,format=raw,file={vars_file}', '-nic', 'none', '-display', 'none', '-serial', f'file:{run / "serial.log"}', '-qmp', 'stdio', '-monitor', 'none', '-no-reboot', '-S']
+    args = [str(qemu), '-L', str(share), '-machine', machine, '-accel', accel, '-cpu', 'max', '-smp', str(cpus), '-m', str(memory), '-drive', f'if=pflash,format=raw,readonly=on,file={firmware}', '-drive', f'if=pflash,format=raw,file={vars_file}', '-nic', 'none', '-display', 'none', '-serial', f'file:{run / "serial.log"}', '-qmp', 'stdio', '-monitor', 'none', '-no-reboot', '-S']
     if bios or payload is not None:
         first = args.index('-drive')
         del args[first:first+4]
@@ -47,6 +48,15 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
         args += ['-global', 'fw_cfg_mem.dma_enabled=off']
     if iso is not None:
         args += ['-device', controller, '-device', 'usb-kbd', '-device', 'usb-tablet', '-drive', f'if=none,media=cdrom,format=raw,readonly=on,id=install,file={str(iso).replace(chr(44), chr(44)*2)}', '-device', 'usb-storage,drive=install,bootindex=1']
+    if serial_disabled:
+        args[args.index('-serial') + 1] = 'none'
+    listener = None
+    if serial_input:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(10)
+        args[args.index('-serial') + 1] = f'tcp:127.0.0.1:{listener.getsockname()[1]},server=off'
     (run / 'command.json').write_text(json.dumps(args, indent=2))
     messages = queue.Queue()
     start = time.monotonic()
@@ -85,7 +95,26 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                         raise RuntimeError(f'{command}: {reply["error"]}')
                     return reply
             raise TimeoutError(command)
+        connection = None
+        serial_thread = None
+        sent_input = False
         try:
+            if listener is not None:
+                connection, _ = listener.accept()
+                listener.close()
+                def serial_reader():
+                    with (run / 'serial.log').open('wb') as output:
+                        try:
+                            while True:
+                                data = connection.recv(4096)
+                                if not data:
+                                    break
+                                output.write(data)
+                                output.flush()
+                        except OSError:
+                            pass
+                serial_thread = threading.Thread(target=serial_reader, daemon=True)
+                serial_thread.start()
             receive(15)
             execute('qmp_capabilities')
             execute('cont')
@@ -102,6 +131,10 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                     for line in reply['return'].splitlines():
                         if 'PC=' in line or 'PC =' in line:
                             print(line.strip(), flush=True)
+                if connection is not None and not sent_input and time.monotonic()-start >= 60:
+                    print('Sending diagnostic carriage return to guest serial console', flush=True)
+                    connection.sendall(b'\r')
+                    sent_input = True
                 if capture and time.monotonic() >= next_capture:
                     elapsed = int(time.monotonic()-start)
                     try:
@@ -131,7 +164,17 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if connection is not None:
+                connection.close()
+            if serial_thread is not None:
+                serial_thread.join(timeout=2)
+            if listener is not None:
+                listener.close()
     print('Results:', run, flush=True)
+    if payload is not None:
+        serial = run / 'serial.log'
+        if not serial.is_file() or b'PASS\n' not in serial.read_bytes():
+            raise RuntimeError(f'Payload did not report PASS: {run}')
     return run
 
 
@@ -152,7 +195,18 @@ if __name__ == '__main__':
     p.add_argument('--bios', action='store_true', help='Use direct firmware loading rather than writable pflash')
     p.add_argument('--payload', type=pathlib.Path, help='Boot a raw AArch64 payload instead of UEFI')
     p.add_argument('--inspect', action='store_true', help='Pause and inspect guest instructions at the end')
+    p.add_argument('--serial-input', action='store_true', help='Use loopback serial transport and send one carriage return after 60 seconds')
+    p.add_argument('--machine', default='virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off')
+    p.add_argument('--cpus', type=int, choices=[1, 2], default=1)
+    p.add_argument('--serial-disabled', action='store_true', help='Disable the serial backend for firmware diagnostics')
+    p.add_argument('--firmware', type=pathlib.Path, help='Alternative ARM64 firmware image for controlled comparisons')
     a = p.parse_args()
+    if a.firmware and (not a.firmware.is_file() or a.payload or not a.bios):
+        p.error('--firmware requires an existing image and --bios, without a bare-metal payload')
+    if a.serial_disabled and (a.serial_input or a.payload):
+        p.error('--serial-disabled conflicts with serial input and payload diagnostics')
+    if a.serial_input and a.payload:
+        p.error('--serial-input is for firmware diagnostics only')
     if a.payload and (not a.payload.is_file() or a.bios or a.vars_template or a.iso):
         p.error('--payload requires an existing raw image and excludes firmware overrides and ISO')
     if a.capture and not a.ramfb:
@@ -167,4 +221,4 @@ if __name__ == '__main__':
         p.error('ramfb requires fw_cfg DMA; omit --ramfb when testing --no-dma')
     if not 128 <= a.memory <= 4096 or not 5 <= a.seconds <= 600:
         p.error('memory must be 128–4096 MiB, duration 5–600 seconds')
-    probe(a.qemu.resolve(), a.out.resolve(), a.accel, a.seconds, a.memory, a.ramfb, not a.no_dma, a.serial_only, a.iso.resolve() if a.iso else None, a.controller, a.capture, a.vars_template.resolve() if a.vars_template else None, a.bios, a.payload.resolve() if a.payload else None, a.inspect)
+    probe(a.qemu.resolve(), a.out.resolve(), a.accel, a.seconds, a.memory, a.ramfb, not a.no_dma, a.serial_only, a.iso.resolve() if a.iso else None, a.controller, a.capture, a.vars_template.resolve() if a.vars_template else None, a.bios, a.payload.resolve() if a.payload else None, a.inspect, a.serial_input, a.machine, a.cpus, a.serial_disabled, a.firmware.resolve() if a.firmware else None)
