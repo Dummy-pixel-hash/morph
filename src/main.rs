@@ -1,3 +1,4 @@
+mod job;
 mod resources;
 use resources::BootResources;
 
@@ -266,7 +267,10 @@ fn boot_test(
             "WHPX, no fallback"
         }
     );
-    let status = cmd.status().map_err(|e| format!("QEMU launch: {e}"))?;
+    let job_memory_mib = resources.memory_mib + 1024;
+    eprintln!("MORPH: process-tree committed-memory cap {job_memory_mib} MiB");
+    let status = job::run(&mut cmd, job_memory_mib)
+        .map_err(|e| format!("QEMU launch or resource enforcement: {e}"))?;
     if !status.success() {
         return Err(format!("QEMU exited: {status}"));
     }
