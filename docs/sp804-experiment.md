@@ -37,3 +37,7 @@ The initial EDK2 workflow failed because the repository checkout step was missin
 | WHPX | 64 | 52,090 | 4.001130 | Passed |
 
 The architectural timer WHPX control achieved 32 iterations, so SP804 improves foreground progress by approximately 1,628 times in this synthetic benchmark. This is not an overall Windows performance measurement. Firmware and Windows boot remain to be verified.
+
+## Firmware and Windows kernel milestone
+
+The paired firmware and QEMU artifacts reached UEFI BDS within 10 seconds under both WHPX and TCG. The no-media framebuffer hashes matched. With Windows installation media attached, both accelerators initially returned an EFI boot timeout because the guest boot confirmation was not sent. Bounded QMP guest keyboard input (commit 7471967) resolved this obstacle. WHPX subsequently entered the Windows kernel address space at approximately 22 seconds, continued progressing through kernel initialization at 90 seconds, and remained alive in a separate 300-second run. The TCG comparison reached user-mode execution within 66 seconds. The accelerated installer interface, full installation and runtime device support are not yet verified. A single earlier ISO run exited unexpectedly without a recorded exit code; later controlled runs did not reproduce that exit.
