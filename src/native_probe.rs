@@ -120,7 +120,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         its_translator: 0x08080000,
         reserved2: 0,
         lpi_bits: 0,
-        timer_ppi: 27,
+        timer_ppi: if refresh == "--alternate-ppi" { 30 } else { 27 },
         pmu_ppi: 23,
         reserved3: [0; 6],
     };
@@ -140,7 +140,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         0xb9401804, 0xb9403005, 0x910006f7, 0xf1000463, 0x54ffff81, 0xb9000001, 0x14000000,
     ];
     let external = refresh == "--external-irq";
-    let irq_code = if external {
+    let irq_code = if refresh == "--alternate-ppi" {
+        include_bytes!("native_alternate_ppi.bin")
+    } else if external {
         include_bytes!("native_external_irq.bin")
     } else {
         include_bytes!("native_irq.bin")

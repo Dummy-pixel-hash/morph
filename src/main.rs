@@ -303,7 +303,11 @@ fn run() -> Result<(), String> {
                 && matches!(
                     args[1].to_str(),
                     Some(
-                        "--refresh-ctl" | "--refresh-cval" | "--refresh-pstate" | "--external-irq"
+                        "--refresh-ctl"
+                            | "--refresh-cval"
+                            | "--refresh-pstate"
+                            | "--external-irq"
+                            | "--alternate-ppi"
                     )
                 ) =>
         {

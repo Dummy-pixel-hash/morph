@@ -74,12 +74,13 @@ label('wake')
 load(7, 10, 0x14)
 branch('wake', 0x37100007, 14, 5)  # tbnz w7,#2 (ChildrenAsleep)
 external = '--external-irq' in sys.argv
-mov(1, 1 << 27)
+timer_ppi = 30 if '--alternate-ppi' in sys.argv else 27
+mov(1, 1 << timer_ppi)
 store(1, 11, 0x80)   # GICR_IGROUPR0: timer PPI as group 1
 store(1, 11, 0x180)  # GICR_ICENABLER0
 store(1, 11, 0x280)  # GICR_ICPENDR0
 mov(2, 0x80)
-store(2, 11, 0x41b, byte=True)  # PPI 27 priority
+store(2, 11, 0x400 + timer_ppi, byte=True)  # PPI 27 priority
 store(1, 11, 0x100)  # GICR_ISENABLER0
 if external:
     # SPI 32, group 1, edge triggered, routed to affinity 0.
@@ -136,6 +137,12 @@ if '--one-then-poll' in sys.argv:
     branch('post_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0x91000610)  # add x16,x16,#1
 if '--poll' in sys.argv:
+    timer_guard = '--timer-mask-mmio' in sys.argv or '--timer-disable-mmio' in sys.argv
+    if timer_guard:
+        emit(0xd50342df)  # mask IRQ while changing timer state
+        mov(20, 3 if '--timer-mask-mmio' in sys.argv else 0)
+        msr(3, 3, 14, 3, 1, 20)
+        isb()
     if '--mask-mmio' in sys.argv:
         emit(0xd50342df)  # msr daifset,#2: mask IRQ around MMIO
     load(14, 12 if '--poll-ram' in sys.argv else 0, 0x18)  # RAM or UARTFR
@@ -148,6 +155,11 @@ if '--poll' in sys.argv:
     if '--four-loads' in sys.argv:
         load(14, 0, 0x18)
         load(14, 0, 0x30)
+    if timer_guard:
+        msr(3, 3, 14, 3, 1, 8)  # restore timer enable
+        isb()
+        emit(0xd50342ff)
+        isb()
     if '--mask-mmio' in sys.argv:
         emit(0xd50342ff)  # msr daifclr,#2
         isb()
@@ -172,7 +184,7 @@ branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0xaa1c03fb)  # mov x27,x28: first interrupt return address
 label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
-emit(0x710080ff if external else 0x71006cff)  # cmp w7,#32 or #27
+emit(0x710000ff | ((32 if external else timer_ppi) << 10))  # cmp w7,#32 or #27
 branch('fail', 0x54000001, 19, 5)  # b.ne
 rearm_first = '--rearm-before-eoi' in sys.argv
 if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
