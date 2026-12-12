@@ -1,0 +1,170 @@
+"""Bounded, reproducible ARM64 QEMU firmware diagnostics."""
+import argparse
+import ctypes
+import json
+import pathlib
+import queue
+import shutil
+import subprocess
+import threading
+import time
+import sys
+
+
+def available_mib():
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [('length', ctypes.c_uint32), ('load', ctypes.c_uint32)] + [(name, ctypes.c_uint64) for name in ('total_phys', 'avail_phys', 'total_page', 'avail_page', 'total_virtual', 'avail_virtual', 'avail_extended')]
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError('GlobalMemoryStatusEx failed')
+    return status.avail_phys // (1024 * 1024)
+
+
+def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, iso=None, controller='nec-usb-xhci', capture=False, vars_template=None, bios=False, payload=None, inspect=False):
+    free = available_mib()
+    if free < memory + 768:
+        raise RuntimeError(f'Insufficient available host RAM: {free} MiB; require {memory + 768} MiB for this probe')
+    run = root / (accel + '-' + time.strftime('%Y%m%d-%H%M%S'))
+    run.mkdir(parents=True, exist_ok=False)
+    share = qemu.parent / 'share'
+    firmware = share / 'edk2-aarch64-code.fd'
+    template = vars_template or next(p for p in (share / 'edk2-aarch64-vars.fd', share / 'edk2-arm-vars.fd') if p.is_file())
+    vars_file = run / 'vars.fd'
+    if not bios and payload is None:
+        shutil.copyfile(template, vars_file)
+    args = [str(qemu), '-L', str(share), '-machine', 'virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off', '-accel', accel, '-cpu', 'max', '-smp', '1', '-m', str(memory), '-drive', f'if=pflash,format=raw,readonly=on,file={firmware}', '-drive', f'if=pflash,format=raw,file={vars_file}', '-nic', 'none', '-display', 'none', '-serial', f'file:{run / "serial.log"}', '-qmp', 'stdio', '-monitor', 'none', '-no-reboot', '-S']
+    if bios or payload is not None:
+        first = args.index('-drive')
+        del args[first:first+4]
+        if payload is not None:
+            args += ['-device', f'loader,file={str(payload).replace(chr(44), chr(44)*2)},addr=0x40200000,force-raw=on,cpu-num=0']
+        else:
+            args += ['-bios', str(firmware)]
+    if display:
+        args += ['-device', 'ramfb']
+    if not dma:
+        args += ['-global', 'fw_cfg_mem.dma_enabled=off']
+    if iso is not None:
+        args += ['-device', controller, '-device', 'usb-kbd', '-device', 'usb-tablet', '-drive', f'if=none,media=cdrom,format=raw,readonly=on,id=install,file={str(iso).replace(chr(44), chr(44)*2)}', '-device', 'usb-storage,drive=install,bootindex=1']
+    (run / 'command.json').write_text(json.dumps(args, indent=2))
+    messages = queue.Queue()
+    start = time.monotonic()
+    with (run / 'stderr.log').open('wb') as err, (run / 'qmp.jsonl').open('w', encoding='utf-8') as log:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, encoding='utf-8', errors='replace', bufsize=1)
+        def reader():
+            for line in proc.stdout:
+                try:
+                    messages.put(json.loads(line))
+                except ValueError:
+                    messages.put({'raw': line.rstrip()})
+            messages.put(None)
+        threading.Thread(target=reader, daemon=True).start()
+        ident = 0
+        def receive(timeout):
+            item = messages.get(timeout=timeout)
+            if item is None:
+                details = (run / 'stderr.log').read_text(encoding='utf-8', errors='replace').strip()
+                raise RuntimeError(f'QMP disconnected (exit={proc.poll()}): {details or "no QEMU error output"}; artifacts: {run}')
+            log.write(json.dumps({'elapsed': round(time.monotonic()-start, 3), 'message': item})+'\n')
+            log.flush()
+            return item
+        def execute(command, arguments=None):
+            nonlocal ident
+            ident += 1
+            msg = {'execute': command, 'id': ident}
+            if arguments is not None:
+                msg['arguments'] = arguments
+            proc.stdin.write(json.dumps(msg)+'\n')
+            proc.stdin.flush()
+            deadline = time.monotonic()+8
+            while time.monotonic() < deadline:
+                reply = receive(max(.01, deadline-time.monotonic()))
+                if reply.get('id') == ident:
+                    if 'error' in reply:
+                        raise RuntimeError(f'{command}: {reply["error"]}')
+                    return reply
+            raise TimeoutError(command)
+        try:
+            receive(15)
+            execute('qmp_capabilities')
+            execute('cont')
+            end = time.monotonic()+seconds
+            next_capture = time.monotonic()+10
+            while time.monotonic() < end and proc.poll() is None:
+                free = available_mib()
+                if free < 256:
+                    raise RuntimeError(f'Aborting probe: only {free} MiB host RAM available')
+                reply = {} if serial_only else execute('human-monitor-command', {'command-line':'info registers'})
+                serial = run / 'serial.log'
+                print(accel, round(time.monotonic()-start, 1), 's', 'serial bytes:', serial.stat().st_size if serial.exists() else 0, 'host free MiB:', free, flush=True)
+                if 'return' in reply:
+                    for line in reply['return'].splitlines():
+                        if 'PC=' in line or 'PC =' in line:
+                            print(line.strip(), flush=True)
+                if capture and time.monotonic() >= next_capture:
+                    elapsed = int(time.monotonic()-start)
+                    try:
+                        execute('screendump', {'filename': str(run / f'frame-{elapsed:04d}.png'), 'format': 'png'})
+                    except RuntimeError as exc:
+                        print('Framebuffer capture:', exc, flush=True)
+                    next_capture = time.monotonic()+15
+                if payload is not None and serial.exists() and b'PASS\n' in serial.read_bytes():
+                    print('Bare-metal payload PASS', flush=True)
+                    break
+                time.sleep(min(5, max(0, end-time.monotonic())))
+            if inspect and proc.poll() is None:
+                execute('stop')
+                for command in ('info registers', 'x /24i $pc-0x30', 'x /48i $x30-0x60', 'x /32i $x2', 'x /24gx $sp', 'xp /1wx 0x09000018', 'xp /1wx 0x09000030', 'info irq'):
+                    try:
+                        print(command, execute('human-monitor-command', {'command-line': command}).get('return'), flush=True)
+                    except RuntimeError as exc:
+                        print(command, exc, flush=True)
+        finally:
+            if proc.poll() is None:
+                try:
+                    execute('quit')
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+    print('Results:', run, flush=True)
+    return run
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--qemu', type=pathlib.Path, required=True)
+    p.add_argument('--out', type=pathlib.Path, required=True)
+    p.add_argument('--accel', choices=['whpx','tcg'], required=True)
+    p.add_argument('--seconds', type=int, default=45)
+    p.add_argument('--memory', type=int, default=256)
+    p.add_argument('--ramfb', action='store_true')
+    p.add_argument('--no-dma', action='store_true')
+    p.add_argument('--serial-only', action='store_true', help='Avoid guest register reads that may perturb acceleration timing')
+    p.add_argument('--iso', type=pathlib.Path)
+    p.add_argument('--controller', choices=['nec-usb-xhci', 'qemu-xhci'], default='nec-usb-xhci')
+    p.add_argument('--capture', action='store_true')
+    p.add_argument('--vars-template', type=pathlib.Path)
+    p.add_argument('--bios', action='store_true', help='Use direct firmware loading rather than writable pflash')
+    p.add_argument('--payload', type=pathlib.Path, help='Boot a raw AArch64 payload instead of UEFI')
+    p.add_argument('--inspect', action='store_true', help='Pause and inspect guest instructions at the end')
+    a = p.parse_args()
+    if a.payload and (not a.payload.is_file() or a.bios or a.vars_template or a.iso):
+        p.error('--payload requires an existing raw image and excludes firmware overrides and ISO')
+    if a.capture and not a.ramfb:
+        p.error('--capture requires --ramfb')
+    if a.iso and not a.iso.is_file():
+        p.error('ISO does not exist')
+    if a.bios and a.vars_template:
+        p.error('--bios and --vars-template are mutually exclusive')
+    if a.vars_template and not a.vars_template.is_file():
+        p.error('NVRAM template does not exist')
+    if a.ramfb and a.no_dma:
+        p.error('ramfb requires fw_cfg DMA; omit --ramfb when testing --no-dma')
+    if not 128 <= a.memory <= 4096 or not 5 <= a.seconds <= 600:
+        p.error('memory must be 128–4096 MiB, duration 5–600 seconds')
+    probe(a.qemu.resolve(), a.out.resolve(), a.accel, a.seconds, a.memory, a.ramfb, not a.no_dma, a.serial_only, a.iso.resolve() if a.iso else None, a.controller, a.capture, a.vars_template.resolve() if a.vars_template else None, a.bios, a.payload.resolve() if a.payload else None, a.inspect)

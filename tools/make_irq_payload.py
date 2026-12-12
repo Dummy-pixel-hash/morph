@@ -1,0 +1,162 @@
+"""Bare-metal GICv3 virtual timer IRQ test for QEMU virt, EL1h.
+
+Load at 0x40200000. UART markers: A=execution, G=GIC configured,
+W=waiting for IRQ, I=virtual timer IRQ acknowledged, PASS=success.
+No firmware, disk, network or host configuration changes.
+"""
+import pathlib
+import struct
+import sys
+
+words = []
+labels = {}
+fixups = []
+
+def emit(w):
+    words.append(w)
+
+def mov(reg, value):
+    emit(0xd2800000 | ((value & 0xffff) << 5) | reg)
+    for shift in (16, 32, 48):
+        part = (value >> shift) & 0xffff
+        if part:
+            emit(0xf2800000 | ((shift // 16) << 21) | (part << 5) | reg)
+
+def msr(op0, op1, crn, crm, op2, reg):
+    emit(0xd5100000 | (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | reg)
+
+def mrs(op0, op1, crn, crm, op2, reg):
+    emit(0xd5300000 | (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | reg)
+
+def store(reg, base, offset=0, byte=False):
+    scale = 1 if byte else 4
+    assert offset % scale == 0 and offset // scale < 4096
+    emit((0x39000000 if byte else 0xb9000000) | ((offset // scale) << 10) | (base << 5) | reg)
+
+def load(reg, base, offset=0):
+    assert offset % 4 == 0
+    emit(0xb9400000 | ((offset // 4) << 10) | (base << 5) | reg)
+
+def label(name):
+    labels[name] = len(words)
+
+def branch(name, opcode=0x14000000, bits=26, shift=0):
+    fixups.append((len(words), name, opcode, bits, shift))
+    emit(0)
+
+def uart(text):
+    for c in text.encode('ascii'):
+        mov(1, c)
+        store(1, 0)
+
+def isb():
+    emit(0xd5033fdf)
+
+def dsb():
+    emit(0xd5033f9f)
+
+mov(0, 0x09000000)
+mov(1, 0x60)
+store(1, 0, 0x2c)
+mov(1, 0x301)
+store(1, 0, 0x30)
+uart('A\n')
+# EL1 exception vector table at 0x40200800.
+mov(12, 0x40200800)
+msr(3, 0, 12, 0, 0, 12)
+isb()
+# GIC distributor and redistributor for the single CPU.
+mov(9, 0x08000000)
+mov(10, 0x080a0000)
+mov(11, 0x080b0000)
+store(31, 10, 0x14)  # GICR_WAKER: clear ProcessorSleep
+label('wake')
+load(7, 10, 0x14)
+branch('wake', 0x37100007, 14, 5)  # tbnz w7,#2 (ChildrenAsleep)
+mov(1, 1 << 27)
+store(1, 11, 0x80)   # GICR_IGROUPR0: timer PPI as group 1
+store(1, 11, 0x180)  # GICR_ICENABLER0
+store(1, 11, 0x280)  # GICR_ICPENDR0
+mov(2, 0x80)
+store(2, 11, 0x41b, byte=True)  # PPI 27 priority
+store(1, 11, 0x100)  # GICR_ISENABLER0
+dsb()
+mov(1, 0x13)
+store(1, 9)  # GICD_CTLR: affinity routing and group enable
+label('distributor_ready')
+load(7, 9)
+branch('distributor_ready', 0x37f80007, 14, 5)  # tbnz w7,#31 (RWP)
+# CPU interface, system register access and priority mask.
+mov(1, 1)
+msr(3, 0, 12, 12, 5, 1)  # ICC_SRE_EL1
+isb()
+mov(1, 0xff)
+msr(3, 0, 4, 6, 0, 1)  # ICC_PMR_EL1
+mov(1, 0)
+msr(3, 0, 12, 12, 3, 1)  # ICC_BPR1_EL1
+msr(3, 0, 12, 12, 4, 1)  # ICC_CTLR_EL1: EOImode=0
+mov(1, 1)
+msr(3, 0, 12, 12, 7, 1)  # ICC_IGRPEN1_EL1
+isb()
+uart('G\nW\n')
+# Program virtual timer to expire after 1/16 second.
+mrs(3, 3, 14, 0, 0, 6)  # CNTFRQ_EL0
+emit(0xd344fcc6)  # lsr x6,x6,#4
+msr(3, 3, 14, 3, 0, 6)  # CNTV_TVAL_EL0
+mov(8, 1)
+msr(3, 3, 14, 3, 1, 8)  # CNTV_CTL_EL0: ENABLE, unmasked
+isb()
+emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
+mov(13, 0)  # Count delivered interrupts
+label('wait')
+if '--poll' in sys.argv:
+    load(14, 0, 0x18)  # UARTFR
+    emit(0xd5033dbf)  # dmb ld
+    load(14, 0, 0x30)  # UARTCR
+    emit(0xd5033dbf)
+else:
+    emit(0xd503207f)  # wfi
+branch('wait')
+label('irq')
+mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
+emit(0x71006cff)  # cmp w7,#27
+branch('fail', 0x54000001, 19, 5)  # b.ne
+msr(3, 3, 14, 3, 1, 31)  # disable virtual timer
+isb()
+msr(3, 0, 12, 12, 1, 7)  # ICC_EOIR1_EL1
+isb()
+uart('I\n')
+if '--periodic' in sys.argv:
+    emit(0x910005ad)  # add x13,x13,#1
+    emit(0xf10021bf)  # cmp x13,#8
+    branch('done', 0x54000000, 19, 5)  # b.eq
+    msr(3, 3, 14, 3, 0, 6)  # rearm CNTV_TVAL_EL0
+    msr(3, 3, 14, 3, 1, 8)  # enable timer
+    isb()
+    emit(0xd69f03e0)  # eret
+label('done')
+uart('PASS\n')
+branch('idle')
+label('fail')
+uart('FAIL\n')
+label('idle')
+emit(0xd5034fdf)  # msr daifset,#0xf
+emit(0xd503207f)
+branch('idle')
+# All exception vectors fail except the current EL/SPx IRQ vector.
+assert len(words) <= 0x800 // 4
+while len(words) < 0x800 // 4:
+    emit(0xd503201f)
+for vector in range(16):
+    branch('irq' if vector == 5 else 'fail')
+    for _ in range(31):
+        emit(0xd503201f)
+for index, name, opcode, bits, shift in fixups:
+    offset = labels[name] - index
+    assert -(1 << (bits-1)) <= offset < (1 << (bits-1))
+    words[index] = opcode | ((offset & ((1 << bits)-1)) << shift)
+if __name__ == '__main__':
+    output = pathlib.Path(sys.argv[1])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(struct.pack('<' + 'I'*len(words), *words))
+    print(f'Generated {len(words)*4} bytes: {output}')
