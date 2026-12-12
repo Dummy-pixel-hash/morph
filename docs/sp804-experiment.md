@@ -26,3 +26,14 @@ On the tested Snapdragon X host, native WHP architectural timer interrupts reduc
 The experimental QEMU machine and firmware must be used together. They are not a stable machine ABI or security-certified configuration. Migration, Secure Boot, TPM, GPU passthrough, and full Windows installation remain unvalidated. The firmware workaround may not solve the same architectural timer problem once Windows takes control. Do not expose physical devices or host directories during these tests.
 
 Build runs: QEMU 49035185598; EDK2 49035268051.
+
+## Standalone acceptance results
+
+The initial EDK2 workflow failed because the repository checkout step was missing. Commit aa3b358 fixed that configuration error; replacement firmware run 49035527834 and QEMU run 49035185598 both succeeded. Artifact hashes and source revisions were verified.
+
+| Accelerator | Interrupts | Foreground iterations | Guest elapsed seconds | Shutdown |
+| --- | ---: | ---: | ---: | --- |
+| TCG | 64 | 15,636,423 | 4.001929 | Passed |
+| WHPX | 64 | 52,090 | 4.001130 | Passed |
+
+The architectural timer WHPX control achieved 32 iterations, so SP804 improves foreground progress by approximately 1,628 times in this synthetic benchmark. This is not an overall Windows performance measurement. Firmware and Windows boot remain to be verified.
