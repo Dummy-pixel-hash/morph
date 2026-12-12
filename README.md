@@ -33,7 +33,7 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 
 Defaults to WHPX, one vCPU and 2 GiB RAM for the installer smoke test only. `--diagnostic-tcg` explicitly selects software emulation with two vCPUs. `--headless` exposes QMP over stdio without a network listener. No guest disk or network is attached. Optional `--cpus N` and `--memory-mib N` configure 1–4 vCPUs and 1024–8192 MiB of guest RAM (256 MiB increments). MORPH checks available host memory and requires an additional 1024 MiB reserve before launching. The VM process is also assigned to a Windows Job Object with a committed-memory cap equal to guest RAM plus 1024 MiB and kill-on-close cleanup. Job limits are not guarantees of total hypervisor memory, working set or power consumption. Job assignment is immediately after process creation, not an atomic security sandbox. This is not a complete Windows 11 installation profile; the normal installation requires more memory, disk and TPM/security configuration.
 
-Status: WinPE/Windows 11 Setup verified with QEMU TCG on Snapdragon X; accelerated guest boot remains experimental. See `docs/boot-lab.md` for observed results.
+Status: WinPE/Windows 11 Setup verified with QEMU TCG on Snapdragon X. Experimental paired SP804 firmware/QEMU builds reach UEFI, execute the Windows ARM64 kernel under WHPX, and progress to a graphical window. Interactive WinPE, full installation and acceptable accelerated performance remain unverified. See `docs/boot-lab.md` and `docs/sp804-experiment.md` for measured results and limitations.
 
 ## License
 

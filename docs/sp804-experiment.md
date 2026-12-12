@@ -41,3 +41,9 @@ The architectural timer WHPX control achieved 32 iterations, so SP804 improves f
 ## Firmware and Windows kernel milestone
 
 The paired firmware and QEMU artifacts reached UEFI BDS within 10 seconds under both WHPX and TCG. The no-media framebuffer hashes matched. With Windows installation media attached, both accelerators initially returned an EFI boot timeout because the guest boot confirmation was not sent. Bounded QMP guest keyboard input (commit 7471967) resolved this obstacle. WHPX subsequently entered the Windows kernel address space at approximately 22 seconds, continued progressing through kernel initialization at 90 seconds, and remained alive in a separate 300-second run. The TCG comparison reached user-mode execution within 66 seconds. The accelerated installer interface, full installation and runtime device support are not yet verified. A single earlier ISO run exited unexpectedly without a recorded exit code; later controlled runs did not reproduce that exit.
+
+## Combined MMIO batching result
+
+GitHub Actions run 49039256495 produced the combined SP804 and batched-MMIO native ARM64 build from the same pinned QEMU revision. Artifact hashes passed. The SP804 regression suite delivered 64 interrupts and passed shutdown checks under both accelerators. WHPX completed 74,755 foreground iterations in 4.001844 seconds versus 52,090 iterations in the earlier unbatched SP804 run (approximately 43.5% higher throughput in this narrow benchmark). TCG completed 15,571,318 iterations in 4.001453 seconds. These figures are not general guest performance estimates.
+
+A separate unbatched WHPX run with two vCPUs and 2048 MiB guest RAM reached a stable graphical window at the 590-second capture. Its SHA256 was bfd0170e8d519e39ea1f783b79aa1292deccd33623ac7a0e718cf24c99666c58. Exact UI contents and responsiveness remain to be verified. The new optional Shift+F10 diagnostic sends only guest keyboard events, without modifying the installation media.
