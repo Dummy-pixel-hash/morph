@@ -111,3 +111,5 @@ The native external-IRQ payload disables CNTV and uses SPI 32, configured as an 
 Regenerate the external interrupt payload with `python tools/make_irq_payload.py src/native_external_irq.bin --external-irq --periodic --stress --absolute --very-slow-period --quiet-irq --no-callback --poll --no-barriers`.
 
 Changing the architectural timer routing from PPI 27 to PPI 30 in both the native partition configuration and guest payload produced the same 64 interrupts and 32 foreground iterations. Guest-side masking or disabling CNTV around individual MMIO operations improved foreground progress but did not complete the required interrupt workload within 15 seconds. Neither is adopted as a production workaround.
+
+Hyper-V enlightenments (`-accel whpx,hyperv=on`) initialized successfully with the synchronized QMP runner. Both enabled and disabled configurations produced 32 foreground iterations in the periodic architectural timer benchmark. A separate 120-second Windows ISO test using 2048 MiB and enlightenments enabled stalled at the same firmware PC (0x46693dd0) and 555 serial bytes. Windows boot remains unverified under WHPX. No host security settings were changed.
