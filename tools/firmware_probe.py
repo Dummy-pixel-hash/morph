@@ -120,7 +120,7 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
             execute('qmp_capabilities')
             execute('cont')
             end = time.monotonic()+seconds
-            next_capture = time.monotonic()+10
+            next_capture = time.monotonic()+1
             while time.monotonic() < end and proc.poll() is None:
                 free = available_mib()
                 if free < 256:
@@ -152,7 +152,11 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
                 if payload is not None and serial.exists() and b'PASS\n' in serial.read_bytes():
                     print('Bare-metal payload PASS', flush=True)
                     break
-                time.sleep(min(5, max(0, end-time.monotonic())))
+                time.sleep(min(1 if capture and time.monotonic()-start < 15 else 5, max(0, end-time.monotonic())))
+            spontaneous_exit = proc.poll()
+            if spontaneous_exit is not None:
+                print(f'Guest process exited before probe deadline: {spontaneous_exit} (0x{spontaneous_exit & 0xffffffff:08x})', flush=True)
+                (run / 'early-exit.json').write_text(json.dumps({'returncode': spontaneous_exit, 'elapsed': time.monotonic()-start}))
             if inspect and proc.poll() is None:
                 execute('stop')
                 for command in ('info registers', 'x /24i $pc-0x30', 'x /48i $x30-0x60', 'x /32i $x2', 'x /24gx $sp', 'xp /1wx 0x09000018', 'xp /1wx 0x09000030', 'info irq'):
@@ -178,6 +182,8 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
             if listener is not None:
                 listener.close()
     print('Results:', run, flush=True)
+    if (run / 'early-exit.json').exists():
+        raise RuntimeError(f"Unexpected QEMU exit: {(run / 'early-exit.json').read_text()}; artifacts: {run}")
     if payload is not None:
         serial = run / 'serial.log'
         if not serial.is_file() or b'PASS\n' not in serial.read_bytes():
