@@ -121,9 +121,9 @@ emit(0x91000610)  # add x16,x16,#1
 if '--poll' in sys.argv:
     if '--mask-mmio' in sys.argv:
         emit(0xd50342df)  # msr daifset,#2: mask IRQ around MMIO
-    load(14, 0, 0x18)  # UARTFR
+    load(14, 12 if '--poll-ram' in sys.argv else 0, 0x18)  # RAM or UARTFR
     emit(0xd5033dbf)  # dmb ld
-    load(14, 0, 0x30)  # UARTCR
+    load(14, 12 if '--poll-ram' in sys.argv else 0, 0x30)  # RAM or UARTCR
     emit(0xd5033dbf)
     if '--mask-mmio' in sys.argv:
         emit(0xd50342ff)  # msr daifclr,#2
