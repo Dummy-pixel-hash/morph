@@ -1,0 +1,78 @@
+name: Experimental ARM64 firmware lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [control, slow-serial, slow-timer]
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu nasm acpica-tools uuid-dev python3 python3-pip
+      - name: Retrieve pinned EDK2 source
+        run: |
+          git clone --depth 1 --branch edk2-stable202508.01 https://github.com/tianocore/edk2.git edk2
+          cd edk2
+          test "$(git rev-parse HEAD)" = 3d244c3b364bd4e21261380662186d064659161c
+          git submodule update --init --recursive --depth 1
+      - name: Apply diagnostic variant
+        working-directory: edk2
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          python3 - <<'PY'
+          import pathlib, os, re
+          variant = os.environ['VARIANT']
+          if variant == 'slow-serial':
+              path = pathlib.Path('MdeModulePkg/Universal/Console/TerminalDxe/Terminal.h')
+              text = path.read_text()
+              text, count = re.subn(r'(#define\s+KEYBOARD_TIMER_INTERVAL\s+)200000[^\n]*', r'\g<1>10000000 // diagnostic: 1 second', text)
+              assert count == 1
+              path.write_text(text)
+          elif variant == 'slow-timer':
+              path = pathlib.Path('ArmVirtPkg/ArmVirtQemu.dsc')
+              text = path.read_text()
+              marker = '[PcdsFixedAtBuild.common]'
+              assert text.count(marker) == 1
+              text = text.replace(marker, marker + '\n  gEmbeddedTokenSpaceGuid.PcdTimerPeriod|1000000')
+              path.write_text(text)
+          elif variant != 'control':
+              raise ValueError(variant)
+          PY
+          git diff --check
+          git diff
+      - name: Build diagnostic firmware
+        working-directory: edk2
+        run: |
+          export GCC5_AARCH64_PREFIX=aarch64-linux-gnu-
+          export GCC_AARCH64_PREFIX=aarch64-linux-gnu-
+          source edksetup.sh
+          make -C BaseTools -j2
+          build -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -n 2
+      - name: Collect artifacts
+        working-directory: edk2
+        run: |
+          mkdir -p ../output
+          cp Build/ArmVirtQemu-AARCH64/RELEASE_GCC5/FV/QEMU_EFI.fd ../output/
+          git rev-parse HEAD > ../output/source-commit.txt
+          git diff > ../output/diagnostic.patch
+          printf '%s\n' 'Experimental firmware only. Secure Boot and TPM are not validated. Do not use for production guests.' > ../output/NOTICE.txt
+          cd ../output
+          sha256sum QEMU_EFI.fd > SHA256SUMS
+      - name: Upload diagnostic image
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: edk2-${{ matrix.variant }}
+          path: output/
+          retention-days: 7
+          if-no-files-found: error
