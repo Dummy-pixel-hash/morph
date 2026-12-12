@@ -3,7 +3,9 @@ import pathlib
 import sys
 
 path = pathlib.Path(sys.argv[1]) / 'target/arm/whpx/whpx-all.c'
-text = path.read_text()
+original = path.read_bytes()
+newline = '\r\n' if b'\r\n' in original else '\n'
+text = original.decode('utf-8').replace('\r\n', '\n')
 
 def replace(old, new):
     global text
@@ -34,4 +36,4 @@ replace('        whpx_set_gp_reg(cpu, srt, val);', '''        /* Diagnostic expe
         }
         /* Loads to XZR discard the data and use the ordinary PC advance. */''')
 replace('ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx.MemoryAccess);', 'ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx.MemoryAccess,\n                                  &advance_pc);')
-path.write_text(text)
+path.write_bytes(text.replace('\n', newline).encode('utf-8'))

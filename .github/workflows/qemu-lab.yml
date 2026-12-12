@@ -2,6 +2,12 @@ name: Experimental native ARM64 QEMU lab
 
 on:
   workflow_dispatch:
+    inputs:
+      variants:
+        description: 'JSON array of diagnostic variants'
+        default: '["control","batched-mmio"]'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -13,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [control, batched-mmio]
+        variant: ${{ fromJSON(inputs.variants) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -37,7 +43,8 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euxo pipefail
-          git clone --depth 1 --branch v11.2.0-rc4 https://github.com/qemu/qemu.git qemu
+          git -c core.autocrlf=false clone --depth 1 --branch v11.2.0-rc4 https://github.com/qemu/qemu.git qemu
+          git -C qemu config core.autocrlf false
           test "$(git -C qemu rev-parse HEAD)" = 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
       - name: Apply diagnostic variant
         shell: msys2 {0}
@@ -45,9 +52,11 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euxo pipefail
-          if [ "$VARIANT" = batched-mmio ]; then
-            python tools/patch_whpx_mmio.py qemu
-          fi
+          case "$VARIANT" in
+            control) ;;
+            batched-mmio) python tools/patch_whpx_mmio.py qemu ;;
+            *) echo 'Unknown diagnostic variant'; exit 1 ;;
+          esac
           git -C qemu diff --check
           git -C qemu diff
       - name: Build native ARM64 executable
