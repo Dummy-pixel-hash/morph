@@ -73,7 +73,10 @@ store(31, 10, 0x14)  # GICR_WAKER: clear ProcessorSleep
 label('wake')
 load(7, 10, 0x14)
 branch('wake', 0x37100007, 14, 5)  # tbnz w7,#2 (ChildrenAsleep)
-external = '--external-irq' in sys.argv
+sp804 = '--sp804' in sys.argv
+external = '--external-irq' in sys.argv or sp804
+spi = 43 if sp804 else 32
+assert not sp804 or ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv and '--rearm-before-eoi' not in sys.argv)
 timer_ppi = 30 if '--alternate-ppi' in sys.argv else 27
 mov(1, 1 << timer_ppi)
 store(1, 11, 0x80)   # GICR_IGROUPR0: timer PPI as group 1
@@ -83,16 +86,16 @@ mov(2, 0x80)
 store(2, 11, 0x400 + timer_ppi, byte=True)  # PPI 27 priority
 store(1, 11, 0x100)  # GICR_ISENABLER0
 if external:
-    # SPI 32, group 1, edge triggered, routed to affinity 0.
-    mov(1, 1)
+    # External SPI, group 1, routed to affinity 0.
+    mov(1, 1 << (spi - 32))
     store(1, 9, 0x84)
     store(1, 9, 0x184)
     store(1, 9, 0x284)
     mov(2, 0x80)
-    store(2, 9, 0x420, byte=True)
-    mov(2, 2)
+    store(2, 9, 0x400 + spi, byte=True)
+    mov(2, 0 if sp804 else 2)
     store(2, 9, 0xc08)
-    mov(2, 0x08006100)
+    mov(2, 0x08006000 + 8 * spi)
     store(31, 2)
     store(31, 2, 4)
     store(1, 9, 0x104)
@@ -129,6 +132,16 @@ else:
 mov(8, 0 if external else 1)
 msr(3, 3, 14, 3, 1, 8)  # Timer stays disabled for external interrupts
 isb()
+if sp804:
+    mov(21, 0x090d0000)
+    store(31, 21, 8)  # disable
+    mov(1, 1)
+    store(1, 21, 12)  # clear
+    mov(1, 62500)
+    store(1, 21)  # 62.5 ms at 1 MHz
+    mov(1, 0xe2)
+    store(1, 21, 8)  # periodic, 32-bit, interrupt enable
+    dsb()
 mov(13, 0)  # Count delivered interrupts
 mov(16, 0)  # Count foreground loop iterations
 emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
@@ -184,7 +197,7 @@ branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0xaa1c03fb)  # mov x27,x28: first interrupt return address
 label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
-emit(0x710000ff | ((32 if external else timer_ppi) << 10))  # cmp w7,#32 or #27
+emit(0x710000ff | ((spi if external else timer_ppi) << 10))  # cmp w7,#32 or #27
 branch('fail', 0x54000001, 19, 5)  # b.ne
 rearm_first = '--rearm-before-eoi' in sys.argv
 if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
@@ -204,6 +217,10 @@ if '--stress' in sys.argv and '--no-callback' not in sys.argv:
 if not rearm_first:
     msr(3, 3, 14, 3, 1, 31)  # disable virtual timer
     isb()
+if sp804:
+    mov(1, 1)
+    store(1, 21, 12)  # deassert before EOI
+    dsb()
 if '--early-eoi' not in sys.argv and not rearm_first:
     msr(3, 0, 12, 12, 1, 7)  # ICC_EOIR1_EL1
     isb()
@@ -235,6 +252,13 @@ elif '--periodic' in sys.argv:
         isb()
     emit(0xd69f03e0)  # eret
 label('done')
+if sp804:
+    store(31, 21, 8)
+    mov(1, 1)
+    store(1, 21, 12)
+    dsb()
+    load(22, 21, 8)  # report disabled control
+    load(23, 21, 0x14)  # report cleared MIS
 if rearm_first:
     msr(3, 3, 14, 3, 1, 31)
     isb()
