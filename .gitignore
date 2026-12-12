@@ -1,0 +1,13 @@
+/target
+*.iso
+*.wim
+*.esd
+*.qcow2
+*.vhd
+*.vhdx
+*.fd
+*.img
+*.log
+*.exe
+/.env
+/local/

@@ -1,0 +1,40 @@
+# MORPH
+
+Experimental native ARM64 Windows virtualization toolkit. Phase 1: establish a reliable, measurable WHPX baseline before building a VM manager or attempting x64 emulation.
+
+## Build
+
+On ARM64 Windows with native Rust and the Windows SDK:
+
+```powershell
+cargo build --release --offline
+.\target\release\morph.exe doctor
+.\target\release\morph.exe qemu-check C:\path\to\qemu-system-aarch64.exe
+```
+
+`doctor` creates a temporary WHPX partition, configures the ARM64 interrupt controller, creates and deletes a virtual CPU, then explicitly releases the partition. No guest RAM, disk or resident service is created. `qemu-check` reads only the PE header to reject non-ARM64 executables, then checks whether the build advertises WHPX. It does not establish guest boot compatibility.
+
+WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvpartitionpropertydatatypes
+
+## Design constraints
+
+- Zero third-party Rust dependencies; native ARM64; no background process when closed.
+- Hardware acceleration only for ARM64 guests; no silent fallback to CPU emulation.
+- User-provided Windows media and license; preserve host security settings.
+- First boot target: 2 vCPUs, 4 GiB guest RAM, sparse virtual disk, simple framebuffer. Validate Windows 11 TPM and UEFI requirements before installation.
+- Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims.
+- Keep VM storage out of the source repository and cloud-sync folders.
+
+## Installer smoke test
+
+```powershell
+.\target\release\morph.exe boot-test C:\path\to\qemu-system-aarch64.exe C:\path\to\Windows-arm64.iso C:\path\to\test-vm
+```
+
+Defaults to WHPX, one vCPU and 2 GiB RAM for the installer smoke test only. `--diagnostic-tcg` explicitly selects software emulation with two vCPUs. `--headless` exposes QMP over stdio without a network listener. No guest disk or network is attached. This is not a complete Windows 11 installation profile; the normal installation requires more memory, disk and TPM/security configuration.
+
+Status: WinPE/Windows 11 Setup verified with QEMU TCG on Snapdragon X; accelerated guest boot remains experimental. See `docs/boot-lab.md` for observed results.
+
+## License
+
+MORPH's own source code is MIT-licensed. QEMU is an external GPL-licensed dependency and is not bundled with this repository. Windows installation media and firmware are not distributed here; supply your own media and comply with its licensing terms.

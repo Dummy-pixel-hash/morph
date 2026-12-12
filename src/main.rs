@@ -1,0 +1,330 @@
+use std::{
+    env,
+    ffi::c_void,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    process::{Command, ExitCode},
+    ptr,
+};
+
+#[link(name = "WinHvPlatform")]
+unsafe extern "system" {
+    fn WHvGetCapability(code: u32, buffer: *mut c_void, size: u32, written: *mut u32) -> i32;
+    fn WHvCreatePartition(partition: *mut *mut c_void) -> i32;
+    fn WHvSetPartitionProperty(
+        partition: *mut c_void,
+        code: u32,
+        buffer: *const c_void,
+        size: u32,
+    ) -> i32;
+    fn WHvSetupPartition(partition: *mut c_void) -> i32;
+    fn WHvCreateVirtualProcessor(partition: *mut c_void, index: u32, flags: u32) -> i32;
+    fn WHvDeleteVirtualProcessor(partition: *mut c_void, index: u32) -> i32;
+    fn WHvDeletePartition(partition: *mut c_void) -> i32;
+}
+
+// WHV_ARM64_IC_PARAMETERS: Windows WHP ABI, with GICv3 and no LPIs.
+#[repr(C)]
+struct GicParameters {
+    mode: u32,
+    reserved: u32,
+    distributor: u64,
+    its_translator: u64,
+    reserved2: u32,
+    lpi_bits: u32,
+    timer_ppi: u32,
+    pmu_ppi: u32,
+    reserved3: [u32; 6],
+}
+
+fn check(hr: i32, operation: &str) -> Result<(), String> {
+    if hr < 0 {
+        Err(format!("{operation}: HRESULT 0x{:08X}", hr as u32))
+    } else {
+        Ok(())
+    }
+}
+
+struct Partition(*mut c_void);
+impl Drop for Partition {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WHvDeletePartition(self.0);
+            }
+        }
+    }
+}
+
+fn probe() -> Result<(), String> {
+    let mut present = 0u32;
+    let mut written = 0u32;
+    unsafe {
+        check(
+            WHvGetCapability(0, (&mut present as *mut u32).cast(), 4, &mut written),
+            "WHvGetCapability",
+        )?;
+        if present == 0 || written != 4 {
+            return Err("WHPX reports no available hypervisor".into());
+        }
+        println!("WHPX: hypervisor present");
+        let mut handle = ptr::null_mut();
+        check(WHvCreatePartition(&mut handle), "WHvCreatePartition")?;
+        let mut partition = Partition(handle);
+        println!("WHPX: partition created");
+        let count = 1u32;
+        check(
+            WHvSetPartitionProperty(partition.0, 0x1fff, (&count as *const u32).cast(), 4),
+            "set processor count",
+        )?;
+        let gic = GicParameters {
+            mode: 1,
+            reserved: 0,
+            distributor: 0x0800_0000,
+            its_translator: 0x0808_0000,
+            reserved2: 0,
+            lpi_bits: 0,
+            timer_ppi: 27,
+            pmu_ppi: 23,
+            reserved3: [0; 6],
+        };
+        check(
+            WHvSetPartitionProperty(
+                partition.0,
+                0x1012,
+                (&gic as *const GicParameters).cast(),
+                std::mem::size_of::<GicParameters>() as u32,
+            ),
+            "configure ARM64 GICv3",
+        )?;
+        check(WHvSetupPartition(partition.0), "WHvSetupPartition")?;
+        println!("WHPX: ARM64 partition configured");
+        check(
+            WHvCreateVirtualProcessor(partition.0, 0, 0),
+            "WHvCreateVirtualProcessor",
+        )?;
+        println!("WHPX: native virtual CPU created (no guest memory allocated)");
+        check(
+            WHvDeleteVirtualProcessor(partition.0, 0),
+            "WHvDeleteVirtualProcessor",
+        )?;
+        check(WHvDeletePartition(partition.0), "WHvDeletePartition")?;
+        partition.0 = ptr::null_mut();
+    }
+    println!("Probe complete; partition released.");
+    Ok(())
+}
+
+fn qemu_check(path: &Path) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let machine = pe_machine(&mut file).ok_or("Invalid Windows PE executable")?;
+    if machine != 0xaa64 {
+        return Err(format!(
+            "QEMU is not native ARM64: PE machine 0x{machine:04X}"
+        ));
+    }
+    drop(file);
+    let output = Command::new(path)
+        .args(["-accel", "help"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let accelerators = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || !accelerators.lines().any(|line| line.trim() == "whpx") {
+        return Err(format!(
+            "QEMU does not report WHPX support: {accelerators}{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    eprintln!("QEMU: native ARM64; WHPX accelerator available");
+    Ok(())
+}
+
+fn pe_machine(reader: &mut (impl Read + Seek)) -> Option<u16> {
+    let mut header = [0u8; 64];
+    reader.read_exact(&mut header).ok()?;
+    if &header[..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(header[0x3c..0x40].try_into().ok()?) as u64;
+    reader.seek(SeekFrom::Start(offset)).ok()?;
+    let mut signature = [0u8; 6];
+    reader.read_exact(&mut signature).ok()?;
+    if &signature[..4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes(signature[4..6].try_into().ok()?))
+}
+
+// A read-only installer-media smoke test, not an installed Windows VM.
+fn boot_test(qemu: &Path, iso: &Path, dir: &Path, tcg: bool, headless: bool) -> Result<(), String> {
+    let qemu = fs::canonicalize(qemu).map_err(|e| format!("QEMU: {e}"))?;
+    let iso = fs::canonicalize(iso).map_err(|e| format!("ISO: {e}"))?;
+    if !iso.is_file() {
+        return Err("ISO must be a file".into());
+    }
+    qemu_check(&qemu)?;
+    let share = qemu
+        .parent()
+        .ok_or("QEMU path has no parent")?
+        .join("share");
+    let firmware = share.join("edk2-aarch64-code.fd");
+    let vars_template = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
+        .into_iter()
+        .map(|name| share.join(name))
+        .find(|p| p.is_file())
+        .ok_or("Missing UEFI variables template")?;
+    if !firmware.is_file() {
+        return Err("Missing ARM64 UEFI firmware".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let vars = dir.join("vars.fd");
+    // Never overwrite an existing VM's NVRAM.
+    if !vars.exists() {
+        let mut source = fs::File::open(vars_template).map_err(|e| e.to_string())?;
+        let mut dest = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&vars)
+            .map_err(|e| e.to_string())?;
+        std::io::copy(&mut source, &mut dest).map_err(|e| e.to_string())?;
+    }
+    let drive_path = |p: &Path| p.to_string_lossy().replace(',', ",,");
+    let mut cmd = Command::new(&qemu);
+    cmd.arg("-L")
+        .arg(&share)
+        .args([
+            "-accel",
+            if tcg { "tcg,thread=multi" } else { "whpx" },
+            "-machine",
+            if tcg {
+                "virt,gic-version=3,msi=gicv2m,acpi=on"
+            } else {
+                "virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off"
+            },
+            "-cpu",
+            "max",
+            "-smp",
+            if tcg { "2" } else { "1" },
+            "-m",
+            "2048",
+        ])
+        .arg("-drive")
+        .arg(format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            drive_path(&firmware)
+        ))
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,file={}", drive_path(&vars)))
+        .args([
+            "-device",
+            "ramfb",
+            "-device",
+            "qemu-xhci",
+            "-device",
+            "usb-kbd",
+            "-device",
+            "usb-tablet",
+        ])
+        .arg("-drive")
+        .arg(format!(
+            "if=none,media=cdrom,format=raw,readonly=on,id=install,file={}",
+            drive_path(&iso)
+        ))
+        .args([
+            "-device",
+            "usb-storage,drive=install,bootindex=1",
+            "-nic",
+            "none",
+            "-no-reboot",
+        ])
+        .arg("-serial")
+        .arg(format!("file:{}", dir.join("serial.log").display()))
+        .args(["-display", if headless { "none" } else { "sdl" }]);
+    if headless {
+        cmd.args(["-qmp", "stdio"]);
+    }
+    eprintln!(
+        "MORPH: 2 GiB installer-only smoke test, {} (no disk, no network); press a key at the ISO boot prompt.",
+        if tcg {
+            "TCG diagnostic"
+        } else {
+            "WHPX, no fallback"
+        }
+    );
+    let status = cmd.status().map_err(|e| format!("QEMU launch: {e}"))?;
+    if !status.success() {
+        return Err(format!("QEMU exited: {status}"));
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.first().and_then(|a| a.to_str()) {
+        Some("doctor") | Some("probe") if args.len() == 1 => {
+            println!(
+                "MORPH {} | {}",
+                env!("CARGO_PKG_VERSION"),
+                env::consts::ARCH
+            );
+            probe()
+        }
+        Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
+        Some("boot-test")
+            if args.len() >= 4
+                && args[4..]
+                    .iter()
+                    .all(|a| a == "--diagnostic-tcg" || a == "--headless") =>
+        {
+            boot_test(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                args[4..].iter().any(|a| a == "--diagnostic-tcg"),
+                args[4..].iter().any(|a| a == "--headless"),
+            )
+        }
+        None | Some("--help") => {
+            println!(
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless]"
+            );
+            Ok(())
+        }
+        _ => Err("Unknown arguments; use morph --help".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("morph: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pe_parser_validates_architecture() {
+        let mut bytes = vec![0u8; 128];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&0xaa64u16.to_le_bytes());
+        assert_eq!(pe_machine(&mut std::io::Cursor::new(&bytes)), Some(0xaa64));
+        bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert_eq!(pe_machine(&mut std::io::Cursor::new(&bytes)), Some(0x8664));
+        assert_eq!(pe_machine(&mut std::io::Cursor::new(&bytes[..65])), None);
+        assert_eq!(pe_machine(&mut std::io::Cursor::new(b"bad")), None);
+    }
+    #[test]
+    fn arm64_gic_abi_layout() {
+        assert_eq!(std::mem::size_of::<GicParameters>(), 64);
+        assert_eq!(std::mem::align_of::<GicParameters>(), 8);
+    }
+}

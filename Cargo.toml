@@ -1,0 +1,15 @@
+[package]
+name = "morph"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Experimental lightweight ARM64 Windows virtualization toolkit"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
