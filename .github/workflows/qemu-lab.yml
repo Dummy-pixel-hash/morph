@@ -56,6 +56,7 @@ jobs:
             control) ;;
             batched-mmio) python tools/patch_whpx_mmio.py qemu ;;
             sp804) python tools/patch_sp804_qemu.py qemu ;;
+            sp804-batched) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_mmio.py qemu ;;
             *) echo 'Unknown diagnostic variant'; exit 1 ;;
           esac
           git -C qemu diff --check
