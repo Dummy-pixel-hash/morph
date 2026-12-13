@@ -256,6 +256,8 @@ fn word(b: &[u8], offset: usize) -> u64 {
 }
 
 pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Result<(), String> {
+    let deadline_wfi = refresh == "--deadline-wfi";
+    let kick = kick || deadline_wfi;
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
         return Err("Guest allocation failed".into());
@@ -301,7 +303,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         its_translator: 0x08080000,
         reserved2: 0,
         lpi_bits: 0,
-        timer_ppi: if matches!(refresh, "--alternate-ppi" | "--physical-timer") {
+        timer_ppi: if matches!(
+            refresh,
+            "--alternate-ppi" | "--physical-timer" | "--deadline-pended-ppi" | "--deadline-wfi"
+        ) {
             30
         } else {
             27
@@ -377,7 +382,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             | "--external-ppi"
             | "--software-ppi"
     );
-    let irq_code = if refresh == "--delayed-first-irq" {
+    let irq_code = if matches!(refresh, "--deadline-wfi" | "--native-wfi") {
+        include_bytes!("native_wfi_irq.bin")
+    } else if refresh == "--delayed-first-irq" {
         include_bytes!("native_delayed_first_irq.bin")
     } else if refresh == "--one-then-poll" {
         include_bytes!("native_one_then_poll.bin")
@@ -644,6 +651,19 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             let reason = u32::from_le_bytes(b[..4].try_into().unwrap());
             if kick && reason == 0xffffffff {
                 cancellations += 1;
+                if deadline_wfi && host_pended < 64 {
+                    let state = get(p.0, &[0x5800e, 0x5800f, 0x58011, X0 + 13])?;
+                    if state[0].low & 3 == 1
+                        && state[2].low.wrapping_sub(state[1].low) as i64 >= 0
+                        && state[3].low == host_pended
+                        && pend_diagnostic_ppi(p.0)?
+                    {
+                        host_pended += 1;
+                        if host_pended <= 2 || host_pended == 64 {
+                            println!("WFI deadline PPI27: {host_pended}, lateness_ticks={}", state[2].low.wrapping_sub(state[1].low));
+                        }
+                    }
+                }
                 continue;
             }
             if refresh == "--no-gic" {
@@ -841,6 +861,26 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                     next_ppi = Instant::now() + Duration::from_millis(62);
                     if host_pended <= 2 || host_pended == 64 {
                         println!("Host-pended PPI27: {host_pended}");
+                    }
+                }
+            }
+            if refresh == "--deadline-pended-ppi" && host_pended < 64 {
+                // Synthetic polling guest only. Hardware timer output is routed
+                // to unused PPI30; deliver PPI27 from the actual guest deadline.
+                let state = get(p.0, &[0x5800e, 0x5800f, 0x58011, X0 + 13])?;
+                let enabled_unmasked = state[0].low & 3 == 1;
+                let expired = state[2].low.wrapping_sub(state[1].low) as i64 >= 0;
+                if enabled_unmasked
+                    && expired
+                    && state[3].low == host_pended
+                    && pend_diagnostic_ppi(p.0)?
+                {
+                    host_pended += 1;
+                    if host_pended <= 2 || host_pended == 64 {
+                        println!(
+                            "Deadline-pended PPI27: {host_pended}, lateness_ticks={}",
+                            state[2].low.wrapping_sub(state[1].low)
+                        );
                     }
                 }
             }
