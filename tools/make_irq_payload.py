@@ -198,7 +198,7 @@ if '--counter-continuity' in sys.argv:
     emit(0xd5034fdf)  # Mask all exceptions
     msr(3, 3, 14, timer_crm, 1, 31)
     isb()
-    mov(19, 4096)
+    mov(19, 10000000 if '--counter-no-mmio' in sys.argv else 4096)
     mrs(3, 3, 14, 0, counter_op2, 24)
     mov(20, 1920000)  # Maximum permitted sample interval: 100 ms
     mov(21, 0)  # Guest-observed discontinuity count
@@ -218,7 +218,8 @@ if '--counter-continuity' in sys.argv:
     emit(0x910006b5)  # add x21,x21,#1
     label('counter_good')
     emit(0xaa1703f1)  # mov x17,x23
-    load(14, 0, 0x18)
+    if '--counter-no-mmio' not in sys.argv:
+        load(14, 0, 0x18)
     emit(0x91000610)  # Increment foreground count
     emit(0xf1000673)  # Decrement remaining iterations
     branch('counter_loop', 0x54000001, 19, 5)

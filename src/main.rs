@@ -437,6 +437,7 @@ fn run() -> Result<(), String> {
                             | "--counter-reference-time"
                             | "--counter-affinity-first"
                             | "--counter-affinity-last"
+                            | "--counter-no-mmio"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"

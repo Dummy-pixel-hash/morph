@@ -58,6 +58,12 @@ class TimerPayloadTests(unittest.TestCase):
             subprocess.run([sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output), *COMMON, '--counter-continuity'], check=True, capture_output=True, timeout=15)
             self.assertEqual(output.read_bytes(), (ROOT / 'src/native_counter_continuity.bin').read_bytes())
 
+    def test_counter_no_mmio_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'counter-no-mmio.bin'
+            subprocess.run([sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output), *COMMON, '--counter-continuity', '--counter-no-mmio'], check=True, capture_output=True, timeout=15)
+            self.assertEqual(output.read_bytes(), (ROOT / 'src/native_counter_no_mmio.bin').read_bytes())
+
     def test_original_control_digest(self):
         payload = (ROOT / 'src/native_irq.bin').read_bytes()
         self.assertEqual(hashlib.sha256(payload).hexdigest(), 'b15eb1a32e0935baa79dd6a89f812dff797a837f290cc8940943d78f42ad032c')

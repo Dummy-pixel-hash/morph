@@ -322,14 +322,16 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_wait_us = next_wait_us.clone();
     let cancel_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let watchdog_generation = cancel_generation.clone();
-    let counter_probe = matches!(
-        refresh,
-        "--counter-continuity"
-            | "--counter-continuity-kick"
-            | "--counter-reference-time"
-            | "--counter-affinity-first"
-            | "--counter-affinity-last"
-    );
+    let counter_no_mmio = refresh == "--counter-no-mmio";
+    let counter_probe = counter_no_mmio
+        || matches!(
+            refresh,
+            "--counter-continuity"
+                | "--counter-continuity-kick"
+                | "--counter-reference-time"
+                | "--counter-affinity-first"
+                | "--counter-affinity-last"
+        );
     let _affinity = if matches!(
         refresh,
         "--counter-affinity-first" | "--counter-affinity-last"
@@ -479,7 +481,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             | "--external-ppi"
             | "--software-ppi"
     );
-    let irq_code = if counter_probe {
+    let irq_code = if counter_no_mmio {
+        include_bytes!("native_counter_no_mmio.bin")
+    } else if counter_probe {
         include_bytes!("native_counter_continuity.bin")
     } else if matches!(refresh, "--deadline-timer-states" | "--native-timer-states") {
         include_bytes!("native_timer_states.bin")
@@ -1026,7 +1030,14 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     );
                                 }
                             }
-                            if counter_probe && (v[1].low != 4096 || reads != 4096) {
+                            let (expected_iterations, expected_reads) = if counter_no_mmio {
+                                (10_000_000, 0)
+                            } else {
+                                (4096, 4096)
+                            };
+                            if counter_probe
+                                && (v[1].low != expected_iterations || reads != expected_reads)
+                            {
                                 return Err("Counter workload completion mismatch".into());
                             }
                             if refresh == "--one-then-poll" && (v[1].low != 4096 || reads < 8192) {
@@ -1049,6 +1060,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                 let wall_seconds = start.elapsed().as_secs_f64();
                                 if elapsed_ticks < minimum_ticks
                                     || host_pended != expected_irqs
+                                    || wall_seconds < minimum_ticks as f64 / v[4].low as f64 - 0.01
                                     || (guest_seconds - wall_seconds).abs() > 0.1
                                 {
                                     return Err(format!(
