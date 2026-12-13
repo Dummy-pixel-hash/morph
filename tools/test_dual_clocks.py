@@ -16,6 +16,24 @@ FAIL = 'morph: Dual-clock ordering or duration failure\n'
 
 
 class DualClockTests(unittest.TestCase):
+    def test_soak_requires_one_gate_and_continuous_checkpoints(self):
+        header = ('Exchange VP0: low_ticks=0 high_ticks=1 local=0\n'
+                  'Exchange VP1: low_ticks=0 high_ticks=1 local=0\n'
+                  'Exchange gate met: attempts=5\n')
+        parts = [f'Burst {i}/31 wall_ms={1500*i}\n' + VPS.replace('250000', str(250000*i))
+                 .replace('0.6500', f'{1.5*i:.4f}') for i in range(1, 32)]
+        done = 'PASS: mode=--timed-soak ordered_handoffs=15499999 wall_ms=46500\n'
+        text = header + ''.join(parts) + done
+        self.assertEqual(len(dual.parse('timed-soak', text, 0)['bursts']), 31)
+        for bad in (header + text, text.replace(parts[1], ''), text.replace(parts[-1], ''),
+                    text.replace('turns=500000 ', 'turns=250000 ', 1),
+                    text.replace('peer=0 ', 'peer=1 ', 1), text.replace('wall_ms=3000\n', 'wall_ms=1550\n')):
+            with self.assertRaises(ValueError):
+                dual.parse('timed-soak', bad, 0)
+        stopped = header + parts[0] + parts[1].replace('local=0', 'local=1', 1).replace(
+            'max_local_ticks=0', 'max_local_ticks=4', 1) + FAIL
+        self.assertTrue(dual.parse('timed-soak', stopped, 1)['failed'])
+
     def test_peer_only_failure(self):
         failed = VPS.replace('peer=0', 'peer=2', 1).replace('max_peer_ticks=0', 'max_peer_ticks=13', 1)
         row = dual.parse('frozen', failed + FAIL, 1)

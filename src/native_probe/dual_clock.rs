@@ -54,7 +54,7 @@ const CODE: &[u32] = &[
     0x910005ad, // add x13, x13, #1
     0xf10004a5, // subs x5, x5, #1
     0x54fffcc1, // b.ne 6
-    MARKER,     // completion, not resumed
+    MARKER,     // burst complete; soak resumes at the acquire (index 6)
 ];
 
 // After the mailbox run, check adjacent reads on each VP without waiting
@@ -427,7 +427,10 @@ fn measurement(p: Handle, mode: &str, workload: Workload, data: &Memory) -> Resu
             correction = next as i64;
         }
     }
-    if matches!(mode, "--exchange-gated" | "--timed-gate" | "--timed-pairs") {
+    if matches!(
+        mode,
+        "--exchange-gated" | "--timed-gate" | "--timed-pairs" | "--timed-soak"
+    ) {
         exchange::preflight(p, data, mode != "--exchange-gated")?;
     }
     if mode == "--exchange" {
@@ -454,20 +457,13 @@ fn measurement(p: Handle, mode: &str, workload: Workload, data: &Memory) -> Resu
         i128::from(secondary) - i128::from(after),
         i128::from(secondary) - i128::from(before)
     );
-    let handle = p as usize;
     let start = Instant::now();
     let armed = matches!(mode, "--armed" | "--shared-armed");
     if armed {
         pause_at_first_read(p)?;
     }
-    // Keep both VPs running concurrently; only the watchdog may cancel them.
-    let (a, b) = thread::scope(|scope| {
-        let other = scope.spawn(move || finish_workload(handle as Handle, 1, workload, start));
-        let first = finish_workload(p, 0, workload, start);
-        (first, other.join())
-    });
-    let wall = start.elapsed();
-    let mut stats = [a?, b.map_err(|_| "VP1 worker panicked")??];
+    let mut stats = run_burst(p, workload, start)?;
+    let mut wall = start.elapsed();
     if armed {
         // Count the load serviced at the barrier but keep setup time out of
         // the steady-state latency histogram.
@@ -478,6 +474,45 @@ fn measurement(p: Handle, mode: &str, workload: Workload, data: &Memory) -> Resu
     if workload != Workload::Mailbox {
         return check_timers(p, wall, (workload == Workload::Poll).then_some(stats));
     }
+    let bursts = if mode == "--timed-soak" { 31 } else { 1 };
+    for burst in 1..=bursts {
+        if burst > 1 {
+            // Both VPs exited. Preserve turn, prior samples, origin, counts and
+            // mailbox across the gap. Never suspend partition time or regate.
+            thread::sleep(Duration::from_secs(1));
+            for vp in 0..2 {
+                set_vp(p, vp, &[PC, X0 + 5], &[BASE + 6 * 4, ROUNDS])?;
+            }
+            run_burst(p, workload, Instant::now())?;
+            wall = start.elapsed();
+        }
+        if bursts > 1 {
+            println!("Burst {burst}/{bursts} wall_ms={}", wall.as_millis());
+        }
+        check_mailbox(p, ROUNDS * burst, wall)?;
+    }
+    if mode == "--timed-pairs" {
+        local_pairs(p)?;
+    }
+    println!(
+        "PASS: mode={mode} ordered_handoffs={} wall_ms={}",
+        2 * ROUNDS * bursts - 1,
+        wall.as_millis()
+    );
+    Ok(())
+}
+
+fn run_burst(p: Handle, workload: Workload, start: Instant) -> Result<[PollStats; 2], String> {
+    let handle = p as usize;
+    thread::scope(|scope| {
+        let other = scope.spawn(move || finish_workload(handle as Handle, 1, workload, start));
+        let first = finish_workload(p, 0, workload, start);
+        let second = other.join().map_err(|_| "VP1 worker panicked")?;
+        Ok([first?, second?])
+    })
+}
+
+fn check_mailbox(p: Handle, turns: u64, wall: Duration) -> Result<(), String> {
     let mut last = None;
     let mut frequency = None;
     let mut failed = false;
@@ -486,18 +521,18 @@ fn measurement(p: Handle, mode: &str, workload: Workload, data: &Memory) -> Resu
         let v = get_vp(p, vp, &regs)?;
         let x = |n: usize| v[n - 4].low;
         let id = u64::from(vp);
-        if x(4) != ROUNDS * 2 + id
+        if x(4) != turns * 2 + id
             || x(5) != 0
             || x(6) == 0
             || x(7) & 0xff != id
-            || x(13) != ROUNDS
-            || x(14) != ROUNDS * 2 + id - 1
+            || x(13) != turns
+            || x(14) != turns * 2 + id - 1
             || x(15) == 0
             || x(16) != x(8)
             || last.is_some_and(|stamp| x(15) != stamp)
             || frequency.is_some_and(|hz| x(6) != hz)
-            || x(9) > ROUNDS
-            || x(10) > ROUNDS
+            || x(9) > turns
+            || x(10) > turns
             || (x(9) == 0) != (x(12) == 0)
             || (x(10) == 0) != (x(11) == 0)
         {
@@ -522,14 +557,6 @@ fn measurement(p: Handle, mode: &str, workload: Workload, data: &Memory) -> Resu
     if failed {
         return Err("Dual-clock ordering or duration failure".into());
     }
-    if mode == "--timed-pairs" {
-        local_pairs(p)?;
-    }
-    println!(
-        "PASS: mode={mode} ordered_handoffs={} wall_ms={}",
-        2 * ROUNDS - 1,
-        wall.as_millis()
-    );
     Ok(())
 }
 
@@ -587,6 +614,7 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 | "--exchange-gated"
                 | "--timed-gate"
                 | "--timed-pairs"
+                | "--timed-soak"
         )
     {
         return Err("Invalid dual-clock mode; see docs/native-timer-investigation.md".into());
@@ -720,7 +748,8 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let watchdog = scope.spawn(move || {
-            if rx.recv_timeout(Duration::from_secs(6)).is_ok() {
+            let seconds = if mode == "--timed-soak" { 60 } else { 6 };
+            if rx.recv_timeout(Duration::from_secs(seconds)).is_ok() {
                 return false;
             }
             // Retry cancellation if a VP was between its setup and workload run.

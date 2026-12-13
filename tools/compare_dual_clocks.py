@@ -10,7 +10,22 @@ import subprocess
 from firmware_probe import available_mib
 
 MODES = ('default', 'entry', 'common', 'frozen', 'calibrate')
-GATED = ('exchange-gated', 'timed-gate', 'timed-pairs')
+GATED = ('exchange-gated', 'timed-gate', 'timed-pairs', 'timed-soak')
+
+
+def parse_vps(output, expected):
+    stats = re.findall(r'^VP([01]): turns=(\d+) hz=(\d+) local=(\d+) peer=(\d+) '
+                       r'max_local_ticks=(\d+) max_peer_ticks=(\d+) guest_s=(-?[\d.]+)$',
+                       output, re.MULTILINE)
+    if [s[0] for s in stats] != ['0', '1'] or stats[0][2] != stats[1][2]:
+        raise ValueError('Missing or inconsistent VP results')
+    vps = []
+    for vp, turns, hz, local, peer, ml, mp, elapsed in stats:
+        if int(turns) != expected or int(hz) <= 0:
+            raise ValueError('Invalid workload')
+        vps.append(dict(vp=int(vp), hz=int(hz), local=int(local), peer=int(peer),
+                        max_local_ticks=int(ml), max_peer_ticks=int(mp), seconds=float(elapsed)))
+    return vps
 
 
 def parse(mode, output, code):
@@ -23,17 +38,30 @@ def parse(mode, output, code):
                     return dict(mode=mode, failed=True, rejected=reason, vps=[])
         if len(gates) != 1 or not 1 <= int(gates[0]) <= 64:
             raise ValueError('Missing or invalid clock gate')
-    stats = re.findall(r'^VP([01]): turns=(\d+) hz=(\d+) local=(\d+) peer=(\d+) '
-                       r'max_local_ticks=(\d+) max_peer_ticks=(\d+) guest_s=(-?[\d.]+)$',
-                       output, re.MULTILINE)
-    if [s[0] for s in stats] != ['0', '1'] or stats[0][2] != stats[1][2]:
-        raise ValueError('Missing or inconsistent VP results')
-    vps = []
-    for vp, turns, hz, local, peer, ml, mp, elapsed in stats:
-        if int(turns) != 250000 or int(hz) <= 0:
-            raise ValueError('Invalid workload')
-        vps.append(dict(vp=int(vp), hz=int(hz), local=int(local), peer=int(peer),
-                        max_local_ticks=int(ml), max_peer_ticks=int(mp), seconds=float(elapsed)))
+    bursts = []
+    if mode == 'timed-soak':
+        chunks = re.split(r'^Burst ', output, flags=re.MULTILINE)
+        if not 1 <= len(chunks) - 1 <= 31 or re.search(r'^VP[01]:', chunks[0], re.MULTILINE):
+            raise ValueError('Invalid burst count')
+        for i, chunk in enumerate(chunks[1:], 1):
+            header = re.match(rf'{i}/31 wall_ms=(\d+)\n', chunk)
+            if not header:
+                raise ValueError('Missing or out-of-order checkpoint')
+            ms = int(header[1])
+            samples = parse_vps(chunk, i * 250000)
+            if bursts and (ms < bursts[-1]['wall_ms'] + 999 or samples[0]['hz'] != bursts[0]['vps'][0]['hz']):
+                raise ValueError('Inconsistent checkpoint timing')
+            if not code or i < len(chunks) - 1:
+                if any(v['local'] or v['peer'] or v['seconds'] <= 0 or
+                       abs(v['seconds'] * 1000 - ms) > 101 for v in samples):
+                    raise ValueError('Invalid successful checkpoint')
+            bursts.append(dict(wall_ms=ms, vps=samples))
+        if not code and (len(bursts) != 31 or not output.rstrip().endswith(
+                f'PASS: mode=--timed-soak ordered_handoffs=15499999 wall_ms={ms}')):
+            raise ValueError('Incomplete soak')
+        vps = bursts[-1]['vps']
+    else:
+        vps = parse_vps(output, 250000)
     pairs = []
     ordering_failure = 'morph: Dual-clock ordering or duration failure' in output
     if mode == 'timed-pairs' and not ordering_failure:
@@ -47,7 +75,7 @@ def parse(mode, output, code):
             pairs.append(dict(vp=int(vp), reversals=int(count), max_ticks=int(worst)))
     if code == 0:
         if (ordering_failure or any(s['reversals'] for s in pairs)
-                or f'PASS: mode=--{mode} ordered_handoffs=499999 ' not in output
+                or (not bursts and f'PASS: mode=--{mode} ordered_handoffs=499999 ' not in output)
                 or any(v['peer'] or v['local'] or v['seconds'] <= 0 for v in vps)):
             raise ValueError('Invalid success record')
     elif code != 1 or not (ordering_failure or (pairs and 'morph: Adjacent counter reads failed after mailbox' in output)):
@@ -55,6 +83,8 @@ def parse(mode, output, code):
     row = dict(mode=mode, failed=bool(code), vps=vps)
     if pairs:
         row['pairs'] = pairs
+    if bursts:
+        row['bursts'] = bursts
     if mode in GATED:
         row['attempts'] = int(gates[0])
     return row
@@ -79,7 +109,8 @@ def main():
             for mode in rng.sample(args.modes, len(args.modes)):
                 if available_mib() < 1200:
                     raise SystemExit('Stopped before next probe: less than 1200 MiB available')
-                run = subprocess.run([str(exe), 'native-dual-clock', '--' + mode], timeout=13,
+                run = subprocess.run([str(exe), 'native-dual-clock', '--' + mode],
+                                     timeout=68 if mode == 'timed-soak' else 13,
                                      creationflags=subprocess.CREATE_NO_WINDOW,
                                      stdin=subprocess.DEVNULL, capture_output=True, text=True)
                 try:

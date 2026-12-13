@@ -205,6 +205,16 @@ python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe -
 
 Separate `--irq-timed` and `--mmio-timed` tests each admitted 5/6 partitions. One idle preflight could not narrow the interval; one MMIO preflight detected inconsistent samples. All ten admitted runs delivered 64 interrupts per VP. MMIO runs completed 84,395–88,160 reads per VP with no reads over 10 ms. These modes use a separate temporary RX page for the exchange code. They do not test an installed OS, migration, or timekeeping after a real VM reset. The separate two-VP QEMU experiment below uses a startup check, not a change to the single-VP build.
 
+### Repeated handoffs in one partition
+
+`--timed-soak` gates once and runs 31 bursts of 250,000 turns per VP, with a one-second host sleep between bursts. Both VPs exit at each boundary. Only the PC and remaining loop count are reset: prior timestamps, cumulative counters, mailbox and turn numbers carry over. No clock rewrites or partition-time suspension occur after preflight. Each checkpoint checks ordering and cumulative guest elapsed time against host wall time (100 ms tolerance). The watchdog is 60 seconds; the runner timeout is 68 seconds.
+
+```text
+python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe --out target/timer-lab/new-soak.jsonl --rounds 1 --modes timed-soak
+```
+
+One Snapdragon X run admitted on attempt 5 completed 15,499,999 ordered handoffs in 47.590 s with no local or peer regressions detected. VP elapsed times were 47.590014 and 47.589948 s. This probes discontinuities across repeated exits and idle gaps in one synthetic partition, not guest reset, sustained Windows execution or unobserved instants between samples.
+
 ### Experimental QEMU dual-VP clock gate
 
 `sp804-dual-gate` is a separate QEMU lab build, not a replacement for `sp804-host-origin`. It runs only with `MORPH_EXPERIMENTAL_DUAL_GATE=1` and requires two VPs with no additional CPU slots. Use `tools/launcher_smoke.py --dual-gate --cpus 2` with the pinned files below and the same private, bounded WinPE configuration and local references described in the Windows cold-boot comparison. Do not combine with `--host-origin`, TCG or DiskPart. The controller removes inherited clock flags, checks the acceptance and cleanup markers before keyboard input and after shutdown, and rejects WHPX register failures. After matching the guest `ver` response it issues the fixed read-only `set number` command. Check the resulting `NUMBER_OF_PROCESSORS` visually; neither the preflight nor QMP inventory proves guest SMP.
