@@ -435,6 +435,8 @@ fn run() -> Result<(), String> {
                             | "--counter-continuity"
                             | "--counter-continuity-kick"
                             | "--counter-reference-time"
+                            | "--counter-affinity-first"
+                            | "--counter-affinity-last"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"

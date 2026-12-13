@@ -123,6 +123,45 @@ unsafe extern "system" {
     ) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn GetCurrentThread() -> Handle;
+    fn GetProcessAffinityMask(
+        process: Handle,
+        process_mask: *mut usize,
+        system_mask: *mut usize,
+    ) -> i32;
+    fn SetThreadAffinityMask(thread: Handle, mask: usize) -> usize;
+}
+struct ThreadAffinity(usize);
+impl Drop for ThreadAffinity {
+    fn drop(&mut self) {
+        unsafe {
+            SetThreadAffinityMask(GetCurrentThread(), self.0);
+        }
+    }
+}
+fn pin_probe_thread(last: bool) -> Result<ThreadAffinity, String> {
+    let mut allowed = 0usize;
+    let mut system = 0usize;
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0
+        || allowed == 0
+    {
+        return Err("Cannot query process affinity".into());
+    }
+    let cpu = if last {
+        usize::BITS - 1 - allowed.leading_zeros()
+    } else {
+        allowed.trailing_zeros()
+    };
+    let previous = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) };
+    if previous == 0 {
+        return Err(format!(
+            "Cannot pin diagnostic thread: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    println!("Diagnostic calling thread pinned to logical CPU {cpu}, allowed mask={allowed:#x}");
+    Ok(ThreadAffinity(previous))
 }
 struct Memory(Handle);
 impl Drop for Memory {
@@ -285,8 +324,20 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_generation = cancel_generation.clone();
     let counter_probe = matches!(
         refresh,
-        "--counter-continuity" | "--counter-continuity-kick" | "--counter-reference-time"
+        "--counter-continuity"
+            | "--counter-continuity-kick"
+            | "--counter-reference-time"
+            | "--counter-affinity-first"
+            | "--counter-affinity-last"
     );
+    let _affinity = if matches!(
+        refresh,
+        "--counter-affinity-first" | "--counter-affinity-last"
+    ) {
+        Some(pin_probe_thread(refresh == "--counter-affinity-last")?)
+    } else {
+        None
+    };
     let kick = kick || deadline_wfi || refresh == "--counter-continuity-kick";
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {

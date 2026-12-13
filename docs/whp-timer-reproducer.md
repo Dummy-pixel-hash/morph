@@ -50,3 +50,7 @@ The internal cause is unknown. These results do not establish a supported transp
 - Is a fix available in a newer host hypervisor build?
 
 Additional measurements and payload variants: [native timer investigation](native-timer-investigation.md).
+
+## Additional guest-visible counter defect
+
+Checkout 1109df2 or later and run `native-irq-probe --counter-continuity` repeatedly. In 40 trials, three detected guest counter discontinuities despite the architectural timer being disabled and no cancellation exits. Independent guest arithmetic reported 20, 14 and 22 anomalies, matching host observations. The virtual counter occasionally jumped approximately 5.4 hours ahead before returning to its expected range. Consecutive ISB-separated counter reads could disagree. The cause remains unknown; the measurements are consistent with, but do not prove, intermittent virtual counter offset loss. Is there a supported way to diagnose or prevent this behavior?
