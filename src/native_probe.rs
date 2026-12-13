@@ -311,6 +311,21 @@ fn word(b: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
 
+fn host_counter() -> Result<u64, String> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let value: u64;
+        unsafe {
+            std::arch::asm!("isb", "mrs {value}, cntvct_el0", value = out(reg) value, options(nostack, preserves_flags));
+        }
+        Ok(value)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        Err("Host counter diagnostic requires native ARM64".into())
+    }
+}
+
 pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Result<(), String> {
     let adaptive = matches!(
         refresh,
@@ -324,8 +339,23 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_generation = cancel_generation.clone();
     let counter_no_mmio = matches!(
         refresh,
-        "--counter-no-mmio" | "--counter-init" | "--counter-init-offset"
+        "--counter-no-mmio"
+            | "--counter-init"
+            | "--counter-init-offset"
+            | "--counter-host-sample"
+            | "--counter-host-origin"
+            | "--counter-host-tuned"
     );
+    let host_origin = matches!(
+        refresh,
+        "--counter-host-origin"
+            | "--timer-host-origin"
+            | "--counter-host-tuned"
+            | "--timer-host-ahead-1ms"
+            | "--timer-host-behind-1ms"
+            | "--timer-host-behind-1s"
+    );
+    let sample_host = host_origin || refresh == "--counter-host-sample";
     let counter_probe = counter_no_mmio
         || matches!(
             refresh,
@@ -623,6 +653,50 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             get(p.0, &[0x58011])?[0].low
         );
     }
+    let host_before = if sample_host {
+        let before = host_counter()?;
+        if host_origin {
+            // Diagnostic offsets at the verified 19.2 MHz host frequency.
+            // These change the requested counter origin, not CNTVOFF directly.
+            let adjustment: i64 = match refresh {
+                "--counter-host-tuned" => {
+                    let ticks = match std::env::var("MORPH_DIAGNOSTIC_COUNTER_ADJUSTMENT") {
+                        Ok(value) => value
+                            .parse::<i64>()
+                            .map_err(|_| "Invalid diagnostic counter adjustment")?,
+                        Err(std::env::VarError::NotPresent) => 2_000,
+                        Err(_) => {
+                            return Err(
+                                "Invalid diagnostic counter adjustment environment variable".into(),
+                            );
+                        }
+                    };
+                    if !(-19_200..=19_200).contains(&ticks) {
+                        return Err(
+                            "Diagnostic counter adjustment must be within +/-19200 ticks".into(),
+                        );
+                    }
+                    ticks
+                }
+                "--timer-host-ahead-1ms" => 19_200,
+                "--timer-host-behind-1ms" => -19_200,
+                "--timer-host-behind-1s" => -19_200_000,
+                _ => 0,
+            };
+            let requested = before
+                .checked_add_signed(adjustment)
+                .ok_or("Counter origin overflow")?;
+            set(p.0, &[0x58011], &[requested])?;
+            let guest = get(p.0, &[0x58011])?[0].low;
+            let after = host_counter()?;
+            println!(
+                "Host-origin initialization: host_before={before}, guest={guest}, host_after={after}, requested_adjustment={adjustment}"
+            );
+        }
+        Some(before)
+    } else {
+        None
+    };
     if mmu {
         let tcr = 25u64 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) | (2 << 30);
         set(
@@ -1030,6 +1104,14 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     X0 + 28,
                                 ],
                             )?;
+                            if let Some(before) = host_before {
+                                println!(
+                                    "Host counter comparison: host_before={before}, host_after={}, guest_start={}, guest_end={}",
+                                    host_counter()?,
+                                    v[2].low,
+                                    v[3].low
+                                );
+                            }
                             let expected_irqs = if counter_probe {
                                 0
                             } else if refresh == "--one-then-poll" {
