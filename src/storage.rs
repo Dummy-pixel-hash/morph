@@ -258,6 +258,63 @@ pub fn private_disk(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Bind new experimental NVRAM to its verified code and template hashes.
+/// This detects accidental mixing, not malicious same-user changes.
+/// The caller holds the exclusive VM lock.
+pub fn bind_experimental_flash(
+    dir: &Path,
+    vars: &Path,
+    code: &str,
+    template: &str,
+) -> Result<(), String> {
+    if !crate::artifacts::valid_digest(code) || !crate::artifacts::valid_digest(template) {
+        return Err("Invalid firmware identity digest".into());
+    }
+    let identity = dir.join("experimental-vars.identity");
+    let expected = format!(
+        "MORPH-PFLASH-1\ncode={}\ntemplate={}\n",
+        code.to_ascii_lowercase(),
+        template.to_ascii_lowercase()
+    );
+    match fs::symlink_metadata(&identity) {
+        Ok(_) => {
+            check_existing(&identity)?;
+            if fs::metadata(&identity).map_err(|e| e.to_string())?.len() != expected.len() as u64
+                || fs::read(&identity).map_err(|e| e.to_string())? != expected.as_bytes()
+            {
+                return Err("Experimental variable flash belongs to a different firmware pair; use a separate VM directory".into());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(vars) {
+                Ok(_) => return Err("Existing experimental variables have no firmware identity; preserved unchanged. Use a new managed VM directory.".into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(&identity)
+                .map_err(|e| e.to_string())?;
+            let result = (|| {
+                check_file(&file, false)?;
+                file.write_all(expected.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| e.to_string())
+            })();
+            drop(file);
+            if result.is_err() {
+                let _ = fs::remove_file(&identity);
+            }
+            result
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Copy a clean flash template once, preserving existing guest variables on later boots.
 /// The caller holds the exclusive VM lock for the entire operation.
 pub fn initialize_flash(dir: &Path, destination: &Path, template: &Path) -> Result<(), String> {
@@ -365,6 +422,34 @@ mod tests {
             assert!(size_bytes(n).is_err());
         }
         assert_eq!(size_bytes(256).unwrap(), 256 * MIB);
+    }
+    #[test]
+    fn experimental_flash_identity_prevents_cross_firmware_reuse() {
+        let dir = env::temp_dir().join(format!(
+            "morph-flash-identity-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let lock = VmLock::acquire(&dir).unwrap();
+        let vars = dir.join("experimental-vars.fd");
+        let code = "a".repeat(64);
+        let template = "b".repeat(64);
+        fs::write(&vars, b"legacy state").unwrap();
+        assert!(bind_experimental_flash(&dir, &vars, &code, &template).is_err());
+        assert_eq!(fs::read(&vars).unwrap(), b"legacy state");
+        fs::remove_file(&vars).unwrap();
+        bind_experimental_flash(&dir, &vars, &code, &template).unwrap();
+        fs::write(&vars, b"new state").unwrap();
+        bind_experimental_flash(&dir, &vars, &code.to_uppercase(), &template).unwrap();
+        assert!(bind_experimental_flash(&dir, &vars, &"c".repeat(64), &template).is_err());
+        assert!(bind_experimental_flash(&dir, &vars, &code, &"c".repeat(64)).is_err());
+        assert_eq!(fs::read(&vars).unwrap(), b"new state");
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn flash_initialization_preserves_existing_state() {

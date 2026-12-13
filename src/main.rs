@@ -252,6 +252,11 @@ fn boot_test(
     });
     if persistent_flash {
         storage::check_optional(&vars)?;
+        if let (Some((_, vars_digest)), Some((_, code_digest))) =
+            (experimental_vars, experimental_hashes)
+        {
+            storage::bind_experimental_flash(&dir, &vars, code_digest, vars_digest)?;
+        }
         let template = match &vars_source {
             Some(path) => path.clone(),
             None => ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]

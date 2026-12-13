@@ -19,6 +19,21 @@ def local_path_key(path):
     return ntpath.normcase(ntpath.normpath(ntpath.abspath(value)))
 
 
+def block_progress(blocks):
+    """Keep aggregate I/O counters only; do not store guest data or paths."""
+    result = {}
+    for block in blocks:
+        name = block.get("device")
+        if name not in ("install", "private-disk", "pflash0", "pflash1"):
+            continue
+        stats = block.get("stats", {})
+        result[name] = {key: stats[key] for key in (
+            "rd_bytes", "wr_bytes", "rd_operations", "wr_operations",
+            "rd_total_time_ns", "wr_total_time_ns", "failed_rd_operations",
+            "failed_wr_operations") if isinstance(stats.get(key), int)}
+    return result
+
+
 def winpe_acceptance(args, execute, start):
     """Only send commands after matching explicit reference frames supplied by the tester."""
     def hashes(paths):
@@ -69,6 +84,14 @@ def winpe_acceptance(args, execute, start):
             frame = captures / f"frame-{frame_index:04d}-{int(elapsed):04d}s.ppm"
             execute("screendump", {"filename": str(frame.resolve())})
             digest = hashlib.sha256(frame.read_bytes()).hexdigest()
+            if getattr(args, "trace_io", False):
+                from firmware_probe import available_mib
+                sample = {"elapsed_s": round(time.monotonic() - start, 3),
+                          "phase": phase, "frame": frame.name, "sha256": digest,
+                          "host_available_mib": available_mib(),
+                          "blocks": block_progress(execute("query-blockstats"))}
+                with (captures / "progress.jsonl").open("a", encoding="utf-8") as progress:
+                    progress.write(json.dumps(sample) + "\n")
             if digest != last_digest:
                 print(f"{elapsed:.1f}s {phase}: new framebuffer {digest[:16]}", flush=True)
                 last_digest = digest
@@ -157,6 +180,8 @@ def run(args):
             raise ValueError("Long boot requires 60–1200 seconds, a new capture directory and all three explicit reference frame sets")
     if args.diskpart and not (long_boot and args.private_disk):
         raise ValueError("Diskpart acceptance requires a private disk and long boot")
+    if args.trace_io and not long_boot:
+        raise ValueError("I/O tracing requires a bounded long boot")
     if args.terminate_launcher and (long_boot or args.firmware_seconds):
         raise ValueError("Forced termination and timed firmware/WinPE boots are separate tests")
     if args.firmware_seconds and (long_boot or not 5 <= args.firmware_seconds <= 60 or not args.capture_dir):
@@ -333,6 +358,8 @@ if __name__ == "__main__":
     parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument("--trace-io", action="store_true",
+                        help="Sample aggregate block I/O and host RAM at framebuffer captures")
     parser.add_argument("--firmware-seconds", type=int, help="Bounded firmware capture without guest keyboard input")
     parser.add_argument("--setup-reference", type=pathlib.Path, action="append", default=[])
     parser.add_argument("--prompt-reference", type=pathlib.Path, action="append", default=[])

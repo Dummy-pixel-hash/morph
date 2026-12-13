@@ -43,6 +43,10 @@ Experimental headless boot (paired QEMU artifact from Actions run 49039256495 an
 
 Use the matching, independently hash-verified diagnostic artifacts. Experimental mode checks the pinned QEMU SHA256SUMS manifest, all listed executable/DLL bytes, and firmware before executing QEMU, and rejects additional unlisted executables/DLLs in its directory. For a different independently verified diagnostic build, supply `--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256`. This is integrity checking, not signature verification or validation of all QEMU data files and dependencies. This direct-BIOS mode does not persist UEFI variables and has no graphical frontend beyond QMP framebuffer capture. No automatic TCG fallback occurs. See `docs/boot-lab.md` and `docs/sp804-experiment.md` for measured results and limitations.
 
+## Persistent experimental firmware
+
+CI run 49072788418 produces separate 64 MiB code and variable images in `edk2-sp804-pflash` and a distinct security-capable `edk2-sp804-secure` variant. Use `--experimental-firmware` with the padded code image, `--experimental-hashes` with independent QEMU manifest and code SHA256 pins, and `--experimental-vars-template VARS.fd SHA256` with the matching padded variable template. The VM must be a managed directory under `%LOCALAPPDATA%\MORPH\vms`. The private writable flash is initialized once; its firmware code/template identity is checked on subsequent boots. Existing unbound experimental variable files are preserved and rejected rather than implicitly adopted. Use a new test VM directory for a new firmware pair. This identity is not a cryptographic authentication of guest variable contents. Secure Boot key enrollment and a functional virtual TPM remain unvalidated.
+
 ## Optional private NVMe disk (experimental)
 
 ```powershell

@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from launcher_smoke import local_path_key, winpe_acceptance
+from launcher_smoke import block_progress, local_path_key, winpe_acceptance
 from summarize_whpx_profile import parse, summarize
 
 
@@ -34,6 +34,17 @@ class PathTests(unittest.TestCase):
                          local_path_key(r'c:\users\example\code.fd'))
         self.assertNotEqual(local_path_key(r'\\?\C:\Users\Example\code.fd'),
                             local_path_key(r'C:\Users\Example\vars.fd'))
+
+
+class ProgressTests(unittest.TestCase):
+    def test_only_aggregate_known_device_counters(self):
+        self.assertEqual(block_progress([
+            {"device": "install", "stats": {"rd_bytes": 4096, "wr_bytes": 0,
+                "rd_operations": 1, "unrelated": "not captured"}},
+            {"device": "floppy0", "stats": {"rd_bytes": 1024}},
+            {"device": "private-disk", "stats": {"rd_bytes": 512, "wr_bytes": 0}},
+        ]), {"install": {"rd_bytes": 4096, "wr_bytes": 0, "rd_operations": 1},
+             "private-disk": {"rd_bytes": 512, "wr_bytes": 0}})
 
 
 class WinpeTests(unittest.TestCase):
