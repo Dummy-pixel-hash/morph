@@ -7,6 +7,7 @@ import pathlib
 import ntpath
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -15,7 +16,14 @@ import time
 def origin_environment(args, parent):
     """Never inherit experimental counter initialization into an unrelated run."""
     key = 'MORPH_EXPERIMENTAL_HOST_ORIGIN'
-    env = {k: v for k, v in parent.items() if k.upper() != key}
+    dual_key = 'MORPH_EXPERIMENTAL_DUAL_GATE'
+    env = {k: v for k, v in parent.items() if k.upper() not in (key, dual_key)}
+    if getattr(args, 'dual_gate', False):
+        if (args.host_origin is not None or args.cpus != 2 or args.tcg or args.terminate_launcher
+                or not args.experimental_hashes or not args.boot_seconds or args.diskpart
+                or args.firmware_seconds):
+            raise ValueError('Dual gate requires a pinned, two-vCPU WHPX cold boot without other diagnostics')
+        env[dual_key] = '1'
     if args.host_origin is not None:
         if (args.tcg or args.cpus != 1 or not args.boot_seconds or not args.experimental_hashes
                 or args.terminate_launcher):
@@ -30,6 +38,21 @@ def check_origin_marker(mode, stderr):
     count = stderr.splitlines().count(marker)
     if count != int(mode == 'on'):
         raise RuntimeError(f'Host-origin mode {mode}: unexpected initialization count {count}')
+
+
+def check_dual_gate(stderr):
+    # Fail closed before sending keys, and check again after shutdown.
+    check_origin_marker('off', stderr)
+    # A successful calibration alone cannot prove QEMU accepted its subsequent
+    # architectural register writes (in particular GICR base initialization).
+    if b'WHPX: Failed' in stderr or b'redistributor mismatch' in stderr:
+        raise RuntimeError('QEMU reported a WHPX initialization or execution failure')
+    lines = [line for line in stderr.splitlines() if line.startswith(b'MORPH: dual clock')]
+    if len(lines) == 2 and lines[1] == b'MORPH: dual clock preflight complete':
+        match = re.fullmatch(rb'MORPH: dual clock bounds accepted attempt=([1-9][0-9]?)', lines[0])
+        if match and int(match[1]) <= 64:
+            return int(match[1])
+    raise RuntimeError('Missing, rejected or inconsistent dual-clock preflight')
 
 
 def local_path_key(path):
@@ -136,7 +159,8 @@ def winpe_acceptance(args, execute, start):
 
     def type_command(command):
         # Fixed diagnostic commands only, no caller-provided text.
-        assert command in ("ver", "diskpart", "list disk")
+        if command not in ('ver', 'diskpart', 'list disk', 'set number'):
+            raise ValueError('Unexpected guest diagnostic')
         for char in command:
             send("spc" if char == " " else char)
             time.sleep(0.18)
@@ -190,12 +214,23 @@ def winpe_acceptance(args, execute, start):
                 matched_s[phase] = round(elapsed, 3)
                 version_frame = frame
                 print(f"{elapsed:.1f}s: version reference matched", flush=True)
-                if not args.diskpart:
+                if getattr(args, 'dual_gate', False):
+                    # cmd.exe prints variables starting with NUMBER; no assignment.
+                    type_command('set number')
+                    phase, phase_start = 'processor-result', time.monotonic()
+                    next_capture = phase_start + 5
+                elif args.diskpart:
+                    type_command('diskpart')
+                    phase, phase_start = 'diskpart-start', time.monotonic()
+                    next_capture = phase_start + 10
+                else:
                     return {"version_frame": str(frame), "version_reference_matched": True,
                             "matched_s": matched_s}
-                type_command("diskpart")
-                phase, phase_start = "diskpart-start", time.monotonic()
-                next_capture = phase_start + 10
+            elif phase == 'processor-result' and now - phase_start >= 5:
+                print('Captured guest processor count for visual inspection', flush=True)
+                return {'version_frame': str(version_frame), 'version_reference_matched': True,
+                        'processor_frame': str(frame), 'processor_count_verified': False,
+                        'matched_s': matched_s}
             elif phase == "diskpart-start" and now - phase_start >= 10 and (
                     operator_review and reviewed_frame_matches(captures, phase, digest)):
                 matched_s[phase] = round(elapsed, 3)
@@ -293,6 +328,7 @@ def run(args):
     start = time.monotonic()
     try:
         proc = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                 stderr=stderr, text=True, encoding="utf-8", errors="replace", bufsize=1)
     except Exception:
         if stderr:
@@ -385,6 +421,7 @@ def run(args):
                 raise RuntimeError(f"Unexpected private disk configuration: {disk}")
             if args.verify_lock:
                 result = subprocess.run([str(args.morph), "disk-create", args.vm.name, "256"],
+                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                         capture_output=True, text=True, timeout=10)
                 if result.returncode == 0 or "VM lock unavailable" not in result.stderr:
                     raise RuntimeError(f"Concurrent disk create was not rejected by VM lock: {result}")
@@ -406,6 +443,10 @@ def run(args):
         if args.terminate_launcher:
             verify_interruption(proc, cpus[0])
             return
+        if args.dual_gate:
+            gate_log = args.capture_dir / 'launcher-stderr.log'
+            gate_attempts = check_dual_gate(gate_log.read_bytes())
+            print(f'Dual-clock preflight accepted at attempt {gate_attempts}', flush=True)
         if long_boot:
             result = winpe_acceptance(args, execute, start)
         if args.firmware_seconds:
@@ -417,6 +458,10 @@ def run(args):
         if code:
             raise RuntimeError(f"Launcher exited {code}")
         if long_boot:
+            if args.dual_gate:
+                if check_dual_gate(gate_log.read_bytes()) != gate_attempts:
+                    raise RuntimeError('Clock preflight changed during boot')
+                result['dual_gate_attempts'] = gate_attempts
             if args.host_origin is not None:
                 check_origin_marker(args.host_origin, (args.capture_dir / 'launcher-stderr.log').read_bytes())
                 result['host_origin'] = args.host_origin
@@ -451,6 +496,8 @@ if __name__ == "__main__":
     parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument('--dual-gate', action='store_true',
+                        help='Two-vCPU lab build only; require preflight and capture WinPE processor count')
     parser.add_argument('--host-origin', choices=('on', 'off'),
                         help='Experimental single-vCPU WHPX cold boot only; checks QEMU initialization marker')
     parser.add_argument("--trace-io", action="store_true",

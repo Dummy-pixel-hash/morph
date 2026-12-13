@@ -134,7 +134,9 @@ fn qemu_check(path: &Path) -> Result<(), String> {
         ));
     }
     drop(file);
+    use std::os::windows::process::CommandExt;
     let output = Command::new(&path)
+        .creation_flags(process::CREATE_NO_WINDOW)
         .current_dir(path.parent().ok_or("QEMU path has no parent")?)
         .args(["-accel", "help"])
         .output()

@@ -62,7 +62,9 @@ def probe(qemu, root, accel, seconds, memory, display, dma, serial_only=False, i
     messages = queue.Queue()
     start = time.monotonic()
     with (run / 'stderr.log').open('wb') as err, (run / 'qmp.jsonl').open('w', encoding='utf-8') as log:
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, encoding='utf-8', errors='replace', bufsize=1)
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                                text=True, encoding='utf-8', errors='replace', bufsize=1)
         def reader():
             for line in proc.stdout:
                 try:

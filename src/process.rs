@@ -100,6 +100,7 @@ unsafe extern "system" {
 
 const HANDLE_LIST: usize = 0x0002_0002;
 const JOB_LIST: usize = 0x0002_000d;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -340,6 +341,11 @@ pub fn spawn(command: &Command, job: Handle) -> io::Result<Process> {
     startup.startup.stdout = stdout.0;
     startup.startup.stderr = stderr.0;
     startup.attrs = attrs.ptr();
+    // The headless QMP child inherits pipes, not an interactive console.
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if command.get_args().any(|arg| arg == "-qmp") {
+        flags |= CREATE_NO_WINDOW;
+    }
     let mut info: ProcessInformation = unsafe { std::mem::zeroed() };
     if unsafe {
         CreateProcessW(
@@ -348,7 +354,7 @@ pub fn spawn(command: &Command, job: Handle) -> io::Result<Process> {
             ptr::null(),
             ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            flags,
             ptr::null(),
             directory.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
             &mut startup.startup,

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from launcher_smoke import (block_progress, check_storage_inventory, local_path_key,
-                            origin_environment, check_origin_marker, reviewed_frame_matches,
+                            origin_environment, check_origin_marker, check_dual_gate, reviewed_frame_matches,
                             winpe_acceptance)
 from summarize_whpx_profile import parse, summarize
 from summarize_boot_progress import summarize_progress
@@ -118,6 +118,35 @@ class OriginTests(unittest.TestCase):
             with patch.object(args, key, value), self.assertRaises(ValueError):
                 origin_environment(args, parent)
 
+    def test_two_vp_profile_cannot_be_inherited_or_mixed(self):
+        key = 'MORPH_EXPERIMENTAL_DUAL_GATE'
+        single = 'MORPH_EXPERIMENTAL_HOST_ORIGIN'
+        parent = {key.lower(): '1', single: '1', 'PATH': 'unchanged'}
+        args = types.SimpleNamespace(host_origin=None, cpus=2, tcg=False, terminate_launcher=False,
+                                     boot_seconds=240, experimental_hashes=['a', 'b'], diskpart=False,
+                                     firmware_seconds=None, dual_gate=False)
+        self.assertEqual(origin_environment(args, parent), {'PATH': 'unchanged'})
+        args.dual_gate = True
+        self.assertEqual(origin_environment(args, parent), {'PATH': 'unchanged', key: '1'})
+        for name, value in [('host_origin', 'on'), ('cpus', 1), ('cpus', 3), ('tcg', True),
+                            ('experimental_hashes', None), ('boot_seconds', None), ('diskpart', True),
+                            ('terminate_launcher', True), ('firmware_seconds', 10)]:
+            with patch.object(args, name, value), self.assertRaises(ValueError):
+                origin_environment(args, parent)
+
+    def test_dual_gate_requires_one_bounded_success_in_order(self):
+        attempt = b'MORPH: dual clock bounds accepted attempt=64\r\n'
+        done = b'MORPH: dual clock preflight complete\r\n'
+        ok = attempt + done
+        self.assertEqual(check_dual_gate(ok), 64)
+        for bad in (b'', done, attempt, done + attempt, ok * 2, ok.replace(b'64', b'65'),
+                    ok.replace(b'64', b'0'), ok + b'MORPH: dual clock preflight rejected\n',
+                    ok + b'qemu: WHPX: Failed to set register 00063000, hr=c0350015\n',
+                    ok + b'MORPH: VP1 redistributor mismatch',
+                    b'WHPX experimental host-origin initialized\n' + ok):
+            with self.assertRaises(RuntimeError):
+                check_dual_gate(bad)
+
     def test_require_marker_exactly_once_only_when_enabled(self):
         marker = b'WHPX experimental host-origin initialized\r\n'
         check_origin_marker('on', b'other status\n' + marker)
@@ -129,6 +158,12 @@ class OriginTests(unittest.TestCase):
 
 class WinpeTests(unittest.TestCase):
     def test_bounded_reference_gated_commands(self):
+        self.run_commands(False)
+
+    def test_count_only_after_version_and_requires_visual_review(self):
+        self.run_commands(True)
+
+    def run_commands(self, dual):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             vm = root / "vm"
@@ -143,7 +178,8 @@ class WinpeTests(unittest.TestCase):
             (vm / "serial.log").write_bytes(b"BdsDxe: starting Boot")
             args = types.SimpleNamespace(vm=vm, capture_dir=captures, boot_seconds=100,
                 setup_reference=references["setup"], prompt_reference=references["prompt"],
-                version_reference=references["version"], diskpart=True, allow_reviewed_frames=True)
+                version_reference=references["version"], diskpart=not dual, dual_gate=dual,
+                allow_reviewed_frames=True)
             import hashlib, json
             approved = hashlib.sha256(b'diskpart').hexdigest()
             (captures / 'approved-frames.json').write_text(json.dumps({'diskpart-start': [approved]}))
@@ -168,7 +204,9 @@ class WinpeTests(unittest.TestCase):
                             command = "".join(typed)
                             typed.clear()
                             commands.append(command)
-                            screen[0] = {"ver": "version", "diskpart": "diskpart",
+                            if command == 'set number':
+                                self.assertEqual(screen[0], 'version')
+                            screen[0] = {"ver": "version", "diskpart": "diskpart", 'set number': 'count',
                                          "list disk": "diskpart-result"}[command]
                     else:
                         typed.append(" " if keys[0] == "spc" else keys[0])
@@ -177,6 +215,11 @@ class WinpeTests(unittest.TestCase):
                  patch("launcher_smoke.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = winpe_acceptance(args, execute, 0)
+            if dual:
+                self.assertEqual(commands, ['ver', 'set number'])
+                self.assertFalse(result['processor_count_verified'])
+                self.assertEqual(pathlib.Path(result['processor_frame']).read_bytes(), b'count')
+                return
             self.assertEqual(commands, ["ver", "diskpart", "list disk"])
             self.assertTrue(result["version_reference_matched"])
             self.assertLess(result['matched_s']['setup'], result['matched_s']['prompt'])
