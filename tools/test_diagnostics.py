@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from launcher_smoke import block_progress, check_storage_inventory, local_path_key, reviewed_frame_matches, winpe_acceptance
 from summarize_whpx_profile import parse, summarize
+from summarize_boot_progress import summarize_progress
 
 
 class ProfileTests(unittest.TestCase):
@@ -45,6 +46,23 @@ class ProgressTests(unittest.TestCase):
             {"device": "private-disk", "stats": {"rd_bytes": 512, "wr_bytes": 0}},
         ]), {"install": {"rd_bytes": 4096, "wr_bytes": 0, "rd_operations": 1},
              "private-disk": {"rd_bytes": 512, "wr_bytes": 0}})
+
+
+class BootProgressTests(unittest.TestCase):
+    def test_progress_summary_and_invalid_counters(self):
+        def sample(t, count, digest):
+            return {'elapsed_s': t, 'phase': 'setup', 'frame': str(t), 'sha256': digest,
+                    'host_available_mib': 4096 - t,
+                    'blocks': {'install': {'rd_bytes': count, 'wr_bytes': 0}}}
+        rows = [sample(1, 0, 'a'), sample(15, 4096, 'a'), sample(30, 4096, 'b')]
+        result = summarize_progress(rows)
+        self.assertEqual(result['devices']['install']['last_observed_activity_s'], 15)
+        self.assertEqual(result['minimum_sampled_host_ram_mib'], 4066)
+        self.assertEqual(len(result['frame_transitions']), 2)
+        with self.assertRaises(ValueError):
+            summarize_progress(rows + [sample(45, 0, 'b')])
+        with self.assertRaises(ValueError):
+            summarize_progress(list(reversed(rows)))
 
 
 class InventoryTests(unittest.TestCase):
