@@ -55,6 +55,19 @@ def isb():
 def dsb():
     emit(0xd5033f9f)
 
+def counter_bracket(first):
+    # Read the guest-visible physical, virtual, physical counts in order.
+    # Do not assume the guest physical count has the host clock's origin.
+    for register, op2 in enumerate((1, 2, 1), first):
+        isb()
+        mrs(3, 3, 14, 0, op2, register)
+    isb()
+
+bracket = '--counter-bracket' in sys.argv
+if bracket and not ('--counter-continuity' in sys.argv and '--counter-no-mmio' in sys.argv
+                    and '--physical-timer' not in sys.argv):
+    raise SystemExit('Counter bracket requires the virtual counter-only no-MMIO workload')
+
 mov(0, 0x09000000)
 mov(1, 0x60)
 store(1, 0, 0x2c)
@@ -198,6 +211,8 @@ if '--counter-continuity' in sys.argv:
     emit(0xd5034fdf)  # Mask all exceptions
     msr(3, 3, 14, timer_crm, 1, 31)
     isb()
+    if bracket:
+        counter_bracket(2)  # x2..4 at workload entry
     mov(19, 10000000 if '--counter-no-mmio' in sys.argv else 4096)
     mrs(3, 3, 14, 0, counter_op2, 24)
     mov(20, 1920000)  # Maximum permitted sample interval: 100 ms
@@ -220,6 +235,8 @@ if '--counter-continuity' in sys.argv:
     label('counter_bad')
     emit(0x910006b5)  # add x21,x21,#1
     if '--counter-no-mmio' in sys.argv:
+        if bracket:
+            counter_bracket(5)  # x5..7 after the latest detected anomaly
         emit(0xaa1103e9)  # mov x9,x17: previous sample
         emit(0xaa1603ea)  # mov x10,x22: first sample
         emit(0xaa1703eb)  # mov x11,x23: second sample
@@ -374,6 +391,8 @@ elif '--periodic' in sys.argv:
         isb()
     emit(0xd69f03e0)  # eret
 label('done')
+if bracket:
+    counter_bracket(27)  # x27..29 at completion (no IRQ return addresses)
 if sp804:
     store(31, 21, 8)
     mov(1, 1)

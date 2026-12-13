@@ -125,6 +125,12 @@ Use a new output path each time. The runner starts one windowless diagnostic at 
 
 A follow-up `--pair --rounds 80 --seed 31415` produced backward steps in **6/80 entry runs and 3/80 calibrated runs**. Median absolute pre-loop midpoints were 849.25 and 4.25 ticks respectively. The three failed calibrated runs had 445, 571 and 3 iterations with backward steps. Their last anomalous triplets showed reversals of 63, 62 and 62 ticks (about 3.2–3.3 µs), not necessarily the worst step in each run. Maximum spread among host elapsed readings was 4 µs. Even a near-zero estimated midpoint does not guarantee a monotonic clock. The initial 0/32 result did not hold up; these samples do not establish a reliable failure-rate reduction.
 
+### In-guest clock reference check
+
+The separate `--bracket-default`, `--bracket-entry` and `--bracket-calibrate` probes test whether the guest can estimate the residual offset more precisely than the stopped-VP API query. Each captures `CNTPCT_EL0`, `CNTVCT_EL0`, `CNTPCT_EL0` in order with ISBs, saving registers at loop entry, after the last detected anomaly (if present) and at completion. The anomaly snapshot is taken **after** detection and cannot identify the exact moment of a reversal. This uses a separate payload; the original counter workloads and timer delivery remain unchanged.
+
+On this host all 12 trials (four per mode) returned **zero** for both guest-visible physical counter samples at both endpoints, while virtual time advanced. The diagnostic rejects a reference that does not advance. These failures mean the guest physical counter was unusable as a reference on this configuration, not that host physical time stopped or that all 12 runs had virtual clock regressions. This test does not program the physical timer or modify Windows ACPI tables.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.

@@ -338,10 +338,13 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_wait_us = next_wait_us.clone();
     let cancel_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let watchdog_generation = cancel_generation.clone();
-    let clock_probe = matches!(
+    let bracket = matches!(
         refresh,
-        "--clock-default" | "--clock-early" | "--clock-entry" | "--clock-calibrate"
+        "--bracket-default" | "--bracket-entry" | "--bracket-calibrate"
     );
+    let calibrate = matches!(refresh, "--clock-calibrate" | "--bracket-calibrate");
+    let at_entry = calibrate || matches!(refresh, "--clock-entry" | "--bracket-entry");
+    let clock_probe = bracket || at_entry || matches!(refresh, "--clock-default" | "--clock-early");
     let counter_no_mmio = clock_probe
         || matches!(
             refresh,
@@ -521,7 +524,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             | "--external-ppi"
             | "--software-ppi"
     );
-    let irq_code = if counter_no_mmio {
+    let irq_code = if bracket {
+        include_bytes!("native_counter_bracket.bin")
+    } else if counter_no_mmio {
         include_bytes!("native_counter_no_mmio.bin")
     } else if counter_probe {
         include_bytes!("native_counter_continuity.bin")
@@ -954,7 +959,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 WHvRunVirtualProcessor(p.0, 0, (&mut context as *mut ExitContext).cast(), 272)
             };
             let status = if let Some(trace) = &mut trace {
-                if exit_index == 0 && matches!(refresh, "--clock-entry" | "--clock-calibrate") {
+                if exit_index == 0 && at_entry {
                     clocks::initialize(p.0)?;
                 }
                 // The unchanged payload has no foreground exits between W and PASS.
@@ -1094,7 +1099,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                             return Err("Invalid IRQ serial marker".into());
                         }
                         serial.push(value as u8);
-                        if refresh == "--clock-calibrate" && serial == b"A\nG\nW\n" {
+                        if calibrate && serial == b"A\nG\nW\n" {
                             clocks::calibrate(p.0)?;
                         }
                         if clock_probe && (serial == b"A\nG\nW\n" || serial == b"A\nG\nW\nP") {
@@ -1185,6 +1190,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     {
                                         return Err("Unexpected counter-only exit sequence".into());
                                     }
+                                    if bracket {
+                                        clocks::guest_brackets(p.0, guest_anomalies != 0)?;
+                                    }
                                     trace.report(v[2].low, v[3].low, v[4].low)?;
                                 }
                                 if counter_anomalies != 0 || guest_anomalies != 0 {
@@ -1221,14 +1229,17 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     ));
                                 }
                             }
+                            let elr = if counter_probe {
+                                String::new()
+                            } else {
+                                format!(", first/last ELR={:#x}/{:#x}", v[5].low, v[6].low)
+                            };
                             println!(
-                                "PASS: IRQs={}, foreground={}, MMIO reads={reads}, guest seconds={:.6}, host ms={}, activity_nonzero={activity_nonzero}, first/last ELR={:#x}/{:#x}, batched={batched}",
+                                "PASS: IRQs={}, foreground={}, MMIO reads={reads}, guest seconds={:.6}, host ms={}, activity_nonzero={activity_nonzero}{elr}, batched={batched}",
                                 v[0].low,
                                 v[1].low,
                                 (v[3].low - v[2].low) as f64 / v[4].low as f64,
-                                start.elapsed().as_millis(),
-                                v[5].low,
-                                v[6].low
+                                start.elapsed().as_millis()
                             );
                             println!(
                                 "MMIO run latency: reads over 10ms={slow_reads}, maximum={max_read_us}us, mmu={mmu}, cancellations={cancellations}, kick={kick}"

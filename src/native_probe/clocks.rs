@@ -1,5 +1,5 @@
 //! Host observations for the synthetic counter-only guest. No VM boot path uses this.
-use super::{Handle, get, host_counter, set};
+use super::{Handle, X0, get, host_counter, set};
 
 const CNTVCT: u32 = 0x58011;
 
@@ -137,6 +137,43 @@ pub(super) fn offset(p: Handle) -> Result<(i128, i128), String> {
     ))
 }
 
+// Read snapshots saved by the guest; no host calls in the measured loop.
+// The anomaly snapshot follows detection, so it may already show recovery.
+pub(super) fn guest_brackets(p: Handle, anomaly: bool) -> Result<(), String> {
+    let mut previous = None;
+    for (name, first) in [("start", 2), ("after_anomaly", 5), ("end", 27)] {
+        if first == 5 && !anomaly {
+            continue;
+        }
+        let reg = X0 + first;
+        let v = get(p, &[reg, reg + 1, reg + 2])?;
+        let lo = i128::from(v[0].low) - i128::from(v[1].low);
+        let hi = i128::from(v[2].low) - i128::from(v[1].low);
+        println!(
+            "Guest P-V {name}: low_ticks={lo} high_ticks={hi} p0={} virtual={} p1={}",
+            v[0].low, v[1].low, v[2].low
+        );
+        validate_bracket(previous, v[0].low, v[2].low, first == 27)?;
+        previous = Some(v[2].low);
+    }
+    Ok(())
+}
+
+fn validate_bracket(
+    previous: Option<u64>,
+    first: u64,
+    last: u64,
+    final_sample: bool,
+) -> Result<(), String> {
+    if first > last || previous.is_some_and(|value| first < value) {
+        return Err("Guest physical counter bracket went backwards".into());
+    }
+    if final_sample && previous == Some(first) {
+        return Err("Guest physical counter did not advance between snapshots".into());
+    }
+    Ok(())
+}
+
 pub(super) fn initialize(p: Handle) -> Result<(), String> {
     set(p, &[CNTVCT], &[host_counter()?])
 }
@@ -170,6 +207,14 @@ pub(super) fn calibrate(p: Handle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_nonadvancing_or_regressing_physical_reference() {
+        assert!(validate_bracket(None, 1, 1, false).is_ok());
+        assert!(validate_bracket(Some(1), 2, 2, true).is_ok());
+        assert!(validate_bracket(Some(0), 0, 0, true).is_err());
+        assert!(validate_bracket(Some(2), 1, 3, false).is_err());
+        assert!(validate_bracket(None, 3, 2, false).is_err());
+    }
     #[test]
     fn independent_scales_and_negative_deltas() {
         assert_eq!(micros(19_200_000, 19_200_000).unwrap(), 1_000_000);

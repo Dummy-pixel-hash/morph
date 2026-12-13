@@ -64,6 +64,24 @@ class TimerPayloadTests(unittest.TestCase):
             subprocess.run([sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output), *COMMON, '--counter-continuity', '--counter-no-mmio'], check=True, capture_output=True, timeout=15)
             self.assertEqual(output.read_bytes(), (ROOT / 'src/native_counter_no_mmio.bin').read_bytes())
 
+    def test_counter_bracket_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'bracket.bin'
+            command = [sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output),
+                       *COMMON, '--counter-bracket']
+            wrong = subprocess.run(command, capture_output=True, timeout=15)
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertFalse(output.exists())
+            subprocess.run([*command, '--counter-continuity', '--counter-no-mmio'],
+                           check=True, capture_output=True, timeout=15)
+            data = output.read_bytes()
+            self.assertEqual(len(data), 4096)
+            self.assertEqual(data, (ROOT / 'src/native_counter_bracket.bin').read_bytes())
+            for first in (2, 5, 27):
+                words = [0xd5033fdf, 0xd53be020 + first, 0xd5033fdf, 0xd53be040 + first + 1,
+                         0xd5033fdf, 0xd53be020 + first + 2, 0xd5033fdf]
+                self.assertEqual(data.count(b''.join(w.to_bytes(4, 'little') for w in words)), 1)
+
     def test_original_control_digest(self):
         payload = (ROOT / 'src/native_irq.bin').read_bytes()
         self.assertEqual(hashlib.sha256(payload).hexdigest(), 'b15eb1a32e0935baa79dd6a89f812dff797a837f290cc8940943d78f42ad032c')
