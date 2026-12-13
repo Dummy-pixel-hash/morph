@@ -48,6 +48,21 @@ class TimerPayloadTests(unittest.TestCase):
             subprocess.run(cmd, check=True, capture_output=True, timeout=15)
             self.assertEqual(output.read_bytes(), (ROOT / 'src/native_dual_wfi.bin').read_bytes())
 
+    def test_dual_mmio_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'dual-mmio.bin'
+            flags = [f for f in COMMON if f not in ('--poll', '--no-barriers')]
+            command = [sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output),
+                       '--dual-mmio', *flags]
+            result = subprocess.run([*command, '--dual-wfi'], capture_output=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+            subprocess.run(command, check=True, capture_output=True, timeout=15)
+            payload = output.read_bytes()
+            self.assertEqual(payload, (ROOT / 'src/native_dual_mmio.bin').read_bytes())
+            self.assertEqual(len(payload), 4096)
+            self.assertEqual(payload[0xc8:0xd0], bytes.fromhex('6e1840b9 df410271'))
+
     def test_wfi_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / 'wfi.bin'

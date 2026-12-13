@@ -161,6 +161,20 @@ The runner requires a new output path, uses windowless child processes, stops be
 
 Three runs per mode passed on Snapdragon X: 9/9 trials, 1,152 guest acknowledgements total, approximately four seconds per run. Maximum sampled handler lateness was 30,051 ticks (~1.57 ms at 19.2 MHz). This tests idle wakeups, **not** cross-VP clock ordering, concurrent foreground MMIO, Windows SMP boot or restart safety. The experimental QEMU boot guard remains single-vCPU.
 
+### Concurrent timer delivery with intercepted reads
+
+The `native-dual-clock --mmio-default`, `--mmio-frozen` and `--mmio-shared` modes use the same timer schedule as the idle test, replacing WFI with a 32-bit synthetic UART status read and a guest-side check for the expected value. Each VP emulates only the exact load PC, address, size, direction and destination register. The guest can be interrupted between incrementing its loop count and issuing the next read. The controller accepts a one-iteration difference there, not missing IRQs. PASS indicates validated completion, **not** adequate throughput.
+
+Four cold partitions per mode on Snapdragon X (one initial comparison and three interleaved repeats) each completed in about four seconds. All 12 trials delivered 64 architectural timer IRQs per VP. Ranges are per VP, not aggregate:
+
+| Origin | Intercepted reads per VP | Runs returning a read after >10 ms per VP | Longest read run |
+|---|---:|---:|---:|
+| Default | 64 | 63 | 66,337 µs |
+| Frozen common | 105,572–132,224 | 0 | 3,076 µs |
+| Shared calibration | 113,375–134,296 | 0 | 4,165 µs |
+
+Both common-origin modes avoided the one-read-per-interrupt pattern in this synthetic workload. The test does not check timestamp ordering between CPUs. Earlier mailbox tests caught regressions in both modes, so these results do not justify enabling two-vCPU Windows boots in the experimental launcher.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.

@@ -63,12 +63,20 @@ fn page() -> Result<Memory, String> {
     Ok(memory)
 }
 
-fn marker(p: Handle, vp: u32, expected_pc: u64) -> Result<(), String> {
+fn run_to_exit(p: Handle, vp: u32) -> Result<ExitContext, String> {
     let mut exit = ExitContext([0; 272]);
     check(
         unsafe { WHvRunVirtualProcessor(p, vp, (&mut exit as *mut ExitContext).cast(), 272) },
         "run dual-clock VP",
     )?;
+    Ok(exit)
+}
+
+fn marker(p: Handle, vp: u32, expected_pc: u64) -> Result<(), String> {
+    check_marker(&run_to_exit(p, vp)?, vp, expected_pc)
+}
+
+fn check_marker(exit: &ExitContext, vp: u32, expected_pc: u64) -> Result<(), String> {
     let b = &exit.0;
     let reason = u32::from_le_bytes(b[..4].try_into().unwrap());
     let pc = word(b, 24);
@@ -90,8 +98,68 @@ fn marker(p: Handle, vp: u32, expected_pc: u64) -> Result<(), String> {
 }
 
 const WFI_CODE: &[u8; 4096] = include_bytes!("../native_dual_wfi.bin");
-const WFI_READY: u64 = BASE + 0x8c;
+const TIMER_READY: u64 = BASE + 0x8c;
 const WFI_COMPLETE: u64 = BASE + 0x140;
+const MMIO_CODE: &[u8; 4096] = include_bytes!("../native_dual_mmio.bin");
+const READ_PC: u64 = BASE + 0xc8;
+const MMIO_COMPLETE: u64 = BASE + 0x148;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Workload {
+    Mailbox,
+    Wfi,
+    Poll,
+}
+
+#[derive(Default)]
+struct PollStats {
+    reads: u64,
+    slow: u64,
+    max_us: u128,
+}
+
+fn is_poll_read(exit: &ExitContext) -> bool {
+    let b = &exit.0;
+    let esr = word(b, 72);
+    u32::from_le_bytes(b[..4].try_into().unwrap()) == 0x80000000
+        && word(b, 24) == READ_PC
+        && word(b, 64) == MMIO + 0x18
+        && (esr >> 26) & 63 == 0x24
+        && esr & (1 << 24) != 0
+        && (esr >> 22) & 3 == 2
+        && esr & (1 << 6) == 0
+        && (esr >> 16) & 31 == 14
+}
+
+fn finish_workload(
+    p: Handle,
+    vp: u32,
+    workload: Workload,
+    start: Instant,
+) -> Result<PollStats, String> {
+    let mut stats = PollStats::default();
+    let finish = match workload {
+        Workload::Mailbox => BASE + 4 * (CODE.len() as u64 - 1),
+        Workload::Wfi => WFI_COMPLETE,
+        Workload::Poll => MMIO_COMPLETE,
+    };
+    loop {
+        if start.elapsed() >= Duration::from_secs(6) || stats.reads > 300_000 {
+            return Err(format!("VP{vp}: workload limit exceeded"));
+        }
+        let entry = Instant::now();
+        let exit = run_to_exit(p, vp)?;
+        let us = entry.elapsed().as_micros();
+        if workload != Workload::Poll || !is_poll_read(&exit) {
+            check_marker(&exit, vp, finish)?;
+            return Ok(stats);
+        }
+        set_vp(p, vp, &[X0 + 14, PC], &[0x90, READ_PC + 4])?;
+        stats.reads += 1;
+        stats.slow += u64::from(us > 10_000);
+        stats.max_us = stats.max_us.max(us);
+    }
+}
 
 fn validate_irq_counts(
     hz: u64,
@@ -113,7 +181,7 @@ fn validate_irq_counts(
         && (3.99..=4.1).contains(&wall.as_secs_f64())
 }
 
-fn check_timers(p: Handle, wall: Duration) -> Result<(), String> {
+fn check_timers(p: Handle, wall: Duration, polling: Option<[PollStats; 2]>) -> Result<(), String> {
     let mut valid = true;
     let mut freq = None;
     for vp in 0..2 {
@@ -134,8 +202,17 @@ fn check_timers(p: Handle, wall: Duration) -> Result<(), String> {
         )?;
         let [id, count, waits, start, end, hz, late, intid, ctl] =
             std::array::from_fn(|i| values[i].low);
+        if let Some(stats) = &polling {
+            let s = &stats[vp as usize];
+            // The final IRQ may occur between the loop increment and the load.
+            valid &= s.reads > 0 && (s.reads..=s.reads + 1).contains(&waits);
+            println!(
+                "VP{vp} MMIO: reads={} over_10ms={} max_run_us={}",
+                s.reads, s.slow, s.max_us
+            );
+        }
         println!(
-            "VP{vp}: irqs={count} last_intid={intid} wfi_loops={waits} hz={hz} elapsed_ticks={} max_late_ticks={late} wall_ms={}",
+            "VP{vp}: irqs={count} last_intid={intid} loops={waits} hz={hz} elapsed_ticks={} max_late_ticks={late} wall_ms={}",
             i128::from(end) - i128::from(start),
             wall.as_millis()
         );
@@ -154,8 +231,12 @@ fn check_timers(p: Handle, wall: Duration) -> Result<(), String> {
     Ok(())
 }
 
-fn measurement(p: Handle, mode: &str, wfi: bool) -> Result<(), String> {
-    let ready = if wfi { WFI_READY } else { BASE };
+fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> {
+    let ready = if workload == Workload::Mailbox {
+        BASE
+    } else {
+        TIMER_READY
+    };
     if mode == "--common" {
         // Before the first run, partition time normally has not started yet.
         common_origin(p, 0)?;
@@ -216,24 +297,18 @@ fn measurement(p: Handle, mode: &str, wfi: bool) -> Result<(), String> {
         i128::from(secondary) - i128::from(after),
         i128::from(secondary) - i128::from(before)
     );
-    let finish = if wfi {
-        WFI_COMPLETE
-    } else {
-        BASE + 4 * (CODE.len() as u64 - 1)
-    };
     let handle = p as usize;
     let start = Instant::now();
     // Keep both VPs running concurrently; only the watchdog may cancel them.
     let (a, b) = thread::scope(|scope| {
-        let other = scope.spawn(move || marker(handle as Handle, 1, finish));
-        let first = marker(p, 0, finish);
+        let other = scope.spawn(move || finish_workload(handle as Handle, 1, workload, start));
+        let first = finish_workload(p, 0, workload, start);
         (first, other.join())
     });
     let wall = start.elapsed();
-    a?;
-    b.map_err(|_| "VP1 worker panicked")??;
-    if wfi {
-        return check_timers(p, wall);
+    let stats = [a?, b.map_err(|_| "VP1 worker panicked")??];
+    if workload != Workload::Mailbox {
+        return check_timers(p, wall, (workload == Workload::Poll).then_some(stats));
     }
     let mut last = None;
     let mut frequency = None;
@@ -304,12 +379,16 @@ fn common_origin(p: Handle, correction: i64) -> Result<(), String> {
 }
 
 pub(crate) fn run(mode: &str) -> Result<(), String> {
-    let (mode, wfi) = match mode {
-        "--irq-default" => ("--default", true),
-        "--irq-shared" => ("--shared-calibrate", true),
-        "--irq-frozen" => ("--frozen", true),
-        other => (other, false),
+    let (mode, workload) = match mode {
+        "--irq-default" => ("--default", Workload::Wfi),
+        "--irq-shared" => ("--shared-calibrate", Workload::Wfi),
+        "--irq-frozen" => ("--frozen", Workload::Wfi),
+        "--mmio-default" => ("--default", Workload::Poll),
+        "--mmio-shared" => ("--shared-calibrate", Workload::Poll),
+        "--mmio-frozen" => ("--frozen", Workload::Poll),
+        other => (other, Workload::Mailbox),
     };
+    let timers = workload != Workload::Mailbox;
     if !matches!(
         mode,
         "--default"
@@ -321,7 +400,7 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
             | "--frozen"
             | "--shared-calibrate"
     ) {
-        return Err("Expected --default, --primary-only, --entry, --stopped, --calibrate, --common, --frozen, --shared-calibrate, --irq-default, --irq-frozen or --irq-shared".into());
+        return Err("Expected --default, --primary-only, --entry, --stopped, --calibrate, --common, --frozen, --shared-calibrate, --irq-default, --irq-frozen, --irq-shared, --mmio-default, --mmio-frozen or --mmio-shared".into());
     }
     let code = page()?;
     let data = page()?;
@@ -357,8 +436,13 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
     )?;
     assert!(std::mem::size_of_val(CODE) <= PAGE as usize);
     unsafe {
-        if wfi {
-            ptr::copy_nonoverlapping(WFI_CODE.as_ptr(), code.0.cast::<u8>(), WFI_CODE.len());
+        if timers {
+            let payload = if workload == Workload::Poll {
+                MMIO_CODE
+            } else {
+                WFI_CODE
+            };
+            ptr::copy_nonoverlapping(payload.as_ptr(), code.0.cast::<u8>(), payload.len());
         } else {
             ptr::copy_nonoverlapping(CODE.as_ptr(), code.0.cast::<u32>(), CODE.len());
         }
@@ -414,8 +498,8 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 id,
                 ROUNDS,
                 0,
-                if wfi { 0x080a0000 + id * 0x20000 } else { 0 },
-                if wfi { 0x080b0000 + id * 0x20000 } else { 0 },
+                if timers { 0x080a0000 + id * 0x20000 } else { 0 },
+                if timers { 0x080b0000 + id * 0x20000 } else { 0 },
                 0,
                 0,
             ],
@@ -443,7 +527,7 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 }
             }
         });
-        let result = measurement(p.0, mode, wfi);
+        let result = measurement(p.0, mode, workload);
         let _ = tx.send(());
         if watchdog
             .join()
@@ -471,8 +555,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_expected_poll_load_can_be_emulated() {
+        for pc in [TIMER_READY, MMIO_COMPLETE] {
+            let offset = (pc - BASE) as usize;
+            assert_eq!(MMIO_CODE[offset..offset + 4], MARKER.to_le_bytes());
+        }
+        let mut exit = ExitContext([0; 272]);
+        exit.0[..4].copy_from_slice(&0x80000000u32.to_le_bytes());
+        exit.0[24..32].copy_from_slice(&READ_PC.to_le_bytes());
+        exit.0[64..72].copy_from_slice(&(MMIO + 0x18).to_le_bytes());
+        exit.0[72..80].copy_from_slice(&0x938e0006u64.to_le_bytes());
+        assert!(is_poll_read(&exit));
+        for (byte, bit) in [
+            (0, 1),
+            (24, 4),
+            (64, 8),
+            (72, 64),
+            (74, 1),
+            (74, 64),
+            (75, 1),
+        ] {
+            exit.0[byte] ^= bit;
+            assert!(!is_poll_read(&exit));
+            exit.0[byte] ^= bit;
+        }
+    }
+
+    #[test]
     fn dual_wfi_validation_and_markers() {
-        for pc in [WFI_READY, WFI_COMPLETE] {
+        for pc in [TIMER_READY, WFI_COMPLETE] {
             let offset = (pc - BASE) as usize;
             assert_eq!(WFI_CODE[offset..offset + 4], MARKER.to_le_bytes());
         }

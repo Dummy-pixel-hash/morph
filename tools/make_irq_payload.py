@@ -68,11 +68,13 @@ if bracket and not ('--counter-continuity' in sys.argv and '--counter-no-mmio' i
                     and '--physical-timer' not in sys.argv):
     raise SystemExit('Counter bracket requires the virtual counter-only no-MMIO workload')
 
-dual_wfi = '--dual-wfi' in sys.argv
-if dual_wfi and set(sys.argv[2:]) != {'--dual-wfi', '--absolute', '--periodic', '--stress',
+dual_mmio = '--dual-mmio' in sys.argv
+dual_timer = dual_mmio or '--dual-wfi' in sys.argv
+if dual_timer and set(sys.argv[2:]) != {'--dual-mmio' if dual_mmio else '--dual-wfi',
+                                     '--absolute', '--periodic', '--stress',
                                      '--very-slow-period', '--quiet-irq', '--no-callback'}:
-    raise SystemExit('Dual WFI requires the fixed absolute 64-IRQ profile')
-if not dual_wfi:
+    raise SystemExit('Dual timer requires the fixed absolute 64-IRQ profile')
+if not dual_timer:
     mov(0, 0x09000000)
     mov(1, 0x60)
     store(1, 0, 0x2c)
@@ -85,7 +87,7 @@ msr(3, 0, 12, 0, 0, 12)
 isb()
 # Dual mode gets the VP's own redistributor frames in x10/x11 from WHP setup.
 mov(9, 0x08000000)
-if not dual_wfi:
+if not dual_timer:
     mov(10, 0x080a0000)
     mov(11, 0x080b0000)
 store(31, 10, 0x14)  # GICR_WAKER: clear ProcessorSleep
@@ -156,7 +158,7 @@ msr(3, 0, 12, 12, 4, 1)  # ICC_CTLR_EL1
 mov(1, 1)
 msr(3, 0, 12, 12, 7, 1)  # ICC_IGRPEN1_EL1
 isb()
-if dual_wfi:
+if dual_timer:
     mrs(3, 0, 0, 0, 5, 19)  # MPIDR_EL1
     mov(20, 0)  # maximum observed IRQ lateness
     label('dual_ready')
@@ -314,6 +316,11 @@ if '--poll' in sys.argv:
     if '--mask-mmio' in sys.argv:
         emit(0xd50342ff)  # msr daifclr,#2
         isb()
+elif dual_mmio:
+    label('dual_read')
+    load(14, 3, 0x18)  # x3 is the synthetic UART base on both VPs
+    emit(0x710241df)  # cmp w14,#0x90
+    branch('fail', 0x54000001, 19, 5)  # b.ne
 elif '--spin' not in sys.argv:
     emit(0xd503207f)  # wfi
 branch('wait')
@@ -347,7 +354,7 @@ if software_ppi:
     label('software_ppi_delivery')
 emit(0x710000ff | ((spi if external and not external_ppi and not software_ppi else timer_ppi) << 10))  # cmp expected INTID
 branch('fail', 0x54000001, 19, 5)  # b.ne
-if dual_wfi:
+if dual_timer:
     isb()
     mrs(3, 3, 14, 0, 2, 21)
     emit(0xeb1102b5)  # subs x21,x21,x17: sample minus programmed deadline
@@ -425,14 +432,14 @@ if rearm_first:
     msr(3, 0, 12, 12, 1, 7)
     isb()
 mrs(3, 3, 14, 0, counter_op2, 25)  # Record final counter
-if dual_wfi:
+if dual_timer:
     label('dual_complete')
     store(2, 3)
 else:
     uart('PASS\n')
 branch('idle')
 label('fail')
-if dual_wfi:
+if dual_timer:
     store(2, 3)  # distinct PC: host rejects this marker
 else:
     uart('FAIL\n')
