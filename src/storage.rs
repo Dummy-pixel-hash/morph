@@ -1,0 +1,343 @@
+//! Conservative, local, fixed-size virtual disks for early device validation.
+//! This is not protection against a malicious process running as the same user.
+use std::{
+    env,
+    ffi::c_void,
+    fs,
+    io::{self, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+};
+
+const MIB: u64 = 1024 * 1024;
+const RESERVE_BYTES: u64 = 8 * 1024 * MIB;
+const DISK_NAME: &str = "disk.raw";
+const REPARSE: u32 = 0x400;
+const SPARSE: u32 = 0x200;
+const COMPRESSED: u32 = 0x800;
+const ENCRYPTED: u32 = 0x4000;
+const OPEN_REPARSE_POINT: u32 = 0x00200000;
+
+#[repr(C)]
+struct FileInfo {
+    attributes: u32,
+    creation: [u32; 2],
+    access: [u32; 2],
+    write: [u32; 2],
+    volume: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInfo) -> i32;
+    fn GetDiskFreeSpaceExW(
+        path: *const u16,
+        available: *mut u64,
+        total: *mut u64,
+        free: *mut u64,
+    ) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+}
+
+fn size_bytes(mib: u64) -> Result<u64, String> {
+    if !(256..=32768).contains(&mib) || mib % 256 != 0 {
+        return Err("Private disk must be 256–32768 MiB in 256 MiB increments".into());
+    }
+    Ok(mib * MIB)
+}
+
+fn checked_dir(path: &Path) -> Result<(), String> {
+    let md = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !md.is_dir() || md.file_attributes() & REPARSE != 0 {
+        return Err(format!("Not a plain directory: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn checked_ancestors(path: &Path) -> Result<(), String> {
+    for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        checked_dir(p)?;
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !matches!(
+            name.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
+fn mkdir_plain(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    checked_dir(path)
+}
+
+fn root(create: bool) -> Result<PathBuf, String> {
+    let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?);
+    // Require a local fixed drive, not a UNC path or device namespace.
+    let prefix = local.components().next().ok_or("Invalid LOCALAPPDATA")?;
+    let drive = match prefix {
+        std::path::Component::Prefix(p) => match p.kind() {
+            std::path::Prefix::Disk(d) => d,
+            _ => return Err("LOCALAPPDATA must be on a local fixed drive".into()),
+        },
+        _ => return Err("LOCALAPPDATA must be absolute".into()),
+    };
+    if !local.is_absolute() || unsafe { GetDriveTypeW([drive as u16, 58, 92, 0].as_ptr()) } != 3 {
+        return Err("LOCALAPPDATA must be on a local fixed drive".into());
+    }
+    checked_ancestors(&local)?;
+    let base = local.join("MORPH");
+    let vms = base.join("vms");
+    if create {
+        mkdir_plain(&base)?;
+        mkdir_plain(&vms)?;
+    } else {
+        checked_dir(&base)?;
+        checked_dir(&vms)?;
+    }
+    fs::canonicalize(vms).map_err(|e| e.to_string())
+}
+
+fn handle_info(file: &fs::File) -> Result<FileInfo, String> {
+    let mut info: FileInfo = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(info)
+}
+
+fn check_file(file: &fs::File, reject_allocation_flags: bool) -> Result<(), String> {
+    let info = handle_info(file)?;
+    let forbidden = REPARSE
+        | if reject_allocation_flags {
+            SPARSE | COMPRESSED | ENCRYPTED
+        } else {
+            0
+        };
+    if !file.metadata().map_err(|e| e.to_string())?.is_file()
+        || info.attributes & forbidden != 0
+        || info.links != 1
+    {
+        return Err("Expected a regular, single-link file with permitted attributes".into());
+    }
+    Ok(())
+}
+
+pub fn check_existing(path: &Path) -> Result<(), String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    check_file(&file, false)
+}
+
+pub fn check_optional(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => check_existing(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Exclusive handle is released automatically on process exit; no stale lock deletion.
+pub struct VmLock {
+    _file: fs::File,
+}
+impl VmLock {
+    pub fn acquire(dir: &Path) -> Result<Self, String> {
+        checked_dir(dir)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(dir.join(".morph.lock"))
+            .map_err(|e| format!("VM lock unavailable: {e}"))?;
+        check_file(&file, false)?;
+        Ok(Self { _file: file })
+    }
+}
+
+pub fn check_space(dir: &Path, requested: u64) -> Result<(), String> {
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if available < requested.saturating_add(RESERVE_BYTES) {
+        return Err(format!(
+            "Insufficient storage: {} MiB free; {} MiB required including 8 GiB reserve",
+            available / MIB,
+            (requested.saturating_add(RESERVE_BYTES)) / MIB
+        ));
+    }
+    Ok(())
+}
+
+pub fn managed_dir(path: &Path) -> Result<PathBuf, String> {
+    let root = root(false)?;
+    checked_dir(path)?;
+    let dir = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if dir.parent() != Some(root.as_path())
+        || !dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(valid_name)
+    {
+        return Err("Private disk requires a direct child of LOCALAPPDATA\\MORPH\\vms".into());
+    }
+    Ok(dir)
+}
+
+pub fn private_disk(dir: &Path) -> Result<PathBuf, String> {
+    let dir = managed_dir(dir)?;
+    check_space(&dir, 0)?;
+    let path = dir.join(DISK_NAME);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(&path)
+        .map_err(|e| format!("Private disk: {e}"))?;
+    check_file(&file, true)?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len % MIB != 0 || size_bytes(len / MIB)? != len {
+        return Err("Invalid private raw disk size".into());
+    }
+    Ok(path)
+}
+
+pub fn create(name: &str, mib: u64) -> Result<(), String> {
+    let bytes = size_bytes(mib)?;
+    if !valid_name(name) {
+        return Err(
+            "Invalid VM name; use 1–48 ASCII letters, digits, hyphens or underscores".into(),
+        );
+    }
+    let root = root(true)?;
+    check_space(&root, bytes)?;
+    let dir = root.join(name);
+    mkdir_plain(&dir)?;
+    let _lock = VmLock::acquire(&dir)?;
+    let path = dir.join(DISK_NAME);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(&path)
+        .map_err(|e| format!("Create private disk (never overwrite): {e}"))?;
+    let result = (|| {
+        check_file(&file, true)?;
+        // Explicit allocation, not a sparse file or a backing chain. No host data copied.
+        let zero = vec![0u8; MIB as usize];
+        for i in 0..mib {
+            if i % 64 == 0 {
+                check_space(&dir, (mib - i) * MIB)?;
+            }
+            file.write_all(&zero).map_err(|e| e.to_string())?;
+        }
+        file.sync_all().map_err(|e| e.to_string())?;
+        check_file(&file, true)
+    })();
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    println!("Created {mib} MiB private raw disk: {}", path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn names_and_sizes() {
+        for n in ["", "..", "a/b", "a\\b", "CON", "lpt9", "C:", "a.", "a b"] {
+            assert!(!valid_name(n), "{n}");
+        }
+        assert!(valid_name("win-arm64_1"));
+        for n in [0, 255, 257, 32769, u64::MAX] {
+            assert!(size_bytes(n).is_err());
+        }
+        assert_eq!(size_bytes(256).unwrap(), 256 * MIB);
+    }
+    #[test]
+    fn exclusive_lock_and_hard_link_rejection() {
+        let dir = env::temp_dir().join(format!(
+            "morph-storage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let lock = VmLock::acquire(&dir).unwrap();
+        assert!(VmLock::acquire(&dir).is_err());
+        drop(lock);
+        drop(VmLock::acquire(&dir).unwrap());
+        let file = dir.join("one");
+        let link = dir.join("two");
+        fs::write(&file, b"test").unwrap();
+        assert!(check_existing(&file).is_ok());
+        fs::hard_link(&file, &link).unwrap();
+        assert!(check_existing(&file).is_err());
+        fs::remove_file(link).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_file(dir.join(".morph.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}

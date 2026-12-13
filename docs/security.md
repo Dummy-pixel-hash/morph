@@ -7,7 +7,10 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 - ARM64 WHPX is explicitly selected for hardware acceleration; no automatic fallback to TCG.
 - Guest memory and vCPU allocation are validated before launching QEMU.
 - A Windows Job Object limits process-tree committed memory and terminates assigned processes when its final handle closes. Attachment immediately after spawn leaves a launch-time race and is not a security boundary.
-- The installer smoke test uses read-only installation media and firmware, private writable UEFI variable storage, no guest disk, and no network.
+- The installer smoke test uses read-only installation media and firmware, private writable UEFI variable storage in standard mode (nonpersistent direct BIOS in experimental mode), no guest disk by default, and no network.
+- Optional private NVMe storage is limited to a fixed-size raw file under a managed local VM directory; no physical disk or backing chain. Creation checks actual capacity and preserves an 8 GiB reserve. Existing disk files are checked for link count, size and allocation attributes. An exclusive VM lock serializes cooperating MORPH processes. This does not prevent races with arbitrary same-user processes or enforce a filesystem sandbox.
+- Experimental mode checks a pinned manifest hash, all listed QEMU executables/DLLs and firmware bytes before executing QEMU. Unlisted executables/DLLs in the QEMU directory are rejected. Alternate diagnostic artifact pins must be obtained independently. This does not authenticate the publisher, all share/data files, other DLL search paths or prevent same-user time-of-check/time-of-use changes.
+- A runtime watchdog samples available physical host memory once per second; after three consecutive samples below 512 MiB, MORPH terminates its own job. Forced termination risks guest data loss. It is not a guarantee against host-wide memory exhaustion.
 - No host security protections are disabled. QMP is available over stdio only in headless mode.
 
 ## Hardware-access policy
@@ -16,7 +19,7 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 | --- | --- | --- |
 | CPU | Native ARM64 through WHPX | Bare-metal execution and interactive WinPE evidence; full installation unverified |
 | RAM | Dedicated guest memory with allocation bounds | Basic guest access verified |
-| Storage | Private sparse virtual disk through virtual NVMe | Not yet implemented |
+| Storage | Private virtual NVMe disk | Fixed-size raw image and live QMP hardware inventory verified; guest driver, persistence and installation unverified |
 | Graphics | Linear virtual framebuffer | TCG and experimental WHPX installer framebuffer observed |
 | Network | Off by default; explicit restricted virtual networking | Off in current launcher |
 | USB | Virtual keyboard and tablet; opt-in physical-device access later | Guest keyboard response observed; physical passthrough unverified |
@@ -28,6 +31,6 @@ Do not expose raw host disks, arbitrary host directories, microphones, cameras o
 
 ## Remaining hardening
 
-Validate executable provenance, use a dedicated low-privilege process identity or appropriate OS sandbox, eliminate the process-assignment race, enforce per-VM storage quotas, validate secure firmware and TPM support, and implement explicit device authorization. Test cleanup under interruption and resource exhaustion. Keep QEMU and firmware updated. Diagnostic TCG is not a validated isolation mechanism.
+Complete publisher/dependency provenance validation, use a dedicated low-privilege process identity or appropriate OS sandbox, eliminate the process-assignment race, implement efficient bounded sparse storage and runtime disk/log quotas, validate secure firmware and TPM support, and implement explicit device authorization. Test cleanup under interruption and resource exhaustion. QMP over stdio is a trusted host operator interface, not a guest-facing permission boundary. Keep QEMU and firmware updated. Diagnostic TCG is not a validated isolation mechanism.
 
 Reference: https://www.qemu.org/docs/master/system/security.html

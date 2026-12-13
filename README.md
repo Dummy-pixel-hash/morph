@@ -33,7 +33,7 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 
 Defaults to WHPX, one vCPU and 2 GiB RAM for the installer smoke test only. `--diagnostic-tcg` explicitly selects software emulation with two vCPUs. `--headless` exposes QMP over stdio without a network listener. No guest disk or network is attached. Optional `--cpus N` and `--memory-mib N` configure 1–4 vCPUs and 1024–8192 MiB of guest RAM (256 MiB increments). MORPH checks available host memory and requires an additional 1024 MiB reserve before launching. The VM process is also assigned to a Windows Job Object with a committed-memory cap equal to guest RAM plus 1024 MiB and kill-on-close cleanup. Job limits are not guarantees of total hypervisor memory, working set or power consumption. Job assignment is immediately after process creation, not an atomic security sandbox. This is not a complete Windows 11 installation profile; the normal installation requires more memory, disk and TPM/security configuration.
 
-Status: Experimental interactive Windows ARM64 WinPE under WHPX has been demonstrated through MORPH on Snapdragon X. The installer framebuffer appeared at 631.4 seconds, changed in response to Shift+F10 and a guest-only version command, and the launcher exited cleanly. The latest version text has not been independently read. Full installation, Secure Boot, TPM and acceptable accelerated performance remain unverified.
+Status: Experimental interactive Windows ARM64 WinPE under WHPX has been demonstrated through MORPH on Snapdragon X. The installer framebuffer appeared at 631.4 seconds, changed in response to Shift+F10 and a guest-only version command, and the launcher exited cleanly. Visual inspection confirmed Windows 11 Setup and `Microsoft Windows [Version 10.0.26100.9457]` in the guest command prompt. Full installation, Secure Boot, TPM and acceptable accelerated performance remain unverified.
 
 Experimental headless boot (paired QEMU artifact from Actions run 49039256495 and EDK2 artifact from run 49035527834):
 
@@ -41,7 +41,16 @@ Experimental headless boot (paired QEMU artifact from Actions run 49039256495 an
 .\target\release\morph.exe boot-test C:\path\to\qemu.exe C:\path\to\Windows-arm64.iso C:\path\to\test-vm --headless --experimental-firmware C:\path\to\QEMU_EFI.fd --cpus 2 --memory-mib 2048
 ```
 
-Use the matching, independently hash-verified diagnostic artifacts. This direct-BIOS mode does not persist UEFI variables and has no graphical frontend beyond QMP framebuffer capture. No automatic TCG fallback occurs. See `docs/boot-lab.md` and `docs/sp804-experiment.md` for measured results and limitations.
+Use the matching, independently hash-verified diagnostic artifacts. Experimental mode checks the pinned QEMU SHA256SUMS manifest, all listed executable/DLL bytes, and firmware before executing QEMU, and rejects additional unlisted executables/DLLs in its directory. For a different independently verified diagnostic build, supply `--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256`. This is integrity checking, not signature verification or validation of all QEMU data files and dependencies. This direct-BIOS mode does not persist UEFI variables and has no graphical frontend beyond QMP framebuffer capture. No automatic TCG fallback occurs. See `docs/boot-lab.md` and `docs/sp804-experiment.md` for measured results and limitations.
+
+## Optional private NVMe disk (experimental)
+
+```powershell
+.\target\release\morph.exe disk-create nvme-test 256
+.\target\release\morph.exe boot-test C:\path\to\qemu.exe C:\path\to\Windows-arm64.iso "$env:LOCALAPPDATA\MORPH\vms\nvme-test" --headless --experimental-firmware C:\path\to\QEMU_EFI.fd --private-disk --memory-mib 1024 --cpus 1
+```
+
+This is a hardware smoke test, not a Windows installation configuration. Disk creation allocates and zero-fills a fixed raw file, 256–32768 MiB in 256 MiB increments, keeping at least 8 GiB free on the local volume. It refuses overwrite, backing chains, sparse/compressed/encrypted disks, reparse-point disk files and hard links. Writable storage is opt-in and confined to the managed VM directory; no physical host disks are attached. An exclusive handle locks the VM directory against other cooperating MORPH processes. QMP confirmed the writable 256 MiB raw NVMe device, read-only installer, and clean shutdown on the WHPX backend. Windows driver recognition is still unverified. The runtime memory watchdog checks available host RAM once per second and terminates this VM after three consecutive readings below 512 MiB; this is emergency protection, not a graceful shutdown or a host-wide quota.
 
 ## License
 

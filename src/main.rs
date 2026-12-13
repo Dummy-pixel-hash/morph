@@ -1,6 +1,8 @@
+mod artifacts;
 mod job;
 mod native_probe;
 mod resources;
+mod storage;
 use resources::BootResources;
 
 use std::{
@@ -122,7 +124,8 @@ fn probe() -> Result<(), String> {
 }
 
 fn qemu_check(path: &Path) -> Result<(), String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let machine = pe_machine(&mut file).ok_or("Invalid Windows PE executable")?;
     if machine != 0xaa64 {
         return Err(format!(
@@ -130,7 +133,8 @@ fn qemu_check(path: &Path) -> Result<(), String> {
         ));
     }
     drop(file);
-    let output = Command::new(path)
+    let output = Command::new(&path)
+        .current_dir(path.parent().ok_or("QEMU path has no parent")?)
         .args(["-accel", "help"])
         .output()
         .map_err(|e| e.to_string())?;
@@ -170,6 +174,8 @@ fn boot_test(
     headless: bool,
     resources: &BootResources,
     experimental_firmware: Option<&Path>,
+    private_disk: bool,
+    experimental_hashes: Option<(&str, &str)>,
 ) -> Result<(), String> {
     resources.admit()?;
     let qemu = fs::canonicalize(qemu).map_err(|e| format!("QEMU: {e}"))?;
@@ -177,7 +183,6 @@ fn boot_test(
     if !iso.is_file() {
         return Err("ISO must be a file".into());
     }
-    qemu_check(&qemu)?;
     let share = qemu
         .parent()
         .ok_or("QEMU path has no parent")?
@@ -192,9 +197,31 @@ fn boot_test(
     if !firmware.is_file() {
         return Err("Missing ARM64 UEFI firmware".into());
     }
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    if experimental_firmware.is_some() {
+        let (manifest, firmware_digest) = experimental_hashes
+            .unwrap_or((artifacts::DEFAULT_MANIFEST, artifacts::DEFAULT_FIRMWARE));
+        artifacts::verify(&qemu, &firmware, manifest, firmware_digest)?;
+    } else if experimental_hashes.is_some() {
+        return Err("--experimental-hashes requires --experimental-firmware".into());
+    }
+    qemu_check(&qemu)?;
+    let dir = if private_disk {
+        storage::managed_dir(dir)?
+    } else {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::canonicalize(dir).map_err(|e| e.to_string())?
+    };
+    let _vm_lock = storage::VmLock::acquire(&dir)?;
+    let disk = if private_disk {
+        Some(storage::private_disk(&dir)?)
+    } else {
+        None
+    };
+    storage::check_optional(&dir.join("serial.log"))?;
     let vars = dir.join("vars.fd");
+    if experimental_firmware.is_none() {
+        storage::check_optional(&vars)?;
+    }
     // Never overwrite an existing VM's NVRAM.
     if experimental_firmware.is_none() && !vars.exists() {
         let vars_template = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
@@ -212,6 +239,7 @@ fn boot_test(
     }
     let drive_path = |p: &Path| p.to_string_lossy().replace(',', ",,");
     let mut cmd = Command::new(&qemu);
+    cmd.current_dir(qemu.parent().ok_or("QEMU path has no parent")?);
     cmd.arg("-L")
         .arg(&share)
         .args([
@@ -269,6 +297,8 @@ fn boot_test(
         "-nic",
         "none",
         "-no-reboot",
+        "-monitor",
+        "none",
     ])
     .arg("-serial")
     .arg(format!("file:{}", dir.join("serial.log").display()))
@@ -276,14 +306,30 @@ fn boot_test(
     if headless {
         cmd.args(["-qmp", "stdio"]);
     }
+    if let Some(disk) = &disk {
+        cmd.arg("-drive")
+            .arg(format!(
+                "if=none,format=raw,id=private-disk,file={}",
+                drive_path(disk)
+            ))
+            .args([
+                "-device",
+                "nvme,id=morph-nvme,drive=private-disk,serial=MORPH-PRIVATE",
+            ]);
+    }
     eprintln!(
-        "MORPH: {} MiB, {} vCPU(s), installer-only smoke test, {} (no disk, no network); press a key at the ISO boot prompt.",
+        "MORPH: {} MiB, {} vCPU(s), installer smoke test, {} ({}, no network); press a key at the ISO boot prompt.",
         resources.memory_mib,
         resources.cpus,
         if tcg {
             "TCG diagnostic"
         } else {
             "WHPX, no fallback"
+        },
+        if private_disk {
+            "private NVMe disk"
+        } else {
+            "no disk"
         }
     );
     let job_memory_mib = resources.memory_mib + 1024;
@@ -347,17 +393,41 @@ fn run() -> Result<(), String> {
             native_probe::run(true, false, false, false, "")
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
+        Some("disk-create") if args.len() == 3 => {
+            let name = args[1].to_str().ok_or("Invalid VM name")?;
+            let size = args[2]
+                .to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("Invalid disk size in MiB")?;
+            storage::create(name, size)
+        }
         Some("boot-test") if args.len() >= 4 => {
             let mut tcg = false;
             let mut headless = false;
             let mut cpus = None;
             let mut memory = None;
             let mut experimental_firmware = None;
+            let mut private_disk = false;
+            let mut experimental_hashes = None;
             let mut flags = args[4..].iter();
             while let Some(flag) = flags.next() {
                 match flag.to_str() {
                     Some("--diagnostic-tcg") if !tcg => tcg = true,
                     Some("--headless") if !headless => headless = true,
+                    Some("--private-disk") if !private_disk => private_disk = true,
+                    Some("--experimental-hashes") if experimental_hashes.is_none() => {
+                        let manifest = flags
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| artifacts::valid_digest(s))
+                            .ok_or("Invalid experimental manifest SHA256")?;
+                        let firmware = flags
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| artifacts::valid_digest(s))
+                            .ok_or("Invalid experimental firmware SHA256")?;
+                        experimental_hashes = Some((manifest, firmware));
+                    }
                     Some("--experimental-firmware") if experimental_firmware.is_none() => {
                         experimental_firmware = Some(Path::new(
                             flags.next().ok_or("Missing experimental firmware path")?,
@@ -405,11 +475,13 @@ fn run() -> Result<(), String> {
                 headless,
                 &resources,
                 experimental_firmware,
+                private_disk,
+                experimental_hashes,
             )
         }
         None | Some("--help") => {
             println!(
-                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd]"
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--private-disk]"
             );
             Ok(())
         }

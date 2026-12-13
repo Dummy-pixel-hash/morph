@@ -104,9 +104,33 @@ pub fn run(command: &mut Command, memory_mib: u64) -> std::io::Result<ExitStatus
         let _ = child.wait();
         return Err(error);
     }
-    let result = child.wait();
-    drop(job);
-    result
+    // A low-frequency host reserve watchdog complements the commit limit.
+    // Under sustained critical pressure terminate this VM only, not other apps.
+    let mut low_samples = 0;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        match crate::resources::available_memory_mib() {
+            Ok(free) if free < 512 => low_samples += 1,
+            Ok(_) => low_samples = 0,
+            Err(error) => {
+                drop(job);
+                let _ = child.wait();
+                return Err(std::io::Error::other(format!(
+                    "Host memory watchdog: {error}"
+                )));
+            }
+        }
+        if low_samples >= 3 {
+            drop(job);
+            let _ = child.wait();
+            return Err(std::io::Error::other(
+                "VM stopped after three consecutive critical host RAM samples (<512 MiB)",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]
