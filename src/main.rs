@@ -402,6 +402,7 @@ fn run() -> Result<(), String> {
                     Some(
                         "--refresh-ctl"
                             | "--refresh-cval"
+                            | "--atomic-timer-resume"
                             | "--refresh-pstate"
                             | "--external-irq"
                             | "--alternate-ppi"

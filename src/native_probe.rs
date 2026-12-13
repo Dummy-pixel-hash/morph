@@ -670,7 +670,16 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 );
             }
             let val = if gpa == MMIO + 0x18 { 0x90 } else { 0xf01 };
-            if batched {
+            if refresh == "--atomic-timer-resume" {
+                // Diagnostic: preserve timer configuration and deadline while
+                // completing the intercepted instruction in one register update.
+                let timer = get(p.0, &[0x5800e, 0x5800f])?;
+                set(
+                    p.0,
+                    &[X0 + reg, PC, 0x5800f, 0x5800e],
+                    &[val, pc + 4, timer[1].low, timer[0].low & 3],
+                )?;
+            } else if batched {
                 set(p.0, &[X0 + reg, PC], &[val, pc + 4])?;
             } else {
                 set(p.0, &[X0 + reg], &[val])?;
