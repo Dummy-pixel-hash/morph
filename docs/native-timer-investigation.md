@@ -205,6 +205,22 @@ python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe -
 
 Separate `--irq-timed` and `--mmio-timed` tests each admitted 5/6 partitions. One idle preflight could not narrow the interval; one MMIO preflight detected inconsistent samples. All ten admitted runs delivered 64 interrupts per VP. MMIO runs completed 84,395–88,160 reads per VP with no reads over 10 ms. These modes use a separate temporary RX page for the exchange code. They do not test an installed OS, migration, or timekeeping after a real VM reset. The QEMU experiment remains single-vCPU.
 
+### Experimental QEMU dual-VP clock gate
+
+`sp804-dual-gate` is a separate QEMU lab build, not a replacement for `sp804-host-origin`. It runs only with `MORPH_EXPERIMENTAL_DUAL_GATE=1` and requires two VPs with no additional CPU slots. Use `tools/launcher_smoke.py --dual-gate --cpus 2` with the pinned files below and the same private, bounded WinPE configuration and local references described in the Windows cold-boot comparison. Do not combine with `--host-origin`, TCG or DiskPart. The controller removes inherited clock flags, checks the acceptance and cleanup markers before keyboard input and after shutdown, and rejects WHPX register failures. After matching the guest `ver` response it issues the fixed read-only `set number` command. Check the resulting `NUMBER_OF_PROCESSORS` visually; neither the preflight nor QMP inventory proves guest SMP.
+
+The patch creates both VPs in the target partition **before** QEMU installs the machine memory listener. It maps only a private 4 KiB RX mailbox program (generated from the Rust diagnostic) and a 4 KiB RW data page. The guest and host exchange 1,024 samples per batch. Both VPs must independently produce zero-containing, at-most-one-tick brackets for the same clock initialization within 64 attempts and the time budget. A conflicting sample aborts startup. Afterward QEMU unmaps the scratch pages, restores the touched guest registers (except the intended clock and redistributor configuration), and reuses the VPs. This is a bounded startup observation, not continuous monitoring. Use it only for disposable cold boots with `-no-reboot`, not migration, reset or saved state.
+
+The first build (49131512005) reached UEFI but QEMU tried to set redistributor bases again after the first VP execution. WHP rejected the writes with `STATUS_HV_INVALID_VP_STATE` (`0xc0350015`). The corrected [run 49135284492](https://github.com/Dummy-pixel-hash/morph/actions/runs/49135284492) at `b43e766` reads back each previously configured address at GIC realization and fails if it differs from QEMU's expected address. The ordinary initialization path still writes the register when the gate is disabled.
+
+| SHA-256 pin | Value |
+|---|---|
+| CI artifact ZIP | `fe68da2992e443cc62e768e796fdfb4a78f86923df034b2d6030e6ec0297b8a1` |
+| QEMU SHA256SUMS | `93870d3ca198157636f23438a27ffd59d5e4794f6e0bb7d97794a58f37c6e0c5` |
+| qemu-system-aarch64.exe | `eed8906e814e8737834ef7b4616c950d9bbbcf3fe9c1ab9ba504d24284408a2d` |
+
+Verified the ZIP digest against GitHub Actions, the pinned QEMU source commit, ARM64 PE architecture and all 17 executable/DLL hashes. Four 256 MiB no-media firmware probes on the corrected build produced three accepted boots (attempts 46, 13 and 61), each reaching `BdsDxe` without the register error. One incomplete/inconsistent VP0 probe was rejected before firmware startup. A one-VP negative control was also rejected as intended. These firmware trials did not run Windows.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.
