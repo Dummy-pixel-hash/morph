@@ -1,0 +1,54 @@
+name: Experimental native ARM64 libtpms lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-build:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: CLANGARM64
+          update: true
+          install: >-
+            git make autoconf automake libtool
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-pkgconf
+            mingw-w64-clang-aarch64-openssl
+      - name: Retrieve pinned libtpms source
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          git init libtpms
+          git -C libtpms fetch --depth 1 https://github.com/stefanberger/libtpms.git 49284ed738df59ef25716a084d57e9d97c4a2702
+          git -C libtpms checkout --detach FETCH_HEAD
+          test "$(git -C libtpms rev-parse HEAD)" = 49284ed738df59ef25716a084d57e9d97c4a2702
+      - name: Configure native TPM 2.0 library
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          cd libtpms
+          clang -dumpmachine | grep -E '^aarch64.*windows'
+          CC=clang CXX=clang++ ./autogen.sh --host=aarch64-w64-mingw32 --with-openssl --with-tpm2 --without-tpm1 --disable-docs --enable-static --disable-shared
+      - name: Compile and verify architecture
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          cd libtpms
+          make -j4
+          test -f src/.libs/libtpms.a
+          llvm-objdump -f src/.libs/libtpms.a > architecture.txt
+          grep -iE 'aarch64|arm64' architecture.txt
+      - name: Run upstream command tests
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          cd libtpms
+          make -C tests -j2 check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
+      # Feasibility experiment only. No guest, host TPM, network service,
+      # production security claim or binary publication.
