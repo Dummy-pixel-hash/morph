@@ -63,7 +63,12 @@ jobs:
           sed -i '/^#elif defined(__unix__) || defined(__APPLE__)$/i #elif defined(_WIN32)\n#  include <winsock2.h>\n#  include <windows.h>' "$simulator"
           grep -A 3 -F '#elif defined(_WIN32)' "$simulator"
           python3 ../tools/patch_libtpms_regex.py .
-          make -j4
+          # Upstream probes -lc and falls back to Unix -lrt. Verify the real
+          # MinGW monotonic clock links and runs before overriding that fallback.
+          printf '%s\n' '#include <time.h>' 'int main(void) { struct timespec t; return clock_gettime(CLOCK_MONOTONIC, &t) != 0; }' > morph-clock.c
+          clang morph-clock.c -o morph-clock.exe -lwinpthread
+          ./morph-clock.exe
+          make -j4 LIBRT_LIBS=-lwinpthread
           test -f src/.libs/libtpms.a
           llvm-objdump -f src/.libs/libtpms.a > architecture.txt
           grep -iE 'aarch64|arm64' architecture.txt
@@ -79,6 +84,6 @@ jobs:
             sed -i 's|^#include <arpa/inet.h>$|#include <winsock2.h>|' "$testsrc"
             grep -Fx '#include <winsock2.h>' "$testsrc"
           done
-          make -C tests -j2 check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
+          make -C tests -j2 LIBRT_LIBS=-lwinpthread check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
