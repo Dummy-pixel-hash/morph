@@ -14,6 +14,8 @@ CI run 49075303515 configured the native ARM64 build and reached C compilation, 
 
 The pinned libtpms revision `49284ed738df59ef25716a084d57e9d97c4a2702` uses public OpenSSL allocation and conversion APIs rather than directly allocating opaque BIGNUM structures. Its maintained TPM 2.0 implementation is therefore an alternative candidate. Its upstream CI is Linux-focused, and its clock and file interfaces may require Windows portability work. The separate `libtpms-lab.yml` experiment attempts an unmodified native ARM64 static build and upstream command tests before any integration. A successful build alone will not establish secure state handling, Windows compatibility of the complete backend, or TPM compliance.
 
+CI run 49077614707 configured successfully but failed compiling `tpm_library.c` because the native Windows CRT lacks POSIX `dprintf` and `vdprintf`. The next experiment supplies a narrow diagnostic logging adapter using a duplicated CRT descriptor and `vfprintf`, preserving ownership of the original descriptor. This does not modify TPM cryptography or command processing. Native compilation and command tests remain pending.
+
 ## Required subsequent gates
 
 1. Build and test a private process wrapper for the real reference core and its platform interface. Use OS-provided entropy, reliable clock and bounded persistent state; do not substitute mock TPM responses for a guest's TPM.

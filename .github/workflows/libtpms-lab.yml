@@ -11,6 +11,7 @@ jobs:
     runs-on: windows-11-arm
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
         with:
           msystem: CLANGARM64
@@ -40,6 +41,10 @@ jobs:
         run: |
           set -euxo pipefail
           cd libtpms
+          # Narrow compatibility adapter for the observed Windows logging failure.
+          cp ../tools/libtpms_win_log.h src/morph_win_log.h
+          sed -i '/^#include <stdbool.h>$/a #include "morph_win_log.h"' src/tpm_library.c
+          grep -F '#include "morph_win_log.h"' src/tpm_library.c
           make -j4
           test -f src/.libs/libtpms.a
           llvm-objdump -f src/.libs/libtpms.a > architecture.txt
