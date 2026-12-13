@@ -1,5 +1,6 @@
 //! Two synthetic VPs exchange timestamps through a private shared mailbox.
 //! No firmware, storage, networking or changes to the QEMU boot path.
+mod exchange;
 use super::{
     ACTIVITY, BASE, ExitContext, GicParameters, Handle, Instant, MMIO, Memory, PC, PSTATE,
     Partition, VirtualAlloc, WHvCancelRunVirtualProcessor, WHvCreatePartition,
@@ -9,6 +10,7 @@ use super::{
 use std::{thread, time::Duration};
 
 const PAGE: u64 = 4096;
+const PROBE_BASE: u64 = BASE + 2 * PAGE;
 const ROUNDS: u64 = 250_000;
 const CNTVCT: u32 = 0x58011;
 const MPIDR: u32 = 0x40001;
@@ -54,6 +56,75 @@ const CODE: &[u32] = &[
     0x54fffcc1, // b.ne 6
     MARKER,     // completion, not resumed
 ];
+
+// After the mailbox run, check adjacent reads on each VP without waiting
+// on a peer. The counter origin is not changed between these two workloads.
+const LOCAL_BASE: u64 = BASE + 0x400;
+const LOCAL_PAIRS: u64 = 10_000_000;
+const LOCAL: &[u32] = &[
+    0xd5033fdf, // isb
+    0xd53be048, // mrs x8, cntvct_el0
+    0xaa0803f2, // mov x18, x8
+    0xd5033fdf, // 3: isb
+    0xd53be049, // mrs x9, cntvct_el0
+    0xd5033fdf, // isb
+    0xd53be04a, // mrs x10, cntvct_el0
+    0xeb08013f, // cmp x9, x8
+    0x540000a2, // b.hs 13
+    0x9100056b, // add x11, x11, #1
+    0xcb09010d, // sub x13, x8, x9
+    0xeb0c01bf, // cmp x13, x12
+    0x9a8c81ac, // csel x12, x13, x12, hi
+    0xeb09015f, // 13: cmp x10, x9
+    0x540000a2, // b.hs 19
+    0x9100056b, // add x11, x11, #1
+    0xcb0a012d, // sub x13, x9, x10
+    0xeb0c01bf, // cmp x13, x12
+    0x9a8c81ac, // csel x12, x13, x12, hi
+    0xaa0a03e8, // 19: mov x8, x10
+    0x910005ce, // add x14, x14, #1
+    0xf1000484, // subs x4, x4, #1
+    0x54fffda1, // b.ne 3
+    MARKER,
+];
+
+fn local_pairs(p: Handle) -> Result<(), String> {
+    for vp in 0..2 {
+        set_vp(
+            p,
+            vp,
+            &[PC, X0 + 4, X0 + 11, X0 + 12, X0 + 14],
+            &[LOCAL_BASE, LOCAL_PAIRS, 0, 0, 0],
+        )?;
+    }
+    let finish = LOCAL_BASE + 4 * (LOCAL.len() as u64 - 1);
+    let handle = p as usize;
+    let (first, other) = thread::scope(|scope| {
+        let worker = scope.spawn(move || marker(handle as Handle, 1, finish));
+        let first = marker(p, 0, finish);
+        (first, worker.join())
+    });
+    first?;
+    other.map_err(|_| "VP1 pair worker panicked")??;
+    let mut failed = false;
+    for vp in 0..2 {
+        let v = get_vp(p, vp, &[X0 + 4, X0 + 14, X0 + 11, X0 + 12, X0 + 18, X0 + 8])?;
+        let [remaining, pairs, reversals, worst, begin, end] = std::array::from_fn(|i| v[i].low);
+        if remaining != 0
+            || pairs != LOCAL_PAIRS
+            || (reversals == 0) != (worst == 0)
+            || reversals > 2 * LOCAL_PAIRS
+        {
+            return Err(format!("VP{vp}: invalid local pair completion"));
+        }
+        println!("Pairs VP{vp}: pairs={pairs} reversals={reversals} max_ticks={worst}");
+        failed |= reversals != 0 || end <= begin;
+    }
+    if failed {
+        return Err("Adjacent counter reads failed after mailbox".into());
+    }
+    Ok(())
+}
 
 fn page() -> Result<Memory, String> {
     let memory = Memory(unsafe { VirtualAlloc(ptr::null_mut(), PAGE as usize, 0x3000, 4) });
@@ -307,7 +378,7 @@ fn pause_at_first_read(p: Handle) -> Result<(), String> {
     Ok(())
 }
 
-fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> {
+fn measurement(p: Handle, mode: &str, workload: Workload, data: &Memory) -> Result<(), String> {
     let ready = if workload == Workload::Mailbox {
         BASE
     } else {
@@ -328,7 +399,7 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
     }
     if matches!(
         mode,
-        "--frozen" | "--shared-calibrate" | "--shared-resume" | "--shared-armed"
+        "--frozen" | "--shared-calibrate" | "--shared-resume" | "--shared-armed" | "--exchange"
     ) {
         // Both VPs are stopped before any guest clock access. Never rewrite
         // clocks in the workload or correct timestamps already observed.
@@ -339,9 +410,14 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
             if attempt == attempts {
                 break;
             }
-            let (lo, hi) = clocks::offset(p, 0)?;
+            let (lo, hi) = if mode == "--exchange" {
+                exchange::estimate(p, data, 0)?
+            } else {
+                clocks::offset(p, 0)?
+            };
             let midpoint = (lo + hi) / 2;
-            if midpoint.abs() <= 8 {
+            let tolerance = if mode == "--exchange" { 1 } else { 8 };
+            if midpoint.abs() <= tolerance {
                 break;
             }
             let next = i128::from(correction) + midpoint;
@@ -349,6 +425,14 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
                 return Err("Shared calibration outside diagnostic bounds".into());
             }
             correction = next as i64;
+        }
+    }
+    if matches!(mode, "--exchange-gated" | "--timed-gate" | "--timed-pairs") {
+        exchange::preflight(p, data, mode != "--exchange-gated")?;
+    }
+    if mode == "--exchange" {
+        for vp in 0..2 {
+            exchange::estimate(p, data, vp)?;
         }
     }
     if matches!(mode, "--resume" | "--shared-resume") {
@@ -438,6 +522,9 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
     if failed {
         return Err("Dual-clock ordering or duration failure".into());
     }
+    if mode == "--timed-pairs" {
+        local_pairs(p)?;
+    }
     println!(
         "PASS: mode={mode} ordered_handoffs={} wall_ms={}",
         2 * ROUNDS - 1,
@@ -465,6 +552,10 @@ fn common_origin(p: Handle, correction: i64) -> Result<(), String> {
 pub(crate) fn run(mode: &str) -> Result<(), String> {
     let (mode, workload) = match mode {
         "--irq-default" => ("--default", Workload::Wfi),
+        "--irq-gated" => ("--exchange-gated", Workload::Wfi),
+        "--mmio-gated" => ("--exchange-gated", Workload::Poll),
+        "--irq-timed" => ("--timed-gate", Workload::Wfi),
+        "--mmio-timed" => ("--timed-gate", Workload::Poll),
         "--irq-shared" => ("--shared-calibrate", Workload::Wfi),
         "--irq-resume" => ("--resume", Workload::Wfi),
         "--irq-shared-resume" => ("--shared-resume", Workload::Wfi),
@@ -492,12 +583,19 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 | "--shared-calibrate"
                 | "--resume"
                 | "--shared-resume"
+                | "--exchange"
+                | "--exchange-gated"
+                | "--timed-gate"
+                | "--timed-pairs"
         )
     {
         return Err("Invalid dual-clock mode; see docs/native-timer-investigation.md".into());
     }
     let code = page()?;
     let data = page()?;
+    let preflight = (timers && matches!(mode, "--exchange-gated" | "--timed-gate"))
+        .then(page)
+        .transpose()?;
     // Drop the partition before either mapped allocation, including on error.
     let mut p = Partition(ptr::null_mut());
     check(
@@ -529,6 +627,15 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
         "set up dual-clock partition",
     )?;
     assert!(std::mem::size_of_val(CODE) <= PAGE as usize);
+    if let Some(probe) = &preflight {
+        unsafe {
+            ptr::copy_nonoverlapping(CODE.as_ptr(), probe.0.cast::<u32>(), CODE.len());
+        }
+        check(
+            unsafe { WHvMapGpaRange(p.0, probe.0, PROBE_BASE, PAGE, 5) },
+            "map RX clock preflight",
+        )?;
+    }
     unsafe {
         if timers {
             let payload = if workload == Workload::Poll {
@@ -539,6 +646,16 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
             ptr::copy_nonoverlapping(payload.as_ptr(), code.0.cast::<u8>(), payload.len());
         } else {
             ptr::copy_nonoverlapping(CODE.as_ptr(), code.0.cast::<u32>(), CODE.len());
+            if mode == "--timed-pairs" {
+                let offset = (LOCAL_BASE - BASE) as usize;
+                assert!(offset >= std::mem::size_of_val(CODE));
+                assert!(offset + std::mem::size_of_val(LOCAL) <= PAGE as usize);
+                ptr::copy_nonoverlapping(
+                    LOCAL.as_ptr(),
+                    code.0.cast::<u8>().add(offset).cast::<u32>(),
+                    LOCAL.len(),
+                );
+            }
         }
     }
     check(
@@ -621,7 +738,7 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 }
             }
         });
-        let result = measurement(p.0, mode, workload);
+        let result = measurement(p.0, mode, workload, &data);
         let _ = tx.send(());
         if watchdog
             .join()
@@ -699,6 +816,17 @@ mod tests {
         assert!(!valid(64, 76_800_000, 200));
         assert!(!valid(64, 76_800_001, 1_200_000));
         assert!(!valid(64, 0, 0));
+    }
+
+    #[test]
+    fn local_pair_branches_and_completion() {
+        assert_eq!(LOCAL.len(), 24);
+        assert_eq!(LOCAL[23], MARKER);
+        for (pc, target, cond) in [(8, 13, 2), (14, 19, 2), (22, 3, 1)] {
+            let op = LOCAL[pc];
+            assert_eq!(op & 0xff00001f, 0x54000000 | cond);
+            assert_eq!(pc as i32 + (((op << 8) as i32) >> 13), target);
+        }
     }
 
     #[test]

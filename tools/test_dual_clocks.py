@@ -24,6 +24,35 @@ class DualClockTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dual.parse('frozen', failed + PASS, 0)
 
+    def test_gate_rejections_are_not_workload_successes(self):
+        for reason, text in [('wide', 'No narrow zero-containing interval on both VPs'),
+                             ('inconsistent', 'Inconsistent preflight clock samples')]:
+            row = dual.parse('timed-gate', 'morph: ' + text + '\n', 1)
+            self.assertTrue(row['failed'])
+            self.assertEqual(row['rejected'], reason)
+            self.assertEqual(row['vps'], [])
+        for attempts in [0, 65]:
+            with self.assertRaises(ValueError):
+                dual.parse('timed-gate', f'Exchange gate met: attempts={attempts}\n' + VPS + FAIL, 1)
+        with self.assertRaises(ValueError):
+            dual.parse('exchange-gated', VPS + PASS.replace('frozen', 'exchange-gated'), 0)
+
+    def test_adjacent_pairs_are_required_and_can_fail_independently(self):
+        header = 'Exchange gate met: attempts=12\n' + VPS
+        pairs = ''.join(f'Pairs VP{vp}: pairs=10000000 reversals=0 max_ticks=0\n' for vp in [0, 1])
+        success = PASS.replace('frozen', 'timed-pairs')
+        row = dual.parse('timed-pairs', header + pairs + success, 0)
+        self.assertEqual(row['attempts'], 12)
+        self.assertFalse(row['failed'])
+        with self.assertRaises(ValueError):
+            dual.parse('timed-pairs', header + success, 0)
+        bad = pairs.replace('reversals=0 max_ticks=0', 'reversals=1 max_ticks=1', 1)
+        with self.assertRaises(ValueError):
+            dual.parse('timed-pairs', header + bad + success, 0)
+        row = dual.parse('timed-pairs', header + bad + 'morph: Adjacent counter reads failed after mailbox', 1)
+        self.assertEqual(row['pairs'][0]['reversals'], 1)
+        self.assertTrue(row['failed'])
+
     def test_reject_invalid_workloads(self):
         self.assertFalse(dual.parse('frozen', VPS + PASS, 0)['failed'])
         for text, code in [(VPS, 0), (VPS + VPS + PASS, 0), (VPS + 'watchdog expired', 1),

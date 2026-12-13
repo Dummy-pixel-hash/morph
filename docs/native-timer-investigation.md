@@ -183,6 +183,28 @@ The [VirtualBox ARM64 backend](https://github.com/VirtualBox/virtualbox/blob/c57
 
 `--mmio-armed` and `--mmio-shared-armed` additionally stop both VPs at their first load *after* the guest programmed the timer. They require enabled, unmasked future deadlines matching the guest's x17, and verify both configurations after resume. The barrier load counts toward throughput but is excluded from latency statistics. One trial each delivered all 64 interrupts per VP. Resume alone still produced just 64 reads per VP with 63 slow calls each. Shared calibration before the pause produced 115,986 and 115,632 reads with zero slow calls. No guest disk, OS, or real VM suspend/restore was involved.
 
+### Host/guest timestamp exchange before dual-VP workloads
+
+The stopped-VP register API alone has a wide sampling window. Instead, `--exchange` temporarily pairs the host with each synthetic VP through the private two-word mailbox. For each of 1,024 exchanges the host samples its architectural counter before publishing the turn and after acquiring the guest's response. Subtracting the guest sample from both readings gives an interval for host minus guest ticks, assuming a constant offset during sampling. Intersect the intervals, checking for host regression, guest regression and an empty intersection. The host restores the scratch registers and clears the mailbox before the actual test. This is an opt-in synthetic diagnostic, not code to run in a Windows guest.
+
+`--exchange-gated` permits the measured workload only when **both** VPs have a zero-containing interval no wider than one tick. It attempts at most 64 shared origins before rejecting the partition. Inconsistent samples cause immediate rejection. `--timed-gate` additionally schedules resume near a fixed target after both writes, and can collect up to three more groups at an unchanged origin to narrow a wide interval. The short bounded spin is for calibration only, not continuous polling. A one-tick bracket does not prove hardware `CNTVOFF_EL2` is zero, and even consistent samples cannot guarantee future ordering.
+
+| Test | Partitions | Rejected before workload | Workload failures / admitted |
+|---|---:|---:|---:|
+| Shared calibration control (seed 810) | 48 | 0 | 2 / 48 |
+| Exchange gate (seed 810) | 48 | 28 | 0 / 20 |
+| Exchange gate (seed 2190) | 32 | 24 | 0 / 8 |
+| Timed gate (seed 2190) | 32 | 4 | 0 / 28 |
+| Timed gate plus adjacent reads (seed 2720) | 32 | 1 | 0 / 31 |
+
+`--timed-pairs` checks 499,999 ordered inter-CPU handoffs, then runs ten million pairs of ISB-separated local reads on **each** VP without recalibrating between workloads. In the last batch one preflight detected inconsistent samples. Across the other 31 runs no regressions were detected in 15,499,969 handoffs or 620 million local pairs. Results are conditional on passing preflight; the runner deliberately returns nonzero even if only preflight failed.
+
+```powershell
+python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe --out target/timer-lab/new-pairs.jsonl --rounds 32 --seed 2720 --modes timed-pairs
+```
+
+Separate `--irq-timed` and `--mmio-timed` tests each admitted 5/6 partitions. One idle preflight could not narrow the interval; one MMIO preflight detected inconsistent samples. All ten admitted runs delivered 64 interrupts per VP. MMIO runs completed 84,395–88,160 reads per VP with no reads over 10 ms. These modes use a separate temporary RX page for the exchange code. They do not test an installed OS, migration, or timekeeping after a real VM reset. The QEMU experiment remains single-vCPU.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.
