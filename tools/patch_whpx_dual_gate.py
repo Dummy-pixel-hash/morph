@@ -28,8 +28,27 @@ def replace(source, anchor, new):
 def patch(root):
     arm = root / 'target/arm/whpx/whpx-all.c'
     header = root / 'include/system/whpx-internal.h'
+    gic = root / 'hw/intc/arm_gicv3_whpx.c'
     code = arm.read_text(encoding='utf-8')
     dispatch = header.read_text(encoding='utf-8')
+    controller = gic.read_text(encoding='utf-8')
+    dispatch = replace(dispatch, '    bool separate_security_domain;',
+                       '    bool separate_security_domain;\n    bool morph_dual_prepared;')
+    anchor = '        whpx_set_reg(cpu_state, WHvArm64RegisterGicrBaseGpa, val);'
+    controller = replace(controller, anchor, '''        if (whpx_global.morph_dual_prepared) {
+            /* First VP execution makes the redistributor base immutable. */
+            WHV_REGISTER_NAME reg = WHvArm64RegisterGicrBaseGpa;
+            WHV_REGISTER_VALUE current = {0};
+            HRESULT hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+                whpx_global.partition, cpu_state->cpu_index, &reg, 1, &current);
+            if (FAILED(hr) || current.Reg64 != val.Reg64) {
+                error_setg(errp, "MORPH: VP%d redistributor mismatch, hr=%08lx",
+                           cpu_state->cpu_index, hr);
+                return;
+            }
+        } else {
+            whpx_set_reg(cpu_state, WHvArm64RegisterGicrBaseGpa, val);
+        }''')
     suspend = '  X(HRESULT, WHvSuspendPartitionTime, (WHV_PARTITION_HANDLE Partition)) \\'
     dispatch = replace(dispatch, suspend, suspend + '\n' + suspend.replace('Suspend', 'Resume'))
     anchor = 'static ARMHostCPUFeatures arm_host_cpu_features;'
@@ -55,11 +74,13 @@ def patch(root):
             ret = -EINVAL;
             goto error;
         }
+        whpx->morph_dual_prepared = true;
         fprintf(stderr, "MORPH: dual clock preflight complete\\n");
     }
 ''' + anchor)
     arm.write_bytes(code.encode('utf-8'))
     header.write_bytes(dispatch.encode('utf-8'))
+    gic.write_bytes(controller.encode('utf-8'))
 
 
 if __name__ == '__main__':
