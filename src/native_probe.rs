@@ -39,8 +39,25 @@ struct InterruptControl {
 unsafe extern "system" {
     fn WHvRequestInterrupt(p: Handle, control: *const InterruptControl, size: u32) -> i32;
     fn WHvMapGpaRange(p: Handle, address: *mut c_void, gpa: u64, size: u64, flags: u32) -> i32;
+    fn WHvUnmapGpaRange(p: Handle, gpa: u64, size: u64) -> i32;
     fn WHvRunVirtualProcessor(p: Handle, vp: u32, context: *mut c_void, size: u32) -> i32;
     fn WHvCancelRunVirtualProcessor(p: Handle, vp: u32, flags: u32) -> i32;
+    fn WHvGetVirtualProcessorCounters(
+        p: Handle,
+        vp: u32,
+        counter_set: u32,
+        buffer: *mut c_void,
+        buffer_size: u32,
+        bytes_written: *mut u32,
+    ) -> i32;
+    fn WHvGetVirtualProcessorState(
+        p: Handle,
+        vp: u32,
+        state_type: u32,
+        buffer: *mut c_void,
+        buffer_size: u32,
+        bytes_written: *mut u32,
+    ) -> i32;
     fn WHvSetVirtualProcessorRegisters(
         p: Handle,
         vp: u32,
@@ -100,6 +117,80 @@ fn get(p: Handle, names: &[u32]) -> Result<Vec<Value>, String> {
     )?;
     Ok(v)
 }
+// Read-only diagnostic. ARM64 SDK 10.0.26100: the local interrupt-controller
+// state has a 72-byte prefix followed by 32 four-byte banked IRQ records.
+fn trace_timer(p: Handle, pc: u64, run_us: u128, reads: u64) {
+    match get(p, &[0x5800e, 0x5800f, 0x58011, PSTATE, X0 + 13]) {
+        Ok(v) => eprintln!(
+            "TIMER read={reads} pc={pc:#x} run_us={run_us} ctl={:#x} cval={:#x} counter={:#x} remaining_ticks={} pstate={:#x} irqs={}",
+            v[0].low,
+            v[1].low,
+            v[2].low,
+            v[1].low.wrapping_sub(v[2].low) as i64,
+            v[3].low,
+            v[4].low
+        ),
+        Err(e) => eprintln!("Timer register snapshot unavailable: {e}"),
+    }
+    let buffer = Memory(unsafe { VirtualAlloc(ptr::null_mut(), 4096, 0x3000, 4) });
+    if buffer.0.is_null() {
+        eprintln!("GIC snapshot allocation failed");
+        return;
+    }
+    let mut written = 0u32;
+    let hr = unsafe { WHvGetVirtualProcessorState(p, 0, 0x80000000, buffer.0, 4096, &mut written) };
+    if hr < 0 || !(200..=4096).contains(&written) {
+        eprintln!("GIC snapshot unavailable: hr={hr:#x} bytes={written}");
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.0.cast::<u8>(), written as usize) };
+    if bytes[0] != 1 || bytes[1] != 3 {
+        eprintln!(
+            "Unrecognized GIC snapshot version={} GIC={}",
+            bytes[0], bytes[1]
+        );
+        return;
+    }
+    let flags = bytes[72 + 27 * 4];
+    eprintln!(
+        "GIC PPI27 enabled={} edge={} asserted={} pending={} active={} direct={} group1={:#x} pmr={:#x}",
+        flags & 1 != 0,
+        flags & 2 != 0,
+        flags & 4 != 0,
+        flags & 8 != 0,
+        flags & 16 != 0,
+        flags & 32 != 0,
+        word(bytes, 8),
+        word(bytes, 32)
+    );
+}
+
+fn intercept_counters(p: Handle) -> Option<[u64; 28]> {
+    let mut values = [0u64; 28];
+    let mut written = 0u32;
+    let hr = unsafe {
+        WHvGetVirtualProcessorCounters(p, 0, 1, values.as_mut_ptr().cast(), 224, &mut written)
+    };
+    if hr >= 0 && written == 224 {
+        Some(values)
+    } else {
+        None
+    }
+}
+
+fn runtime_counters(p: Handle) -> Option<[u64; 2]> {
+    let mut values = [0u64; 2];
+    let mut written = 0u32;
+    let hr = unsafe {
+        WHvGetVirtualProcessorCounters(p, 0, 0, values.as_mut_ptr().cast(), 16, &mut written)
+    };
+    if hr >= 0 && written == 16 {
+        Some(values)
+    } else {
+        None
+    }
+}
+
 fn word(b: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
@@ -109,7 +200,37 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     if ram.0.is_null() {
         return Err("Guest allocation failed".into());
     }
-    // Partition drops before its mapped memory allocation.
+    // Optional disposable device page, owned by this probe only.
+    let device_page = if matches!(
+        refresh,
+        "--mapped-fault" | "--mapped-read" | "--mapped-write"
+    ) {
+        let page = Memory(unsafe { VirtualAlloc(ptr::null_mut(), 4096, 0x3000, 4) });
+        if page.0.is_null() {
+            return Err("Synthetic device page allocation failed".into());
+        }
+        unsafe {
+            page.0.cast::<u32>().add(0x18 / 4).write(0x90);
+            page.0.cast::<u32>().add(0x30 / 4).write(0xf01);
+        }
+        Some(page)
+    } else {
+        None
+    };
+    let retry_page = if refresh == "--retry-mmio" {
+        let page = Memory(unsafe { VirtualAlloc(ptr::null_mut(), 4096, 0x3000, 4) });
+        if page.0.is_null() {
+            return Err("Retry page allocation failed".into());
+        }
+        unsafe {
+            page.0.cast::<u32>().add(0x18 / 4).write(0x90);
+            page.0.cast::<u32>().add(0x30 / 4).write(0xf01);
+        }
+        Some(page)
+    } else {
+        None
+    };
+    // Partition drops before all mapped memory allocations.
     let mut p = Partition(ptr::null_mut());
     check(unsafe { WHvCreatePartition(&mut p.0) }, "create partition")?;
     let count = 1u32;
@@ -143,11 +264,30 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let code: [u32; 7] = [
         0xb9401804, 0xb9403005, 0x910006f7, 0xf1000463, 0x54ffff81, 0xb9000001, 0x14000000,
     ];
-    let external = refresh == "--external-irq";
+    let external = matches!(
+        refresh,
+        "--external-irq" | "--external-with-timer" | "--external-timer-masked" | "--external-ppi"
+    );
     let irq_code = if refresh == "--physical-timer" {
         include_bytes!("native_physical_timer.bin")
     } else if refresh == "--alternate-ppi" {
         include_bytes!("native_alternate_ppi.bin")
+    } else if matches!(refresh, "--mapped-write" | "--unmapped-write") {
+        include_bytes!("native_write_irq.bin")
+    } else if refresh == "--sample-ctl" {
+        include_bytes!("native_sample_ctl.bin")
+    } else if refresh == "--retry-mmio" {
+        include_bytes!("native_retry_mmio.bin")
+    } else if refresh == "--edge-timer" {
+        include_bytes!("native_edge_timer.bin")
+    } else if refresh == "--split-eoi" {
+        include_bytes!("native_split_eoi.bin")
+    } else if refresh == "--external-ppi" {
+        include_bytes!("native_external_ppi.bin")
+    } else if refresh == "--external-with-timer" {
+        include_bytes!("native_external_with_timer.bin")
+    } else if refresh == "--external-timer-masked" {
+        include_bytes!("native_external_timer_masked.bin")
     } else if external {
         include_bytes!("native_external_irq.bin")
     } else {
@@ -177,6 +317,16 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         unsafe { WHvMapGpaRange(p.0, ram.0, BASE, SIZE as u64, 5) },
         "map read/execute guest code",
     )?;
+    if let Some(page) = &device_page {
+        // Execute-only requests a permission fault on data access; read-only
+        // permits constant register loads but still traps serial writes.
+        // These flags are experiments, not general device mappings.
+        let flags = if refresh == "--mapped-fault" { 4 } else { 1 };
+        check(
+            unsafe { WHvMapGpaRange(p.0, page.0, MMIO, 4096, flags) },
+            "map synthetic device page",
+        )?;
+    }
     let original_sctlr = get(p.0, &[0x40002])?[0].low;
     set(
         p.0,
@@ -213,6 +363,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let thread_ready = ready.clone();
     let (irq_stop_tx, irq_stop_rx) = mpsc::channel::<()>();
+    let external_ppi = refresh == "--external-ppi";
     let injector = if external {
         Some(std::thread::spawn(move || -> Result<u32, String> {
             let start = Instant::now();
@@ -229,18 +380,20 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                     target_partition: 0,
                     control: 1u64 << 34,
                     destination: 0,
-                    vector: 32,
+                    vector: if external_ppi { 27 } else { 32 },
                     reserved: 0,
                 };
                 check(
                     unsafe { WHvRequestInterrupt(handle as Handle, &control, 32) },
-                    "assert synthetic SPI",
+                    "assert synthetic interrupt",
                 )?;
-                control.control = 0;
-                check(
-                    unsafe { WHvRequestInterrupt(handle as Handle, &control, 32) },
-                    "deassert synthetic SPI",
-                )?;
+                if !external_ppi {
+                    control.control = 0;
+                    check(
+                        unsafe { WHvRequestInterrupt(handle as Handle, &control, 32) },
+                        "deassert synthetic interrupt",
+                    )?;
+                }
                 injected += 1;
             }
             Ok(injected)
@@ -274,6 +427,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let result = (|| {
         let start = Instant::now();
         let mut reads = 0u64;
+        let mut mapped_retry_gpa: Option<u64> = None;
+        let mut foreground_writes = 0u64;
+        let mut slow_writes = 0u64;
+        let mut max_write_us = 0u128;
         let mut activity_nonzero = 0u64;
         let mut serial = Vec::new();
         let mut cancellations = 0u64;
@@ -288,6 +445,16 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 ));
             }
             let mut context = ExitContext([0; 272]);
+            let runtime_before = if refresh == "--trace-timer" && reads < 10 {
+                runtime_counters(p.0)
+            } else {
+                None
+            };
+            let intercept_before = if refresh == "--trace-timer" && reads < 10 {
+                intercept_counters(p.0)
+            } else {
+                None
+            };
             let entry = Instant::now();
             check(
                 unsafe {
@@ -296,6 +463,33 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 "run VP",
             )?;
             let run_us = entry.elapsed().as_micros();
+            if let Some(before) = runtime_before {
+                if let Some(after) = runtime_counters(p.0) {
+                    if run_us > 10_000 {
+                        eprintln!(
+                            "VP runtime: wall_us={run_us} total_us={} hypervisor_us={}",
+                            after[0].saturating_sub(before[0]) / 10,
+                            after[1].saturating_sub(before[1]) / 10
+                        );
+                    }
+                }
+            }
+            if refresh == "--trace-timer" && run_us > 10_000 {
+                if let (Some(before), Some(after)) = (intercept_before, intercept_counters(p.0)) {
+                    if refresh == "--trace-timer" {
+                        for (i, name) in ["other", "pending_irq", "nested_fault", "hypercall"]
+                            .iter()
+                            .enumerate()
+                        {
+                            eprintln!(
+                                "Intercept {name}: count={} time_us={}",
+                                after[i * 2].saturating_sub(before[i * 2]),
+                                after[i * 2 + 1].saturating_sub(before[i * 2 + 1]) / 10
+                            );
+                        }
+                    }
+                }
+            }
             let b = &context.0;
             let reason = u32::from_le_bytes(b[..4].try_into().unwrap());
             if kick && reason == 0xffffffff {
@@ -324,6 +518,21 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             if syndrome & (1 << 6) != 0 {
                 if irq {
                     let reg = ((syndrome >> 16) & 31) as u32;
+                    if matches!(refresh, "--mapped-write" | "--unmapped-write")
+                        && reg == 14
+                        && matches!(gpa, 0x09000018 | 0x09000030)
+                    {
+                        foreground_writes += 1;
+                        max_write_us = max_write_us.max(run_us);
+                        slow_writes += u64::from(run_us > 10_000);
+                        if foreground_writes <= 4 {
+                            eprintln!(
+                                "Synthetic store: exit={reason:#x} syndrome={syndrome:#x} run_us={run_us}"
+                            );
+                        }
+                        set(p.0, &[PC], &[pc + 4])?;
+                        continue;
+                    }
                     if reg == 31 || !matches!(gpa, 0x09000000 | 0x0900002c | 0x09000030) {
                         return Err(format!("Unexpected IRQ guest write {gpa:#x} r{reg}"));
                     }
@@ -373,6 +582,11 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                             println!(
                                 "MMIO run latency: reads over 10ms={slow_reads}, maximum={max_read_us}us, mmu={mmu}, cancellations={cancellations}, kick={kick}"
                             );
+                            if matches!(refresh, "--mapped-write" | "--unmapped-write") {
+                                println!(
+                                    "Foreground intercepted stores={foreground_writes}, slow stores={slow_writes}, max store run={max_write_us}us"
+                                );
+                            }
                             return Ok(());
                         }
                     }
@@ -393,6 +607,30 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 return Ok(());
             }
             let reg = ((syndrome >> 16) & 31) as u32;
+            if let Some(page) = &retry_page {
+                if reg == 14 && matches!(gpa, 0x09001018 | 0x09002030) {
+                    let next = gpa & !0xfff;
+                    if mapped_retry_gpa == Some(next) {
+                        return Err("Unexpected fault on already mapped retry page".into());
+                    }
+                    if let Some(previous) = mapped_retry_gpa {
+                        check(
+                            unsafe { WHvUnmapGpaRange(p.0, previous, 4096) },
+                            "unmap previous retry page",
+                        )?;
+                    }
+                    check(
+                        unsafe { WHvMapGpaRange(p.0, page.0, next, 4096, 1) },
+                        "map next retry page",
+                    )?;
+                    mapped_retry_gpa = Some(next);
+                    reads += 1;
+                    max_read_us = max_read_us.max(run_us);
+                    slow_reads += u64::from(run_us > 10_000);
+                    // Retry the original guest instruction without changing PC or GPRs.
+                    continue;
+                }
+            }
             let permitted_read = if irq {
                 matches!((gpa, reg), (0x09000018, 14) | (0x09000030, 14))
             } else {
@@ -400,6 +638,26 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             };
             if !permitted_read {
                 return Err(format!("Unexpected guest read {gpa:#x}, register {reg}"));
+            }
+            if matches!(refresh, "--trace-timer" | "--edge-timer" | "--sample-ctl")
+                && (reads < 2 || (run_us > 10_000 && slow_reads < 8))
+            {
+                trace_timer(p.0, pc, run_us, reads);
+                if refresh == "--sample-ctl" {
+                    let v = get(p.0, &[X0 + 21, X0 + 22, X0 + 17])?;
+                    eprintln!(
+                        "Guest timer sample: ctl={:#x} counter={:#x} deadline={:#x} remaining_ticks={}",
+                        v[0].low,
+                        v[1].low,
+                        v[2].low,
+                        v[2].low.wrapping_sub(v[1].low) as i64
+                    );
+                }
+            }
+            if refresh == "--mapped-fault" && reads < 4 {
+                eprintln!(
+                    "Mapped-page read: exit={reason:#x} syndrome={syndrome:#x} run_us={run_us}"
+                );
             }
             let val = if gpa == MMIO + 0x18 { 0x90 } else { 0xf01 };
             if batched {
@@ -410,6 +668,28 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             }
             if irq {
                 match refresh {
+                    "--clear-activity" => {
+                        // Isolated runnable synthetic guest only; never clear
+                        // another guest's legitimate WFI or startup suspend.
+                        if activity != 0 {
+                            return Err("Unexpected suspended diagnostic VP".into());
+                        }
+                        set(p.0, &[ACTIVITY], &[0])?;
+                    }
+                    "--reprogram-timer" => {
+                        let v = get(p.0, &[0x5800e, 0x5800f])?;
+                        let ctl = v[0].low & 3;
+                        set(p.0, &[0x5800e], &[0])?;
+                        set(p.0, &[0x5800f], &[v[1].low])?;
+                        set(p.0, &[0x5800e], &[ctl])?;
+                    }
+                    "--toggle-timer" => {
+                        // Synthetic workload only: explicitly disable and restore
+                        // the timer without changing its absolute deadline.
+                        let ctl = get(p.0, &[0x5800e])?[0].low & 3;
+                        set(p.0, &[0x5800e], &[ctl & !1])?;
+                        set(p.0, &[0x5800e], &[ctl])?;
+                    }
                     "--refresh-ctl" => {
                         let ctl = get(p.0, &[0x5800e])?[0].low;
                         set(p.0, &[0x5800e], &[ctl & 3])?;

@@ -75,6 +75,10 @@ load(7, 10, 0x14)
 branch('wake', 0x37100007, 14, 5)  # tbnz w7,#2 (ChildrenAsleep)
 sp804 = '--sp804' in sys.argv
 external = '--external-irq' in sys.argv or sp804
+external_timer = '--external-with-timer' in sys.argv
+external_ppi = '--external-ppi' in sys.argv
+assert not external_ppi or (external and not sp804 and not external_timer)
+assert not external_timer or (external and not sp804 and '--absolute' in sys.argv)
 physical_timer = '--physical-timer' in sys.argv
 assert not (physical_timer and external), 'physical timer test must not use external interrupts'
 timer_crm = 2 if physical_timer else 3
@@ -88,8 +92,14 @@ store(1, 11, 0x180)  # GICR_ICENABLER0
 store(1, 11, 0x280)  # GICR_ICPENDR0
 mov(2, 0x80)
 store(2, 11, 0x400 + timer_ppi, byte=True)  # PPI 27 priority
-store(1, 11, 0x100)  # GICR_ISENABLER0
-if external:
+if '--edge-timer' in sys.argv:
+    # Diagnostic only: request edge-triggered PPI configuration while disabled.
+    # Architectural timers normally require level triggering.
+    mov(2, 2 << (2 * (timer_ppi - 16)))
+    store(2, 11, 0xc04)  # GICR_ICFGR1
+if not external_timer:
+    store(1, 11, 0x100)  # GICR_ISENABLER0
+if external and not external_ppi:
     # External SPI, group 1, routed to affinity 0.
     mov(1, 1 << (spi - 32))
     store(1, 9, 0x84)
@@ -117,7 +127,11 @@ mov(1, 0xff)
 msr(3, 0, 4, 6, 0, 1)  # ICC_PMR_EL1
 mov(1, 0)
 msr(3, 0, 12, 12, 3, 1)  # ICC_BPR1_EL1
-msr(3, 0, 12, 12, 4, 1)  # ICC_CTLR_EL1: EOImode=0
+split_eoi = '--split-eoi' in sys.argv
+assert not split_eoi or ('--early-eoi' not in sys.argv and '--rearm-before-eoi' not in sys.argv)
+if split_eoi:
+    mov(1, 2)  # ICC_CTLR_EL1.EOImode=1
+msr(3, 0, 12, 12, 4, 1)  # ICC_CTLR_EL1
 mov(1, 1)
 msr(3, 0, 12, 12, 7, 1)  # ICC_IGRPEN1_EL1
 isb()
@@ -133,7 +147,7 @@ if '--absolute' in sys.argv:
     msr(3, 3, 14, timer_crm, 2, 17)
 else:
     msr(3, 3, 14, timer_crm, 0, 6)
-mov(8, 0 if external else 1)
+mov(8, (3 if '--external-timer-masked' in sys.argv else 1) if external_timer else (0 if external else 1))
 msr(3, 3, 14, timer_crm, 1, 8)  # Timer stays disabled for external interrupts
 isb()
 if sp804:
@@ -146,6 +160,9 @@ if sp804:
     mov(1, 0xe2)
     store(1, 21, 8)  # periodic, 32-bit, interrupt enable
     dsb()
+if '--retry-mmio' in sys.argv:
+    mov(19, 0x09001000)
+    mov(20, 0x09002000)
 mov(13, 0)  # Count delivered interrupts
 mov(16, 0)  # Count foreground loop iterations
 emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
@@ -162,11 +179,23 @@ if '--poll' in sys.argv:
         isb()
     if '--mask-mmio' in sys.argv:
         emit(0xd50342df)  # msr daifset,#2: mask IRQ around MMIO
-    load(14, 12 if '--poll-ram' in sys.argv else 0, 0x18)  # RAM or UARTFR
+    if '--sample-ctl' in sys.argv:
+        mrs(3, 3, 14, timer_crm, 1, 21)  # Guest-observed CNTV_CTL
+        mrs(3, 3, 14, 0, counter_op2, 22)
+    if '--poll-store' in sys.argv:
+        store(14, 0, 0x18)  # Synthetic write-interception experiment
+    else:
+        load(14, 19 if '--retry-mmio' in sys.argv else (12 if '--poll-ram' in sys.argv else 0), 0x18)  # RAM or UARTFR
     if '--no-barriers' not in sys.argv:
         emit(0xd5033dbf)  # dmb ld
     if '--single-load' not in sys.argv:
-        load(14, 12 if '--poll-ram' in sys.argv else 0, 0x30)  # RAM or UARTCR
+        if '--sample-ctl' in sys.argv:
+            mrs(3, 3, 14, timer_crm, 1, 21)
+            mrs(3, 3, 14, 0, counter_op2, 22)
+        if '--poll-store' in sys.argv:
+            store(14, 0, 0x30)
+        else:
+            load(14, 20 if '--retry-mmio' in sys.argv else (12 if '--poll-ram' in sys.argv else 0), 0x30)  # RAM or UARTCR
         if '--no-barriers' not in sys.argv:
             emit(0xd5033dbf)
     if '--four-loads' in sys.argv:
@@ -201,7 +230,7 @@ branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0xaa1c03fb)  # mov x27,x28: first interrupt return address
 label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
-emit(0x710000ff | ((spi if external else timer_ppi) << 10))  # cmp w7,#32 or #27
+emit(0x710000ff | ((spi if external and not external_ppi else timer_ppi) << 10))  # cmp w7,#32 or #27
 branch('fail', 0x54000001, 19, 5)  # b.ne
 rearm_first = '--rearm-before-eoi' in sys.argv
 if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
@@ -228,6 +257,9 @@ if sp804:
 if '--early-eoi' not in sys.argv and not rearm_first:
     msr(3, 0, 12, 12, 1, 7)  # ICC_EOIR1_EL1
     isb()
+    if split_eoi:
+        msr(3, 0, 12, 11, 1, 7)  # ICC_DIR_EL1: deactivate interrupt
+        isb()
 if '--quiet-irq' not in sys.argv:
     uart('I\n')
 if '--one-then-poll' in sys.argv:
@@ -237,7 +269,7 @@ elif '--periodic' in sys.argv:
     emit(0x910005ad)  # add x13,x13,#1
     emit(0xf10101bf if '--stress' in sys.argv else 0xf10021bf)  # cmp x13,#64 or #8
     branch('done', 0x54000000, 19, 5)  # b.eq
-    if external:
+    if external and not external_timer:
         pass
     elif '--absolute' in sys.argv:
         mrs(3, 3, 14, 0, counter_op2, 18)

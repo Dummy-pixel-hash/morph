@@ -406,6 +406,21 @@ fn run() -> Result<(), String> {
                             | "--external-irq"
                             | "--alternate-ppi"
                             | "--physical-timer"
+                            | "--split-eoi"
+                            | "--trace-timer"
+                            | "--toggle-timer"
+                            | "--clear-activity"
+                            | "--reprogram-timer"
+                            | "--mapped-fault"
+                            | "--unmapped-write"
+                            | "--mapped-write"
+                            | "--edge-timer"
+                            | "--retry-mmio"
+                            | "--sample-ctl"
+                            | "--external-with-timer"
+                            | "--external-ppi"
+                            | "--external-timer-masked"
+                            | "--mapped-read"
                     )
                 ) =>
         {

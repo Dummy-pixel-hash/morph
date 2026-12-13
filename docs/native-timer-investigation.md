@@ -1,0 +1,37 @@
+# Native ARM64 WHP timer investigation
+
+## Reproduction
+
+Tested on Snapdragon X, Windows 11 Home Single Language build 26300, WinHvPlatform.dll 10.0.26100.10248. The isolated `morph native-irq-probe --batched` runs internally generated AArch64 code, without QEMU, firmware, guest disks or network. The unchanged baseline payload SHA-256 is `b15eb1a32e0935baa79dd6a89f812dff797a837f290cc8940943d78f42ad032c`.
+
+The guest normally receives 64 architectural virtual-timer interrupts in four seconds but executes only 32 foreground iterations (64 intercepted MMIO reads). Typically 63 reads take over 10 ms inside WHvRunVirtualProcessor, approximately one 62.5 ms timer period each.
+
+## Experiments
+
+| Diagnostic option | Observed result |
+|---|---|
+| --split-eoi | 64 IRQs, 32 iterations; no improvement |
+| --toggle-timer | 64 IRQs, 32 iterations |
+| --reprogram-timer | 64 IRQs, 32 iterations |
+| --clear-activity | 64 IRQs, 32 iterations |
+| --mapped-read | 190891–242449 iterations; 64 IRQs |
+| --mapped-fault | Execute-only page mapping rejected with HRESULT 0x80070057 |
+| --unmapped-write | 64 intercepted stores, 32 iterations |
+| --mapped-write | 64 permission-fault stores, 32 iterations |
+| --edge-timer | GIC state remains level-triggered; 32 iterations |
+| --retry-mmio | 16 iterations, 31 intercepted reads; no improvement without PC advancement |
+| --sample-ctl | Guest reads CNTV_CTL=1, host snapshot reports 5; 32 iterations |
+| --external-with-timer | 58016 iterations, 64 external SPI interrupts, architectural timer enabled with its PPI disabled |
+| --external-timer-masked | 58379 iterations, 64 external SPI interrupts |
+| --external-irq | 54957 iterations in the same comparison |
+| --external-ppi | Deassertion rejected with 0xC0350005; assertion-only variant timed out despite 64 accepted requests |
+
+The read-only GIC snapshot shows the timer PPI enabled, level-triggered, not asserted, not pending and not active at sampled foreground exits. Runtime counters attribute approximately 57–58 ms of each 62 ms delayed call to hypervisor execution. Interception counters report one nested page fault taking 7–9 microseconds per sampled delayed exit. The remaining hypervisor runtime is unexplained. Guest CNTV_CTL reads correctly report a nonexpired timer; the host status discrepancy is not proven causal.
+
+## Interpretation and constraints
+
+The observations strongly associate starvation with architectural virtual-timer interrupt delivery and intercepted memory accesses, independently of QEMU device models. Neither changing the tested interrupt acknowledgement ordering nor avoiding manual guest-PC advancement resolves it. Timer enablement and rearming alone are insufficient to reproduce the severe starvation when timer PPI delivery is disabled and an external SPI supplies the interrupts.
+
+Directly mapped constant reads are a useful synthetic control, not a safe replacement for arbitrary MMIO registers with side effects. External PPI injection is not validated. No documented transparent replacement for architectural timer delivery has been established on this host. Do not disable or suppress Windows architectural interrupts, alter the Windows ACPI timer description, or promote these probes into production device handling.
+
+The firmware-only SP804 workaround remains separate. Windows WinPE has previously booted interactively through WHPX, but slow and variable boot times, Windows-side storage recognition and full installation remain unresolved. The synthetic results do not independently establish the cause of Windows boot delays.
