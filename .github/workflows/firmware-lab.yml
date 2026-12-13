@@ -2,6 +2,11 @@ name: Experimental ARM64 firmware lab
 
 on:
   workflow_dispatch:
+    inputs:
+      variants:
+        description: JSON array of diagnostic firmware variants
+        default: '["sp804"]'
+        required: true
 
 permissions:
   contents: read
@@ -13,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sp804]
+        variant: ${{ fromJSON(inputs.variants) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -49,7 +54,7 @@ jobs:
               assert text.count(marker) == 1
               text = text.replace(marker, marker + '\n  gEmbeddedTokenSpaceGuid.PcdTimerPeriod|1000000')
               path.write_text(text)
-          elif variant == 'sp804':
+          elif variant in ('sp804', 'sp804-pflash', 'sp804-secure'):
               import subprocess, sys
               subprocess.run([sys.executable, '../tools/patch_sp804_edk2.py', '.'], check=True)
           elif variant != 'control':
@@ -59,22 +64,31 @@ jobs:
           git diff
       - name: Build diagnostic firmware
         working-directory: edk2
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           export GCC5_AARCH64_PREFIX=aarch64-linux-gnu-
           export GCC_AARCH64_PREFIX=aarch64-linux-gnu-
           source edksetup.sh
           make -C BaseTools -j2
-          build -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -n 2
+          flags=()
+          if [ "$VARIANT" = sp804-secure ]; then
+            flags+=(-D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=TRUE -D TPM2_CONFIG_ENABLE=TRUE)
+          fi
+          build -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -n 2 "${flags[@]}"
       - name: Collect artifacts
         working-directory: edk2
         run: |
           mkdir -p ../output
           cp Build/ArmVirtQemu-AARCH64/RELEASE_GCC5/FV/QEMU_EFI.fd ../output/
+          cp Build/ArmVirtQemu-AARCH64/RELEASE_GCC5/FV/QEMU_VARS.fd ../output/
+          python3 ../tools/package_pflash.py ../output
+          cp License.txt ../output/EDK2-LICENSE.txt
           git rev-parse HEAD > ../output/source-commit.txt
           git diff > ../output/diagnostic.patch
           printf '%s\n' 'Experimental firmware only. Secure Boot and TPM are not validated. Do not use for production guests.' > ../output/NOTICE.txt
           cd ../output
-          sha256sum QEMU_EFI.fd > SHA256SUMS
+          sha256sum QEMU_EFI.fd QEMU_VARS.fd edk2-aarch64-code.fd edk2-aarch64-vars.fd > SHA256SUMS
       - name: Upload diagnostic image
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
