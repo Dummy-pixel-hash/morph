@@ -17,10 +17,11 @@ jobs:
           msystem: CLANGARM64
           update: true
           install: >-
-            git make autoconf automake libtool
+            git make autoconf automake libtool python
             mingw-w64-clang-aarch64-clang
             mingw-w64-clang-aarch64-pkgconf
             mingw-w64-clang-aarch64-openssl
+            mingw-w64-clang-aarch64-pcre2
       - name: Retrieve pinned libtpms source
         shell: msys2 {0}
         run: |
@@ -35,7 +36,7 @@ jobs:
           set -euxo pipefail
           cd libtpms
           clang -dumpmachine | grep -E '^aarch64.*windows'
-          CC=clang CXX=clang++ ./autogen.sh --host=aarch64-w64-mingw32 --with-openssl --with-tpm2 --without-tpm1 --disable-docs --enable-static --disable-shared
+          CC=clang CXX=clang++ LIBS='-lws2_32 -lpcre2-posix -lpcre2-8' ./autogen.sh --host=aarch64-w64-mingw32 --with-openssl --with-tpm2 --without-tpm1 --disable-docs --enable-static --disable-shared
       - name: Compile and verify architecture
         shell: msys2 {0}
         run: |
@@ -57,7 +58,8 @@ jobs:
           grep -Fx '#ifdef _POSIX_' "$compiler"
           sed -i '/^#ifdef _POSIX_$/c\#if defined(_WIN32)\n#include <winsock2.h>\n#elif defined(_POSIX_)' "$compiler"
           grep -A 4 -F '#if defined(_WIN32)' "$compiler"
-          make -j4 LIBS=-lws2_32
+          python3 ../tools/patch_libtpms_regex.py .
+          make -j4
           test -f src/.libs/libtpms.a
           llvm-objdump -f src/.libs/libtpms.a > architecture.txt
           grep -iE 'aarch64|arm64' architecture.txt
@@ -66,6 +68,6 @@ jobs:
         run: |
           set -euxo pipefail
           cd libtpms
-          make -C tests -j2 check LIBS=-lws2_32 || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
+          make -C tests -j2 check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
