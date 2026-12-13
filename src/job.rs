@@ -86,7 +86,12 @@ impl Drop for Job {
 
 /// Creation-time job assignment and explicit standard-handle inheritance.
 /// This is a lifetime/resource control, not a guest security boundary.
-pub fn run(command: &mut Command, memory_mib: u64) -> std::io::Result<ExitStatus> {
+pub fn run(
+    command: &mut Command,
+    memory_mib: u64,
+    storage_dir: &std::path::Path,
+) -> std::io::Result<ExitStatus> {
+    crate::storage::check_space(storage_dir, 0).map_err(std::io::Error::other)?;
     let job = Job::create(memory_mib)?;
     let child = crate::process::spawn(command, job.0)?;
     // A low-frequency host reserve watchdog complements the commit limit.
@@ -113,6 +118,13 @@ pub fn run(command: &mut Command, memory_mib: u64) -> std::io::Result<ExitStatus
             return Err(std::io::Error::other(
                 "VM stopped after three consecutive critical host RAM samples (<512 MiB)",
             ));
+        }
+        if let Err(error) = crate::storage::check_space(storage_dir, 0) {
+            drop(job);
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!(
+                "VM stopped by host storage reserve watchdog: {error}"
+            )));
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
