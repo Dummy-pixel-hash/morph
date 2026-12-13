@@ -42,3 +42,5 @@ Directly mapped constant reads are a useful synthetic control, not a safe replac
 The firmware-only SP804 workaround remains separate. Windows WinPE has previously booted interactively through WHPX, but slow and variable boot times, Windows-side storage recognition and full installation remain unresolved. The synthetic results do not independently establish the cause of Windows boot delays.
 
 Additional native controls: atomic timer/MMIO register restoration and partition-time suspend/resume both completed 64 IRQs and 32 foreground iterations in approximately four seconds, with 63 slow MMIO reads. Neither resolved starvation.
+
+Software-pended PPI27 control: the architectural timer remained disabled while each external SPI32 handler pended PPI27 through GICR_ISPENDR0. All 64 PPI deliveries completed, with 25354 foreground iterations and 50708 MMIO reads in 4.822831 guest seconds. Nine reads exceeded 10 ms, maximum 19413 us. This distinguishes ordinary PPI27 delivery from architectural timer-associated starvation; it is not yet a Windows-compatible workaround.

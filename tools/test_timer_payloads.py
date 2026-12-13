@@ -23,6 +23,7 @@ VARIANTS = {
     'native_external_with_timer.bin': ['--external-irq', '--external-with-timer'],
     'native_external_timer_masked.bin': ['--external-irq', '--external-with-timer', '--external-timer-masked'],
     'native_external_ppi.bin': ['--external-irq', '--external-ppi', '--edge-timer'],
+    'native_software_ppi.bin': ['--external-irq', '--software-ppi'],
 }
 
 

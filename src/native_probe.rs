@@ -268,7 +268,11 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     ];
     let external = matches!(
         refresh,
-        "--external-irq" | "--external-with-timer" | "--external-timer-masked" | "--external-ppi"
+        "--external-irq"
+            | "--external-with-timer"
+            | "--external-timer-masked"
+            | "--external-ppi"
+            | "--software-ppi"
     );
     let irq_code = if refresh == "--delayed-first-irq" {
         include_bytes!("native_delayed_first_irq.bin")
@@ -288,6 +292,8 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         include_bytes!("native_edge_timer.bin")
     } else if refresh == "--split-eoi" {
         include_bytes!("native_split_eoi.bin")
+    } else if refresh == "--software-ppi" {
+        include_bytes!("native_software_ppi.bin")
     } else if refresh == "--external-ppi" {
         include_bytes!("native_external_ppi.bin")
     } else if refresh == "--external-with-timer" {

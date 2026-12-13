@@ -421,6 +421,7 @@ fn run() -> Result<(), String> {
                             | "--sample-ctl"
                             | "--external-with-timer"
                             | "--external-ppi"
+                            | "--software-ppi"
                             | "--one-then-poll"
                             | "--delayed-first-irq"
                             | "--external-timer-masked"

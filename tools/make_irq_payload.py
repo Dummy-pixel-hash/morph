@@ -77,6 +77,8 @@ sp804 = '--sp804' in sys.argv
 external = '--external-irq' in sys.argv or sp804
 external_timer = '--external-with-timer' in sys.argv
 external_ppi = '--external-ppi' in sys.argv
+software_ppi = '--software-ppi' in sys.argv
+assert not software_ppi or (external and not external_ppi and not external_timer and not sp804)
 assert not external_ppi or (external and not sp804 and not external_timer)
 assert not external_timer or (external and not sp804 and '--absolute' in sys.argv)
 physical_timer = '--physical-timer' in sys.argv
@@ -233,7 +235,17 @@ branch('recorded_first_irq', 0xb500000d, 19, 5)  # cbnz x13
 emit(0xaa1c03fb)  # mov x27,x28: first interrupt return address
 label('recorded_first_irq')
 mrs(3, 0, 12, 12, 0, 7)  # ICC_IAR1_EL1
-emit(0x710000ff | ((spi if external and not external_ppi else timer_ppi) << 10))  # cmp w7,#32 or #27
+if software_ppi:
+    emit(0x710000ff | (spi << 10))  # cmp w7,#32
+    branch('software_ppi_delivery', 0x54000001, 19, 5)
+    mov(1, 1 << timer_ppi)
+    store(1, 11, 0x200)  # GICR_ISPENDR0: software-pend PPI27
+    dsb()
+    msr(3, 0, 12, 12, 1, 7)  # EOI external SPI
+    isb()
+    emit(0xd69f03e0)  # eret; PPI must be delivered separately
+    label('software_ppi_delivery')
+emit(0x710000ff | ((spi if external and not external_ppi and not software_ppi else timer_ppi) << 10))  # cmp expected INTID
 branch('fail', 0x54000001, 19, 5)  # b.ne
 rearm_first = '--rearm-before-eoi' in sys.argv
 if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
