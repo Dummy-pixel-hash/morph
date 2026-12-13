@@ -99,6 +99,32 @@ An additional 40-pair comparison tested a 2000-tick positive compensation (appro
 
 A randomized 120-trial sweep tested eight requested adjustments with 15 trials each. Failure counts were: 0 ticks, 0/15; 1600, 3/15; 1800, 1/15; 2000, 3/15; 2100, 2/15; 2200, 0/15; 2400, 0/15; 2800, 1/15. No fixed adjustment is established as reliable. In particular, the zero-failure groups are too small to establish monotonicity, and uncompensated initialization also passed all 15 trials in this batch. Do not select a production compensation from this sweep.
 
+### Host clocks around a single VP call
+
+The `--clock-*` diagnostics reuse the unmodified `native_counter_no_mmio.bin` payload. The whole 10-million-iteration loop fits between the final `W` newline and the first `P` of `PASS`, in **one** `WHvRunVirtualProcessor` call. There are 13 calls total including initialization and serial output. No foreground MMIO, cancellation or timer interrupt occurs in the measured loop. This does not exclude internal hypervisor exits or host preemption.
+
+The probe samples QPC, `QueryUnbiasedInterruptTimePrecise` and host `CNTVCT_EL0` around each call, comparing elapsed durations for the loop in microseconds, not comparing epochs. These are distinct observations, not necessarily independent hardware clocks. The guest counts backward steps and forward gaps over 1,920,000 ticks (100 ms on this machine) internally. Matching endpoint durations cannot establish monotonicity between the endpoints.
+
+| Initialization | Runs with guest reversals | Median absolute pre-loop offset midpoint (ticks) |
+|---|---:|---:|
+| `--clock-default`: no counter write | 2/32 | 537478891848 |
+| `--clock-early`: initialize before worker startup | 1/32 | 3385 |
+| `--clock-entry`: initialize just before first VP run | 2/32 | 817.75 |
+| `--clock-calibrate`: entry plus bounded feedback at the last startup marker | 0/32 | 4.75 |
+
+The randomized sequence (seed 42) was paused after 66 records to fix console windows, then continued from the next trial/mode without rerunning earlier results. Across 128 loops the largest spread between host duration readings was 2 µs. In one default run the guest recorded a 539,120,922,631-tick forward delta and four backward-transition iterations within a call that all three host measurements timed at 962,985 µs. Thus a long pause **between** VP calls is not required. These measurements do not distinguish an implementation error from silicon behavior.
+
+Calibration uses at most four writes before the first timer read in this disposable payload. It estimates host minus WHP counter from host samples bracketing a stopped-VP register query. A small midpoint is not proof of a zero offset: the median bracket width in that arm was 382.5 ticks. Do not change time after arbitrary guest code has started using it. Neither QEMU nor the normal launcher uses this calibration.
+
+```powershell
+cargo build --release --offline --target-dir target/timer-lab
+python tools/compare_counter_clocks.py --morph target/timer-lab/release/morph.exe --rounds 32 --out target/timer-lab/clock-run.jsonl
+```
+
+Use a new output path each time. The runner starts one windowless diagnostic at a time, records each result before continuing, returns nonzero on observed discontinuities and aborts on unexpected probe failures. `--pair` compares just entry and calibration. Keep raw traces local.
+
+A follow-up `--pair --rounds 80 --seed 31415` produced backward steps in **6/80 entry runs and 3/80 calibrated runs**. Median absolute pre-loop midpoints were 849.25 and 4.25 ticks respectively. The three failed calibrated runs had 445, 571 and 3 iterations with backward steps. Their last anomalous triplets showed reversals of 63, 62 and 62 ticks (about 3.2–3.3 µs), not necessarily the worst step in each run. Maximum spread among host elapsed readings was 4 µs. Even a near-zero estimated midpoint does not guarantee a monotonic clock. The initial 0/32 result did not hold up; these samples do not establish a reliable failure-rate reduction.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.

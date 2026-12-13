@@ -1,5 +1,6 @@
 //! Isolated diagnostic for ARM64 WHP execution and synthetic MMIO.
 //! Only executes internally generated instructions, never external guest code.
+mod clocks;
 use super::{
     GicParameters, Partition, WHvCreatePartition, WHvCreateVirtualProcessor,
     WHvSetPartitionProperty, WHvSetupPartition, check,
@@ -337,18 +338,24 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_wait_us = next_wait_us.clone();
     let cancel_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let watchdog_generation = cancel_generation.clone();
-    let counter_no_mmio = matches!(
+    let clock_probe = matches!(
         refresh,
-        "--counter-no-mmio"
-            | "--counter-init"
-            | "--counter-init-offset"
-            | "--counter-host-sample"
-            | "--counter-host-origin"
-            | "--counter-host-tuned"
+        "--clock-default" | "--clock-early" | "--clock-entry" | "--clock-calibrate"
     );
+    let counter_no_mmio = clock_probe
+        || matches!(
+            refresh,
+            "--counter-no-mmio"
+                | "--counter-init"
+                | "--counter-init-offset"
+                | "--counter-host-sample"
+                | "--counter-host-origin"
+                | "--counter-host-tuned"
+        );
     let host_origin = matches!(
         refresh,
         "--counter-host-origin"
+            | "--clock-early"
             | "--timer-host-origin"
             | "--counter-host-tuned"
             | "--timer-host-ahead-1ms"
@@ -875,6 +882,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         }
     });
     let result = (|| {
+        let mut trace = clock_probe.then(clocks::Trace::new).transpose()?;
         let start = Instant::now();
         let mut reads = 0u64;
         let mut previous_counter: Option<u64> = None;
@@ -892,7 +900,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         let mut slow_reads = 0u64;
         let mut max_read_us = 0u128;
         let max_exits = if irq { 300_000 } else { 8200 };
-        for _ in 0..max_exits {
+        for exit_index in 0..max_exits {
             if start.elapsed() > Duration::from_secs(10) {
                 if deadline_wfi {
                     match get(
@@ -942,12 +950,19 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 None
             };
             let entry = Instant::now();
-            check(
-                unsafe {
-                    WHvRunVirtualProcessor(p.0, 0, (&mut context as *mut ExitContext).cast(), 272)
-                },
-                "run VP",
-            )?;
+            let mut run_vp = || unsafe {
+                WHvRunVirtualProcessor(p.0, 0, (&mut context as *mut ExitContext).cast(), 272)
+            };
+            let status = if let Some(trace) = &mut trace {
+                if exit_index == 0 && matches!(refresh, "--clock-entry" | "--clock-calibrate") {
+                    clocks::initialize(p.0)?;
+                }
+                // The unchanged payload has no foreground exits between W and PASS.
+                trace.run(serial == b"A\nG\nW\n", run_vp)?
+            } else {
+                run_vp()
+            };
+            check(status, "run VP")?;
             let run_us = entry.elapsed().as_micros();
             if let Some(before) = runtime_before {
                 if let Some(after) = runtime_counters(p.0) {
@@ -1079,6 +1094,18 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                             return Err("Invalid IRQ serial marker".into());
                         }
                         serial.push(value as u8);
+                        if refresh == "--clock-calibrate" && serial == b"A\nG\nW\n" {
+                            clocks::calibrate(p.0)?;
+                        }
+                        if clock_probe && (serial == b"A\nG\nW\n" || serial == b"A\nG\nW\nP") {
+                            let (lo, hi) = clocks::offset(p.0)?;
+                            let phase = if value == b'P' as u64 {
+                                "after"
+                            } else {
+                                "before"
+                            };
+                            println!("Counter offset {phase}: low_ticks={lo} high_ticks={hi}");
+                        }
                         if external && serial.ends_with(b"G\nW\n") {
                             ready.store(true, std::sync::atomic::Ordering::Release);
                         }
@@ -1120,6 +1147,17 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                 64
                             };
                             if counter_probe {
+                                let (iterations, expected_reads) = if counter_no_mmio {
+                                    (10_000_000, 0)
+                                } else {
+                                    (4096, 4096)
+                                };
+                                if v[0].low != 0
+                                    || v[1].low != iterations
+                                    || reads != expected_reads
+                                {
+                                    return Err("Counter workload completion mismatch".into());
+                                }
                                 println!(
                                     "Guest counter origin: start={}, end={}",
                                     v[2].low, v[3].low
@@ -1140,21 +1178,20 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                         samples[4].low
                                     );
                                 }
+                                if let Some(trace) = &trace {
+                                    if reads != 0
+                                        || cancellations != 0
+                                        || serial != b"A\nG\nW\nPASS\n"
+                                    {
+                                        return Err("Unexpected counter-only exit sequence".into());
+                                    }
+                                    trace.report(v[2].low, v[3].low, v[4].low)?;
+                                }
                                 if counter_anomalies != 0 || guest_anomalies != 0 {
                                     return Err(
                                         "Counter continuity diagnostic detected anomalies".into()
                                     );
                                 }
-                            }
-                            let (expected_iterations, expected_reads) = if counter_no_mmio {
-                                (10_000_000, 0)
-                            } else {
-                                (4096, 4096)
-                            };
-                            if counter_probe
-                                && (v[1].low != expected_iterations || reads != expected_reads)
-                            {
-                                return Err("Counter workload completion mismatch".into());
                             }
                             if refresh == "--one-then-poll" && (v[1].low != 4096 || reads < 8192) {
                                 return Err("Post-interrupt MMIO completion mismatch".into());
