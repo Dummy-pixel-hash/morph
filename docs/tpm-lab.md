@@ -26,9 +26,11 @@ CI run 49077614707 configured successfully but failed compiling `tpm_library.c` 
 
 The test parent holds the state in memory only. Limits: 4096 bytes per command/response, 128 commands, 512 KiB permanent state, 20 seconds per child. Positive-length entropy requests fail on OpenSSL failure rather than falling back to `rand()`. No TCP listener, physical TPM, QEMU guest or persistent VM state is involved. This is a trusted-parent lab protocol, not an authenticated guest interface or durable storage.
 
+[Actions run 49151421266](https://github.com/Dummy-pixel-hash/morph/actions/runs/49151421266) at `d4de810` repeated these checks and verified the TPM 2.0 family property, nondecreasing `Clock`, incremented `resetCount` and zero `restartCount` across orderly cold starts. `TPMLIB_ValidateState` rejected a truncated and an all-zero permanent blob before startup. This does not authenticate state, prevent rollback or prove clock accuracy.
+
 ## Required subsequent gates
 
-1. Verify TPM clock behavior across restarts, entropy failure handling, capabilities and corrupt-state rejection. Do not substitute mock TPM responses for a guest's TPM.
+1. Verify elapsed TPM time, entropy failure handling and crash recovery. Do not substitute mock TPM responses for a guest's TPM.
 2. Restrict and authenticate local IPC ownership, separate state management from guest commands, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
 3. Integrate the Windows-compatible backend with QEMU's TPM frontend and ARM64 ACPI/device model. Test real TPM startup, capabilities, PCR extend/read, NV state and reboot persistence.
 4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.
