@@ -38,6 +38,8 @@ struct InterruptControl {
 #[link(name = "WinHvPlatform")]
 unsafe extern "system" {
     fn WHvRequestInterrupt(p: Handle, control: *const InterruptControl, size: u32) -> i32;
+    fn WHvSuspendPartitionTime(p: Handle) -> i32;
+    fn WHvResumePartitionTime(p: Handle) -> i32;
     fn WHvMapGpaRange(p: Handle, address: *mut c_void, gpa: u64, size: u64, flags: u32) -> i32;
     fn WHvUnmapGpaRange(p: Handle, gpa: u64, size: u64) -> i32;
     fn WHvRunVirtualProcessor(p: Handle, vp: u32, context: *mut c_void, size: u32) -> i32;
@@ -687,6 +689,18 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             }
             if irq {
                 match refresh {
+                    "--sync-partition-time" => {
+                        // Isolated diagnostic only: test whether the documented
+                        // partition clock synchronization path clears stale state.
+                        check(
+                            unsafe { WHvSuspendPartitionTime(p.0) },
+                            "suspend partition time",
+                        )?;
+                        check(
+                            unsafe { WHvResumePartitionTime(p.0) },
+                            "resume partition time",
+                        )?;
+                    }
                     "--clear-activity" => {
                         // Isolated runnable synthetic guest only; never clear
                         // another guest's legitimate WFI or startup suspend.

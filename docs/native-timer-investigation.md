@@ -40,3 +40,5 @@ The one-shot control establishes that MMIO throughput recovers after timer deliv
 Directly mapped constant reads are a useful synthetic control, not a safe replacement for arbitrary MMIO registers with side effects. External PPI injection is not validated. No documented transparent replacement for architectural timer delivery has been established on this host. Do not disable or suppress Windows architectural interrupts, alter the Windows ACPI timer description, or promote these probes into production device handling.
 
 The firmware-only SP804 workaround remains separate. Windows WinPE has previously booted interactively through WHPX, but slow and variable boot times, Windows-side storage recognition and full installation remain unresolved. The synthetic results do not independently establish the cause of Windows boot delays.
+
+Additional native controls: atomic timer/MMIO register restoration and partition-time suspend/resume both completed 64 IRQs and 32 foreground iterations in approximately four seconds, with 63 slow MMIO reads. Neither resolved starvation.

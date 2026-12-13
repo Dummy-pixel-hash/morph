@@ -403,6 +403,7 @@ fn run() -> Result<(), String> {
                         "--refresh-ctl"
                             | "--refresh-cval"
                             | "--atomic-timer-resume"
+                            | "--sync-partition-time"
                             | "--refresh-pstate"
                             | "--external-irq"
                             | "--alternate-ppi"
