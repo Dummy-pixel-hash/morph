@@ -434,6 +434,7 @@ fn run() -> Result<(), String> {
                             | "--native-timer-states"
                             | "--counter-continuity"
                             | "--counter-continuity-kick"
+                            | "--counter-reference-time"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"

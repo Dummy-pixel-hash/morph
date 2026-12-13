@@ -285,7 +285,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_generation = cancel_generation.clone();
     let counter_probe = matches!(
         refresh,
-        "--counter-continuity" | "--counter-continuity-kick"
+        "--counter-continuity" | "--counter-continuity-kick" | "--counter-reference-time"
     );
     let kick = kick || deadline_wfi || refresh == "--counter-continuity-kick";
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
@@ -402,6 +402,16 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             unsafe { WHvSetPartitionProperty(p.0, 0x1007, (&frequency as *const u64).cast(), 8) },
             "explicit partition clock frequency",
         )?;
+    }
+    if refresh == "--counter-reference-time" {
+        let reference_time = 0u64;
+        check(
+            unsafe {
+                WHvSetPartitionProperty(p.0, 0x100b, (&reference_time as *const u64).cast(), 8)
+            },
+            "explicit partition reference time",
+        )?;
+        println!("Explicit zero ReferenceTime accepted before setup");
     }
     check(unsafe { WHvSetupPartition(p.0) }, "setup partition")?;
     check(unsafe { WHvCreateVirtualProcessor(p.0, 0, 0) }, "create VP")?;
