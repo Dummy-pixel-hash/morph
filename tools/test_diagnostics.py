@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from launcher_smoke import winpe_acceptance
+from launcher_smoke import local_path_key, winpe_acceptance
 from summarize_whpx_profile import parse, summarize
 
 
@@ -26,6 +26,14 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(self.record.replace("read=0,4,1,0,0", "read=0,4,0,0,0"))
         self.assertIsNone(parse("ordinary stderr"))
+
+
+class PathTests(unittest.TestCase):
+    def test_qemu_verbatim_drive_path(self):
+        self.assertEqual(local_path_key(r'\\?\C:\Users\Example\code.fd'),
+                         local_path_key(r'c:\users\example\code.fd'))
+        self.assertNotEqual(local_path_key(r'\\?\C:\Users\Example\code.fd'),
+                            local_path_key(r'C:\Users\Example\vars.fd'))
 
 
 class WinpeTests(unittest.TestCase):

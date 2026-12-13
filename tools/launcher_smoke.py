@@ -4,10 +4,19 @@ import ctypes
 import hashlib
 import json
 import pathlib
+import ntpath
 import queue
 import subprocess
 import threading
 import time
+
+
+def local_path_key(path):
+    """Compare local Windows DOS paths with QEMU's verbatim path spelling."""
+    value = str(path)
+    if value.startswith('\\\\?\\') and len(value) >= 7 and value[5:7] == ':\\':
+        value = value[4:]
+    return ntpath.normcase(ntpath.normpath(ntpath.abspath(value)))
 
 
 def winpe_acceptance(args, execute, start):
@@ -269,10 +278,12 @@ def run(args):
         elif disks or nvme:
             raise RuntimeError("Unexpected disk attached")
         if args.experimental_vars_template:
-            expected = [(args.firmware, True), (args.vm / "experimental-vars.fd", False)]
-            for path, read_only in expected:
-                matches = [b["inserted"] for b in blocks if b.get("inserted", {}).get("file")
-                           and pathlib.Path(b["inserted"]["file"]).resolve() == path.resolve()]
+            expected = [("pflash0", args.firmware, True),
+                        ("pflash1", args.vm / "experimental-vars.fd", False)]
+            for device, path, read_only in expected:
+                matches = [b["inserted"] for b in blocks if b.get("device") == device
+                           and b.get("inserted", {}).get("file")
+                           and local_path_key(b["inserted"]["file"]) == local_path_key(path)]
                 if (len(matches) != 1 or matches[0]["ro"] != read_only
                         or matches[0]["drv"] != "raw"
                         or matches[0]["image"]["virtual-size"] != 64 * 1024 * 1024):
