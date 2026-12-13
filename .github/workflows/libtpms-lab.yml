@@ -45,7 +45,13 @@ jobs:
           cp ../tools/libtpms_win_log.h src/morph_win_log.h
           sed -i '/^#include <stdbool.h>$/a #include "morph_win_log.h"' src/tpm_library.c
           grep -F '#include "morph_win_log.h"' src/tpm_library.c
-          make -j4
+          # Native Windows ARM64 is little-endian; verify compiler macros.
+          printf '' | clang -dM -E -x c - | grep -F '#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__'
+          profile=src/tpm2/TPMCmd/TpmConfiguration/TpmConfiguration/TpmProfile_Common.h
+          sed -i '/^#elif defined __APPLE__$/i #elif defined _WIN32\n #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n  #error Unsupported Windows byte order\n #endif\n #define BIG_ENDIAN_TPM NO' "$profile"
+          # Windows supplies the standard network byte-order functions via Winsock.
+          sed -i '/^#include <netinet\/in.h>/c\#ifdef _WIN32\n#include <winsock2.h>\n#else\n#include <netinet/in.h>\n#endif' include/libtpms/tpm_types.h
+          make -j4 LIBS=-lws2_32
           test -f src/.libs/libtpms.a
           llvm-objdump -f src/.libs/libtpms.a > architecture.txt
           grep -iE 'aarch64|arm64' architecture.txt
@@ -54,6 +60,6 @@ jobs:
         run: |
           set -euxo pipefail
           cd libtpms
-          make -C tests -j2 check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
+          make -C tests -j2 check LIBS=-lws2_32 || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
