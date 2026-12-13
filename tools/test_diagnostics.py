@@ -1,0 +1,85 @@
+"""Fast, deterministic tests for the diagnostic controller and profile parser."""
+import contextlib
+import io
+import pathlib
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+from launcher_smoke import winpe_acceptance
+from summarize_whpx_profile import parse, summarize
+
+
+class ProfileTests(unittest.TestCase):
+    record = ("MORPH_WHPX_PROFILE cpu=0 window_us=5000000 calls=10 mmio=8 "
+              "canceled=2 reset=0 other=0 run_us=3000000 mmio_run_us=100000 "
+              "handle_us=1000000 max_run_us=2000000 max_mmio_run_us=50000 "
+              "max_handle_us=1000 mmio_run_hist=1,2,3,2,0 read=0,4,1,0,0 write=0,3,0,0,0")
+
+    def test_consistent_and_invalid_records(self):
+        row = parse(self.record)
+        self.assertEqual(summarize([row, row])["0"]["mmio_runs_10ms_or_more"], 4)
+        self.assertEqual(summarize([row])["0"]["mmio_per_second"], 1.6)
+        with self.assertRaises(ValueError):
+            parse(self.record.replace("calls=10", "calls=11"))
+        with self.assertRaises(ValueError):
+            parse(self.record.replace("read=0,4,1,0,0", "read=0,4,0,0,0"))
+        self.assertIsNone(parse("ordinary stderr"))
+
+
+class WinpeTests(unittest.TestCase):
+    def test_bounded_reference_gated_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            vm = root / "vm"
+            vm.mkdir()
+            captures = root / "captures"
+            captures.mkdir()
+            references = {}
+            for name in ("setup", "prompt", "version"):
+                p = root / f"{name}.ppm"
+                p.write_bytes(name.encode())
+                references[name] = [p]
+            (vm / "serial.log").write_bytes(b"BdsDxe: starting Boot")
+            args = types.SimpleNamespace(vm=vm, capture_dir=captures, boot_seconds=100,
+                setup_reference=references["setup"], prompt_reference=references["prompt"],
+                version_reference=references["version"], diskpart=True)
+            clock = [0.0]
+            screen = ["unknown"]
+            typed = []
+            commands = []
+
+            def execute(name, params):
+                if name == "screendump":
+                    pathlib.Path(params["filename"]).write_bytes(screen[0].encode())
+                elif name == "send-key":
+                    keys = [k["data"] for k in params["keys"]]
+                    if keys == ["shift", "f10"]:
+                        self.assertEqual(screen[0], "setup")
+                        screen[0] = "prompt"
+                    elif keys == ["ret"]:
+                        if not typed:
+                            self.assertEqual(screen[0], "unknown")
+                            screen[0] = "setup"
+                        else:
+                            command = "".join(typed)
+                            typed.clear()
+                            commands.append(command)
+                            screen[0] = {"ver": "version", "diskpart": "diskpart",
+                                         "list disk": "diskpart-result"}[command]
+                    else:
+                        typed.append(" " if keys[0] == "spc" else keys[0])
+
+            with patch("launcher_smoke.time.monotonic", side_effect=lambda: clock[0]), \
+                 patch("launcher_smoke.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                result = winpe_acceptance(args, execute, 0)
+            self.assertEqual(commands, ["ver", "diskpart", "list disk"])
+            self.assertTrue(result["version_reference_matched"])
+            self.assertFalse(result["diskpart_driver_verified"])
+            self.assertEqual(pathlib.Path(result["diskpart_frame"]).read_bytes(), b"diskpart-result")
+
+
+if __name__ == "__main__":
+    unittest.main()

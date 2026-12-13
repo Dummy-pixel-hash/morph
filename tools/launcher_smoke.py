@@ -1,12 +1,102 @@
 """Bounded MORPH launcher/QMP hardware acceptance; never writes guest disk data."""
 import argparse
 import ctypes
+import hashlib
 import json
 import pathlib
 import queue
 import subprocess
 import threading
 import time
+
+
+def winpe_acceptance(args, execute, start):
+    """Only send commands after matching explicit reference frames supplied by the tester."""
+    def hashes(paths):
+        return {hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+    setup = hashes(args.setup_reference)
+    prompt = hashes(args.prompt_reference)
+    version = hashes(args.version_reference)
+    captures = args.capture_dir
+    serial = args.vm / "serial.log"
+    end = start + args.boot_seconds
+    keys_sent = 0
+    next_key = time.monotonic()
+    next_capture = time.monotonic()
+    phase = "setup"
+    last_digest = None
+    version_frame = None
+    phase_start = start
+    frame_index = 0
+
+    def send(*keys):
+        execute("send-key", {"keys": [{"type": "qcode", "data": k} for k in keys],
+                             "hold-time": 100})
+
+    def type_command(command):
+        # Fixed diagnostic commands only, no caller-provided text.
+        assert command in ("ver", "diskpart", "list disk")
+        for char in command:
+            send("spc" if char == " " else char)
+            time.sleep(0.18)
+        send("ret")
+
+    while time.monotonic() < end:
+        now = time.monotonic()
+        elapsed = now - start
+        if phase == "setup" and keys_sent < 10 and elapsed < 35 and now >= next_key:
+            try:
+                boot = serial.read_bytes()[-8192:]
+            except OSError:
+                boot = b""
+            if b"BdsDxe: starting Boot" in boot and b"failed to start Boot" not in boot:
+                send("ret")
+                keys_sent += 1
+                print(f"Sent guest-only ISO confirmation {keys_sent}/10", flush=True)
+            next_key = now + 0.5
+        if now >= next_capture:
+            frame_index += 1
+            frame = captures / f"frame-{frame_index:04d}-{int(elapsed):04d}s.ppm"
+            execute("screendump", {"filename": str(frame.resolve())})
+            digest = hashlib.sha256(frame.read_bytes()).hexdigest()
+            if digest != last_digest:
+                print(f"{elapsed:.1f}s {phase}: new framebuffer {digest[:16]}", flush=True)
+                last_digest = digest
+            elif phase == "setup":
+                print(f"{elapsed:.1f}s {phase}: unchanged framebuffer", flush=True)
+            next_capture = time.monotonic() + (15 if phase == "setup" else 2.7)
+            if phase == "setup" and digest in setup:
+                print(f"{elapsed:.1f}s: setup reference matched; opening guest prompt", flush=True)
+                send("shift", "f10")
+                phase, phase_start = "prompt", time.monotonic()
+                next_capture = phase_start + 4
+            elif phase == "prompt" and digest in prompt:
+                print(f"{elapsed:.1f}s: command prompt reference matched; sending ver", flush=True)
+                type_command("ver")
+                phase, phase_start = "version", time.monotonic()
+                next_capture = phase_start + 4
+            elif phase == "version" and digest in version:
+                version_frame = frame
+                print(f"{elapsed:.1f}s: version reference matched", flush=True)
+                if not args.diskpart:
+                    return {"version_frame": str(frame), "version_reference_matched": True}
+                type_command("diskpart")
+                phase, phase_start = "diskpart-start", time.monotonic()
+                next_capture = phase_start + 10
+            elif phase == "diskpart-start" and now - phase_start >= 10 and digest not in version:
+                # This is a read-only diagnostic even if diskpart has not initialized.
+                type_command("list disk")
+                phase, phase_start = "diskpart-result", time.monotonic()
+                next_capture = phase_start + 12
+            elif phase == "diskpart-result" and now - phase_start >= 12:
+                print(f"{elapsed:.1f}s: captured diskpart response for visual inspection", flush=True)
+                return {"version_frame": str(version_frame), "version_reference_matched": True,
+                        "diskpart_frame": str(frame), "diskpart_driver_verified": False}
+        if phase != "setup" and time.monotonic() - phase_start > 90:
+            raise RuntimeError(f"Timed out in {phase}; stopped sending input")
+        time.sleep(0.25)
+    raise TimeoutError(f"WinPE acceptance timed out in {phase}; inspect captured frames")
 
 
 def verify_interruption(proc, cpu):
@@ -51,6 +141,15 @@ def verify_interruption(proc, cpu):
 
 
 def run(args):
+    long_boot = args.boot_seconds is not None
+    if long_boot:
+        if not (60 <= args.boot_seconds <= 1200 and args.capture_dir and
+                args.setup_reference and args.prompt_reference and args.version_reference):
+            raise ValueError("Long boot requires 60–1200 seconds, a new capture directory and all three explicit reference frame sets")
+    if args.diskpart and not (long_boot and args.private_disk):
+        raise ValueError("Diskpart acceptance requires a private disk and long boot")
+    if args.terminate_launcher and long_boot:
+        raise ValueError("Forced termination and long boot are separate tests")
     command = [
         str(args.morph), "boot-test", str(args.qemu), str(args.iso),
         str(args.vm), "--headless", "--experimental-firmware",
@@ -61,9 +160,21 @@ def run(args):
         command.append("--private-disk")
     if args.tcg:
         command.append("--diagnostic-tcg")
+    if args.experimental_hashes:
+        command.extend(["--experimental-hashes", *args.experimental_hashes])
     messages = queue.Queue()
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace", bufsize=1)
+    stderr = None
+    if args.capture_dir:
+        args.capture_dir.mkdir(parents=True, exist_ok=False)
+        stderr = (args.capture_dir / "launcher-stderr.log").open("wb")
+    start = time.monotonic()
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=stderr, text=True, encoding="utf-8", errors="replace", bufsize=1)
+    except Exception:
+        if stderr:
+            stderr.close()
+        raise
 
     def read():
         try:
@@ -81,7 +192,16 @@ def run(args):
     def receive(deadline):
         message = messages.get(timeout=max(0.01, deadline - time.monotonic()))
         if message is None:
-            raise RuntimeError(f"QMP disconnected: launcher exit {proc.poll()}")
+            try:
+                code = proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                code = proc.poll()
+            details = ""
+            if args.capture_dir:
+                with (args.capture_dir / "launcher-stderr.log").open("rb") as log:
+                    log.seek(max(0, log.seek(0, 2) - 8192))
+                    details = log.read().decode("utf-8", "replace").strip()
+            raise RuntimeError(f"QMP disconnected: launcher exit {code}; {details}")
         return message
 
     def execute(name, arguments=None):
@@ -147,6 +267,10 @@ def run(args):
         if args.terminate_launcher:
             verify_interruption(proc, cpus[0])
             return
+        if long_boot:
+            result = winpe_acceptance(args, execute, start)
+            (args.capture_dir / "acceptance.json").write_text(json.dumps(result, indent=2))
+            print(json.dumps(result, indent=2), flush=True)
         execute("quit")
         code = proc.wait(timeout=15)
         if code:
@@ -161,6 +285,8 @@ def run(args):
             except Exception:
                 proc.kill()
                 proc.wait(timeout=10)
+        if stderr:
+            stderr.close()
 
 
 if __name__ == "__main__":
@@ -174,4 +300,12 @@ if __name__ == "__main__":
     parser.add_argument("--terminate-launcher", action="store_true",
                         help="Force-close the launcher after inventory; disposable VM tests only")
     parser.add_argument("--tcg", action="store_true")
+    parser.add_argument("--experimental-hashes", nargs=2, metavar=("MANIFEST_SHA256", "FIRMWARE_SHA256"))
+    parser.add_argument("--capture-dir", type=pathlib.Path)
+    parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument("--setup-reference", type=pathlib.Path, action="append", default=[])
+    parser.add_argument("--prompt-reference", type=pathlib.Path, action="append", default=[])
+    parser.add_argument("--version-reference", type=pathlib.Path, action="append", default=[])
+    parser.add_argument("--diskpart", action="store_true",
+                        help="Send only diskpart and list disk; inspect the result visually")
     run(parser.parse_args())
