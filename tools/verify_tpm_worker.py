@@ -94,23 +94,35 @@ def exercise(exe, folder):
     define = command(0x12a, b'\0\0' + struct.pack('>H', len(public)) + public, u32(OWNER))
     handles = u32(OWNER) + u32(INDEX)
     nv_read = command(0x14e, b'\0\x20\0\0', handles)
+    family = command(0x17a, u32(6) + u32(0x100) + u32(1))
+    clock = command(0x181)
+    saved = {}
     for label in (b'A', b'B'):
         value = hashlib.sha256(b'private test state ' + label).digest()
         write = command(0x137, b'\0\x20' + value + b'\0\0', handles)
-        results, snapshot = session(exe, folder, [read, extend, read, define, write, nv_read])
+        results, snapshot = session(exe, folder, [read, extend, read, define, write, nv_read, family, clock])
         require(pcr(results[0]) == bytes(32), 'Initial PCR not clear')
         require(pcr(results[2]) == hashlib.sha256(bytes(32) + digest).digest(), 'Wrong PCR extension')
         require(results[5] == b'\0\x20' + value, 'NV write/read failed')
-        if label == b'A':
-            saved_a = snapshot
-        else:
-            saved_b = snapshot
-    for label, state in ((b'A', saved_a), (b'B', saved_b)):
-        results, _ = session(exe, folder, [read, nv_read], state)
+        require(results[6] == b'\x01' + u32(6) + u32(1) + u32(0x100) + b'2.0\0',
+                'Unexpected TPM family property')
+        saved[label] = snapshot, struct.unpack('>QQIIB', results[7])
+    for label, (state, previous) in saved.items():
+        results, _ = session(exe, folder, [read, nv_read, clock], state)
+        _, ticks, resets, restarts, safe = struct.unpack('>QQIIB', results[2])
+        require(ticks >= previous[1] and resets == previous[2] + 1 and restarts == 0
+                and safe in (0, 1), 'Clock or reset counters inconsistent after cold start')
         require(pcr(results[0]) == bytes(32), 'Volatile PCR survived a cold start')
         value = hashlib.sha256(b'private test state ' + label).digest()
         require(results[1] == b'\0\x20' + value, 'NV state lost or mixed between workers')
     print('PASS: SHA-256 PCR10 extend/read, two isolated NV states, cold process restarts')
+
+    print('PASS: TPM 2.0 family, nondecreasing Clock and cold reset counters')
+    sample, _ = saved[b'A']
+    for invalid in (sample[:16], bytes(len(sample))):
+        proc = transfer(exe, folder, frame(b'R', invalid) + frame(b'E'))
+        require(proc.returncode == 3 and not proc.stdout, 'Invalid state not rejected before startup')
+    print('PASS: truncated and zeroed state rejected before startup')
 
     for request in (b'', frame(b'R'), b'R' + u32(MAX_STATE+1), b'R' + u32(64) + b'x',
                     frame(b'F') + b'C' + u32(MAX_PACKET+1), frame(b'F') + frame(b'C', read[:-1]),

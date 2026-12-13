@@ -133,7 +133,9 @@ int main(int argc, char **argv)
         (used && fread(permanent, 1, used, stdin) != used))
         return 2;
     if (TPMLIB_ChooseTPMVersion(TPMLIB_TPM_VERSION_2) ||
-        TPMLIB_RegisterCallbacks(&callbacks) || TPMLIB_MainInit())
+        TPMLIB_RegisterCallbacks(&callbacks) ||
+        (used && TPMLIB_ValidateState(TPMLIB_STATE_PERMANENT, 0)) ||
+        state_error || TPMLIB_MainInit())
         return 3;
     int rc = 3;
     if (!state_error && (!!TPMLIB_WasManufactured() == (h[0] == 'F')) &&
