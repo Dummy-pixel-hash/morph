@@ -8,6 +8,8 @@ The Microsoft/TCG TPM 2.0 reference implementation is a candidate for a native s
 
 `.github/workflows/tpm-lab.yml` pins upstream revision `ee21db0a941decd3cac67925ea3310873af60ab3` and builds only the static TPM core with the CLANGARM64 toolchain and native OpenSSL headers. It checks the target architecture. No simulator, network listener, host TPM, guest state or binary distribution is involved. ARM64 and the chosen compiler combination are experimental; the workflow may uncover upstream portability issues.
 
+CI run 49075303515 configured the native ARM64 build and reached C compilation, but failed in the OpenSSL bignum adapter (`BnToOsslMath.c`): the selected headers expose `BIGNUM` as an incomplete type while the reference adapter allocates it directly. This is a crypto-library compatibility blocker, not proof that ARM64 is unsupported. Do not work around it by inventing private OpenSSL structure layouts or downgrading to an unsupported library. A supported crypto adapter and actual linked command tests are required before proceeding.
+
 ## Required subsequent gates
 
 1. Build and test a private process wrapper for the real reference core and its platform interface. Use OS-provided entropy, reliable clock and bounded persistent state; do not substitute mock TPM responses for a guest's TPM.

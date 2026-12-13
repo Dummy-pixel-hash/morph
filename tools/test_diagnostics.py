@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from launcher_smoke import block_progress, local_path_key, winpe_acceptance
+from launcher_smoke import block_progress, check_storage_inventory, local_path_key, reviewed_frame_matches, winpe_acceptance
 from summarize_whpx_profile import parse, summarize
 
 
@@ -45,6 +45,40 @@ class ProgressTests(unittest.TestCase):
             {"device": "private-disk", "stats": {"rd_bytes": 512, "wr_bytes": 0}},
         ]), {"install": {"rd_bytes": 4096, "wr_bytes": 0, "rd_operations": 1},
              "private-disk": {"rd_bytes": 512, "wr_bytes": 0}})
+
+
+class InventoryTests(unittest.TestCase):
+    def test_reject_unexpected_media_and_backing_files(self):
+        def block(name, read_only):
+            return {"device": name, "inserted": {"ro": read_only, "drv": "raw",
+                "backing_file_depth": 0, "image": {"actual-size": 4096, "virtual-size": 4096}}}
+        devices = [block("install", True), block("private-disk", False),
+                   block("pflash0", True), block("pflash1", False)]
+        self.assertEqual(len(check_storage_inventory(devices, True, True)), 4)
+        with self.assertRaises(RuntimeError):
+            check_storage_inventory(devices + [block("unexpected", False)], True, True)
+        with self.assertRaises(RuntimeError):
+            check_storage_inventory(devices[:-1], True, True)
+        devices[1]["inserted"]["backing_file_depth"] = 1
+        with self.assertRaises(RuntimeError):
+            check_storage_inventory(devices, True, True)
+
+
+class ReviewTests(unittest.TestCase):
+    def test_exact_phase_and_digest_only(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            digest = "a" * 64
+            self.assertFalse(reviewed_frame_matches(root, "prompt", digest))
+            path = root / "approved-frames.json"
+            path.write_text(json.dumps({"prompt": [digest]}))
+            self.assertTrue(reviewed_frame_matches(root, "prompt", digest))
+            self.assertFalse(reviewed_frame_matches(root, "version", digest))
+            self.assertFalse(reviewed_frame_matches(root, "prompt", "b" * 64))
+            path.write_text(json.dumps({"command": ["format"]}))
+            with self.assertRaises(ValueError):
+                reviewed_frame_matches(root, "prompt", digest)
 
 
 class WinpeTests(unittest.TestCase):

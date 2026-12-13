@@ -34,6 +34,56 @@ def block_progress(blocks):
     return result
 
 
+def check_storage_inventory(blocks, private_disk, persistent_flash):
+    """Reject unexpected attached media or backing chains in this lab profile."""
+    expected = {"install": True}
+    if private_disk:
+        expected["private-disk"] = False
+    if persistent_flash:
+        expected.update({"pflash0": True, "pflash1": False})
+    actual = {}
+    for block in blocks:
+        if "inserted" not in block:
+            continue
+        name = block.get("device")
+        image = block["inserted"]
+        if (name in actual or name not in expected or image.get("ro") != expected[name]
+                or image.get("drv") != "raw" or image.get("backing_file_depth") != 0
+                or image.get("backing_file")):
+            raise RuntimeError(f"Unexpected block device or backing chain: {name}")
+        if name != "install" and image["image"].get("actual-size") != image["image"].get("virtual-size"):
+            raise RuntimeError(f"Non-preallocated storage device: {name}")
+        actual[name] = image
+    if set(actual) != set(expected):
+        raise RuntimeError(f"Missing expected storage devices: {set(expected) - set(actual)}")
+    return actual
+
+
+def reviewed_frame_matches(directory, phase, digest):
+    """Opt-in operator approvals for exact captured frames; never accept commands."""
+    path = directory / "approved-frames.json"
+    try:
+        with path.open("rb") as source:
+            data = source.read(8193)
+    except FileNotFoundError:
+        return False
+    if len(data) > 8192:
+        raise ValueError("Frame approvals exceed bounded size")
+    try:
+        approvals = json.loads(data)
+    except (UnicodeError, ValueError):
+        return False  # An operator may be atomically replacing this file.
+    allowed = {"setup", "prompt", "version", "diskpart-start"}
+    if not isinstance(approvals, dict) or not set(approvals) <= allowed:
+        raise ValueError("Invalid approval phases")
+    for values in approvals.values():
+        if not isinstance(values, list) or len(values) > 16 or any(
+                not isinstance(value, str) or len(value) != 64
+                or any(ch not in "0123456789abcdef" for ch in value) for value in values):
+            raise ValueError("Invalid exact frame approval digest")
+    return digest in approvals.get(phase, [])
+
+
 def winpe_acceptance(args, execute, start):
     """Only send commands after matching explicit reference frames supplied by the tester."""
     def hashes(paths):
@@ -53,6 +103,10 @@ def winpe_acceptance(args, execute, start):
     version_frame = None
     phase_start = start
     frame_index = 0
+    operator_review = getattr(args, "allow_reviewed_frames", False)
+
+    def matched(phase, digest, references):
+        return digest in references or (operator_review and reviewed_frame_matches(captures, phase, digest))
 
     def send(*keys):
         execute("send-key", {"keys": [{"type": "qcode", "data": k} for k in keys],
@@ -98,17 +152,17 @@ def winpe_acceptance(args, execute, start):
             elif phase == "setup":
                 print(f"{elapsed:.1f}s {phase}: unchanged framebuffer", flush=True)
             next_capture = time.monotonic() + (15 if phase == "setup" else 2.7)
-            if phase == "setup" and digest in setup:
+            if phase == "setup" and matched(phase, digest, setup):
                 print(f"{elapsed:.1f}s: setup reference matched; opening guest prompt", flush=True)
                 send("shift", "f10")
                 phase, phase_start = "prompt", time.monotonic()
                 next_capture = phase_start + 4
-            elif phase == "prompt" and digest in prompt:
+            elif phase == "prompt" and matched(phase, digest, prompt):
                 print(f"{elapsed:.1f}s: command prompt reference matched; sending ver", flush=True)
                 type_command("ver")
                 phase, phase_start = "version", time.monotonic()
                 next_capture = phase_start + 4
-            elif phase == "version" and digest in version:
+            elif phase == "version" and matched(phase, digest, version):
                 version_frame = frame
                 print(f"{elapsed:.1f}s: version reference matched", flush=True)
                 if not args.diskpart:
@@ -116,7 +170,8 @@ def winpe_acceptance(args, execute, start):
                 type_command("diskpart")
                 phase, phase_start = "diskpart-start", time.monotonic()
                 next_capture = phase_start + 10
-            elif phase == "diskpart-start" and now - phase_start >= 10 and digest not in version:
+            elif phase == "diskpart-start" and now - phase_start >= 10 and (
+                    reviewed_frame_matches(captures, phase, digest) if operator_review else digest not in version):
                 # This is a read-only diagnostic even if diskpart has not initialized.
                 type_command("list disk")
                 phase, phase_start = "diskpart-result", time.monotonic()
@@ -182,6 +237,8 @@ def run(args):
         raise ValueError("Diskpart acceptance requires a private disk and long boot")
     if args.trace_io and not long_boot:
         raise ValueError("I/O tracing requires a bounded long boot")
+    if args.allow_reviewed_frames and not long_boot:
+        raise ValueError("Reviewed frame approvals require a bounded long boot")
     if args.terminate_launcher and (long_boot or args.firmware_seconds):
         raise ValueError("Forced termination and timed firmware/WinPE boots are separate tests")
     if args.firmware_seconds and (long_boot or not 5 <= args.firmware_seconds <= 60 or not args.capture_dir):
@@ -279,6 +336,9 @@ def run(args):
             raise RuntimeError(f"Unexpected CPU inventory: {cpus}")
         blocks = execute("query-block")
         devices = list(pci_devices(execute("query-pci")))
+        check_storage_inventory(blocks, args.private_disk, bool(args.experimental_vars_template))
+        if any((d.get("class_info", {}).get("class", 0) >> 8) == 2 for d in devices):
+            raise RuntimeError("Unexpected PCI network adapter in isolated test")
         print(json.dumps({"status": status, "cpus": cpus, "blocks": blocks,
                           "pci": [{"id": d.get("qdev_id"), "class": d.get("class_info")}
                                   for d in devices]}, indent=2), flush=True)
@@ -288,7 +348,8 @@ def run(args):
         disks = [b["inserted"] for b in blocks if b.get("device") == "private-disk"]
         nvme = [d for d in devices if d.get("qdev_id") == "morph-nvme"]
         if args.private_disk:
-            if len(disks) != 1 or len(nvme) != 1:
+            if (len(disks) != 1 or len(nvme) != 1
+                    or nvme[0].get("class_info", {}).get("class") != 0x0108):
                 raise RuntimeError("Private disk or NVMe PCI device is absent")
             disk = disks[0]
             if (disk["drv"] != "raw" or disk["ro"] or disk.get("backing_file")
@@ -360,6 +421,8 @@ if __name__ == "__main__":
     parser.add_argument("--boot-seconds", type=int)
     parser.add_argument("--trace-io", action="store_true",
                         help="Sample aggregate block I/O and host RAM at framebuffer captures")
+    parser.add_argument("--allow-reviewed-frames", action="store_true",
+                        help="Allow explicit per-phase SHA256 approvals in capture-dir/approved-frames.json")
     parser.add_argument("--firmware-seconds", type=int, help="Bounded firmware capture without guest keyboard input")
     parser.add_argument("--setup-reference", type=pathlib.Path, action="append", default=[])
     parser.add_argument("--prompt-reference", type=pathlib.Path, action="append", default=[])
