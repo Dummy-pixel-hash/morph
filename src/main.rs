@@ -430,6 +430,8 @@ fn run() -> Result<(), String> {
                             | "--deadline-wfi"
                             | "--deadline-wfi-hires"
                             | "--deadline-wfi-adaptive"
+                            | "--deadline-timer-states"
+                            | "--native-timer-states"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"

@@ -171,6 +171,28 @@ if '--retry-mmio' in sys.argv:
 mov(13, 0)  # Count delivered interrupts
 mov(16, 0)  # Count foreground loop iterations
 emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
+if '--timer-state-transitions' in sys.argv:
+    assert '--absolute' in sys.argv and '--periodic' in sys.argv
+    # Hold an expired timer masked, then disabled. Neither state may deliver an IRQ.
+    mov(20, 3)
+    msr(3, 3, 14, timer_crm, 1, 20)
+    isb()
+    for phase in ('masked', 'disabled'):
+        if phase == 'disabled':
+            msr(3, 3, 14, timer_crm, 1, 31)
+            isb()
+        mrs(3, 3, 14, 0, counter_op2, 18)
+        emit(0x8b060652)  # add x18,x18,x6,lsl #1
+        label('hold_' + phase)
+        branch('fail', 0xb500000d, 19, 5)  # cbnz x13
+        mrs(3, 3, 14, 0, counter_op2, 22)
+        emit(0xeb1202df)  # cmp x22,x18
+        branch('hold_' + phase, 0x54000003, 19, 5)  # b.lo
+    mrs(3, 3, 14, 0, counter_op2, 17)
+    emit(0x8b060231)  # add x17,x17,x6
+    msr(3, 3, 14, timer_crm, 2, 17)
+    msr(3, 3, 14, timer_crm, 1, 8)
+    isb()
 label('wait')
 if '--one-then-poll' in sys.argv:
     branch('post_irq', 0xb500000d, 19, 5)  # cbnz x13

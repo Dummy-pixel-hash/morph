@@ -273,7 +273,10 @@ fn word(b: &[u8], offset: usize) -> u64 {
 }
 
 pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Result<(), String> {
-    let adaptive = refresh == "--deadline-wfi-adaptive";
+    let adaptive = matches!(
+        refresh,
+        "--deadline-wfi-adaptive" | "--deadline-timer-states"
+    );
     let hires = adaptive || refresh == "--deadline-wfi-hires";
     let deadline_wfi = hires || refresh == "--deadline-wfi";
     let next_wait_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2000));
@@ -332,6 +335,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 | "--deadline-wfi"
                 | "--deadline-wfi-hires"
                 | "--deadline-wfi-adaptive"
+                | "--deadline-timer-states"
         ) {
             30
         } else {
@@ -408,7 +412,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             | "--external-ppi"
             | "--software-ppi"
     );
-    let irq_code = if deadline_wfi || refresh == "--native-wfi" {
+    let irq_code = if matches!(refresh, "--deadline-timer-states" | "--native-timer-states") {
+        include_bytes!("native_timer_states.bin")
+    } else if deadline_wfi || refresh == "--native-wfi" {
         include_bytes!("native_wfi_irq.bin")
     } else if refresh == "--delayed-first-irq" {
         include_bytes!("native_delayed_first_irq.bin")
@@ -693,6 +699,37 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         let max_exits = if irq { 300_000 } else { 8200 };
         for _ in 0..max_exits {
             if start.elapsed() > Duration::from_secs(10) {
+                if deadline_wfi {
+                    match get(
+                        p.0,
+                        &[
+                            PC,
+                            ACTIVITY,
+                            X0 + 16,
+                            X0 + 17,
+                            X0 + 18,
+                            X0 + 22,
+                            X0 + 24,
+                            X0 + 26,
+                        ],
+                    ) {
+                        Ok(v) => {
+                            eprintln!(
+                                "Timeout state: pc={:#x}, activity={:#x}, foreground={}, deadline={}, hold_until={}, sampled_counter={}, start_counter={}, frequency={}, host_pended={host_pended}",
+                                v[0].low,
+                                v[1].low,
+                                v[2].low,
+                                v[3].low,
+                                v[4].low,
+                                v[5].low,
+                                v[6].low,
+                                v[7].low
+                            );
+                            trace_timer(p.0, v[0].low, 0, reads);
+                        }
+                        Err(err) => eprintln!("Timeout state unavailable: {err}"),
+                    }
+                }
                 return Err(format!(
                     "Guest execution deadline exceeded: reads={reads}, cancellations={cancellations}, serial={:?}",
                     String::from_utf8_lossy(&serial)
@@ -873,7 +910,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                 return Err("Post-interrupt MMIO completion mismatch".into());
                             }
                             if v[0].low != expected_irqs || v[4].low == 0 || v[3].low < v[2].low {
-                                return Err("Invalid IRQ completion counters".into());
+                                return Err(format!(
+                                    "Invalid IRQ completion counters: delivered={}, expected={expected_irqs}, foreground={}, start={}, end={}, frequency={}, host_pended={host_pended}, cancellations={cancellations}",
+                                    v[0].low, v[1].low, v[2].low, v[3].low, v[4].low
+                                ));
                             }
                             println!(
                                 "PASS: IRQs={}, foreground={}, MMIO reads={reads}, guest seconds={:.6}, host ms={}, activity_nonzero={activity_nonzero}, first/last ELR={:#x}/{:#x}, batched={batched}",

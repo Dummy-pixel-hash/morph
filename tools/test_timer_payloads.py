@@ -45,6 +45,13 @@ class TimerPayloadTests(unittest.TestCase):
             subprocess.run([sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output), *flags], check=True, capture_output=True, timeout=15)
             self.assertEqual(output.read_bytes(), (ROOT / 'src/native_wfi_irq.bin').read_bytes())
 
+    def test_timer_state_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'states.bin'
+            flags = [flag for flag in COMMON if flag != '--poll'] + ['--timer-state-transitions']
+            subprocess.run([sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output), *flags], check=True, capture_output=True, timeout=15)
+            self.assertEqual(output.read_bytes(), (ROOT / 'src/native_timer_states.bin').read_bytes())
+
     def test_original_control_digest(self):
         payload = (ROOT / 'src/native_irq.bin').read_bytes()
         self.assertEqual(hashlib.sha256(payload).hexdigest(), 'b15eb1a32e0935baa79dd6a89f812dff797a837f290cc8940943d78f42ad032c')
