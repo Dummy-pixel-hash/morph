@@ -60,6 +60,7 @@ jobs:
             sp804-profile) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_mmio.py qemu && python tools/patch_whpx_profile.py qemu ;;
             host-origin) python tools/patch_whpx_host_origin.py qemu ;;
             sp804-host-origin) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_host_origin.py qemu ;;
+            sp804-dual-gate) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_dual_gate.py qemu ;;
             *) echo 'Unknown diagnostic variant'; exit 1 ;;
           esac
           git -C qemu diff --check
