@@ -39,6 +39,13 @@ struct InterruptControl {
 unsafe extern "system" {
     fn WHvRequestInterrupt(p: Handle, control: *const InterruptControl, size: u32) -> i32;
     fn WHvSuspendPartitionTime(p: Handle) -> i32;
+    fn WHvSetVirtualProcessorState(
+        p: Handle,
+        vp: u32,
+        kind: u32,
+        buffer: *const c_void,
+        size: u32,
+    ) -> i32;
     fn WHvGetPartitionProperty(
         p: Handle,
         code: u32,
@@ -180,6 +187,36 @@ fn trace_timer(p: Handle, pc: u64, run_us: u128, reads: u64) {
         word(bytes, 8),
         word(bytes, 32)
     );
+}
+
+// Synthetic guest only; called while the VP is stopped at an MMIO exit.
+fn pend_diagnostic_ppi(p: Handle) -> Result<bool, String> {
+    let buffer = Memory(unsafe { VirtualAlloc(ptr::null_mut(), 4096, 0x3000, 4) });
+    if buffer.0.is_null() {
+        return Err("GIC allocation failed".into());
+    }
+    let mut written = 0u32;
+    check(
+        unsafe { WHvGetVirtualProcessorState(p, 0, 0x80000000, buffer.0, 4096, &mut written) },
+        "read local GIC state",
+    )?;
+    if !(200..=4096).contains(&written) {
+        return Err("Unexpected GIC state size".into());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.0.cast::<u8>(), written as usize) };
+    if bytes[0] != 1 || bytes[1] != 3 {
+        return Err("Unexpected GIC state version".into());
+    }
+    let flags = &mut bytes[72 + 27 * 4];
+    if *flags & 1 == 0 || *flags & 0x1c != 0 {
+        return Ok(false);
+    }
+    *flags |= 8;
+    check(
+        unsafe { WHvSetVirtualProcessorState(p, 0, 0x80000000, buffer.0, written) },
+        "software-pend diagnostic PPI27",
+    )?;
+    Ok(true)
 }
 
 fn intercept_counters(p: Handle) -> Option<[u64; 28]> {
@@ -350,7 +387,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         include_bytes!("native_split_eoi.bin")
     } else if refresh == "--software-ppi" {
         include_bytes!("native_software_ppi.bin")
-    } else if refresh == "--external-ppi" {
+    } else if matches!(refresh, "--external-ppi" | "--host-pended-ppi") {
         include_bytes!("native_external_ppi.bin")
     } else if refresh == "--external-with-timer" {
         include_bytes!("native_external_with_timer.bin")
@@ -528,6 +565,8 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let result = (|| {
         let start = Instant::now();
         let mut reads = 0u64;
+        let mut host_pended = 0u64;
+        let mut next_ppi = start + Duration::from_millis(62);
         let mut mapped_retry_gpa: Option<u64> = None;
         let mut foreground_writes = 0u64;
         let mut slow_writes = 0u64;
@@ -773,6 +812,16 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 eprintln!(
                     "Mapped-page read: exit={reason:#x} syndrome={syndrome:#x} run_us={run_us}"
                 );
+            }
+            if refresh == "--host-pended-ppi" && host_pended < 64 && Instant::now() >= next_ppi {
+                let delivered = get(p.0, &[X0 + 13])?[0].low;
+                if delivered == host_pended && pend_diagnostic_ppi(p.0)? {
+                    host_pended += 1;
+                    next_ppi = Instant::now() + Duration::from_millis(62);
+                    if host_pended <= 2 || host_pended == 64 {
+                        println!("Host-pended PPI27: {host_pended}");
+                    }
+                }
             }
             let val = if gpa == MMIO + 0x18 { 0x90 } else { 0xf01 };
             if refresh == "--atomic-timer-resume" {
