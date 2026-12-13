@@ -20,10 +20,16 @@ CI run 49077614707 configured successfully but failed compiling `tpm_library.c` 
 
 [Actions run 49114671638](https://github.com/Dummy-pixel-hash/morph/actions/runs/49114671638) at `4cc3b3b` built the static library on Windows ARM64 and passed all 10 upstream tests, with no skips, failures or errors. The test build uses Winsock byte-order declarations, checks `clock_gettime(CLOCK_MONOTONIC)` with MinGW winpthreads instead of Unix librt, and selects GNU `stat` on MSYS2 for the unchanged NVChip size check. Coverage includes primary key creation, PCR read, self-test, profiles, NV layout and upstream regression tests. This is a library milestone, not guest TPM integration. Isolation, persistence across real VM restarts, PCR extend, PCRE2 equivalence on malformed inputs, firmware integration and Windows recognition still need separate tests.
 
+### Private pipe worker
+
+[Actions run 49140147432](https://github.com/Dummy-pixel-hash/morph/actions/runs/49140147432) at `0276e84` passed the 10 upstream tests and verified the ARM64 `tools/tpm_lab_worker.c` executable. `tools/verify_tpm_worker.py` sent real TPM 2.0 commands through anonymous pipes. It checked SHA-256 PCR 10 before and after extend, wrote different values to the same NV index in two fresh TPMs, then restored each permanent blob in a separate process after Shutdown. PCR 10 cleared on cold startup and each NV value survived without crossing instances. Eight malformed/truncated requests were rejected. No fallback NVChip file was observed in the working directory.
+
+The test parent holds the state in memory only. Limits: 4096 bytes per command/response, 128 commands, 512 KiB permanent state, 20 seconds per child. Positive-length entropy requests fail on OpenSSL failure rather than falling back to `rand()`. No TCP listener, physical TPM, QEMU guest or persistent VM state is involved. This is a trusted-parent lab protocol, not an authenticated guest interface or durable storage.
+
 ## Required subsequent gates
 
-1. Build and test a private process wrapper for the real reference core and its platform interface. Use OS-provided entropy, reliable clock and bounded persistent state; do not substitute mock TPM responses for a guest's TPM.
-2. Design an explicit, bounded local IPC channel using inherited handles or access-controlled local pipes. Authenticate ownership, validate framing, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
+1. Verify TPM clock behavior across restarts, entropy failure handling, capabilities and corrupt-state rejection. Do not substitute mock TPM responses for a guest's TPM.
+2. Restrict and authenticate local IPC ownership, separate state management from guest commands, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
 3. Integrate the Windows-compatible backend with QEMU's TPM frontend and ARM64 ACPI/device model. Test real TPM startup, capabilities, PCR extend/read, NV state and reboot persistence.
 4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.
 5. Independently verify signed UEFI boot, key enrollment, measured boot and Windows guest TPM recognition. Secure Boot and measured boot are separate checks. No installation requirement bypass is part of this plan.
