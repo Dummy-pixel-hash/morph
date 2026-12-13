@@ -72,6 +72,13 @@ jobs:
         run: |
           set -euxo pipefail
           cd libtpms
+          # These upstream tests use POSIX byte-order declarations. Keep the
+          # tests intact; link the native Winsock implementation via LIBS above.
+          for testsrc in tests/tpm2_cve-2023-101{7,8}.c tests/tpm2_setprofile.c; do
+            grep -Fx '#include <arpa/inet.h>' "$testsrc"
+            sed -i 's|^#include <arpa/inet.h>$|#include <winsock2.h>|' "$testsrc"
+            grep -Fx '#include <winsock2.h>' "$testsrc"
+          done
           make -C tests -j2 check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
