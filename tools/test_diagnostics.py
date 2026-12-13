@@ -7,7 +7,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-from launcher_smoke import block_progress, check_storage_inventory, local_path_key, reviewed_frame_matches, winpe_acceptance
+from launcher_smoke import (block_progress, check_storage_inventory, local_path_key,
+                            origin_environment, check_origin_marker, reviewed_frame_matches,
+                            winpe_acceptance)
 from summarize_whpx_profile import parse, summarize
 from summarize_boot_progress import summarize_progress
 
@@ -99,6 +101,32 @@ class ReviewTests(unittest.TestCase):
                 reviewed_frame_matches(root, "prompt", digest)
 
 
+class OriginTests(unittest.TestCase):
+    def test_isolate_environment_and_require_cold_boot_profile(self):
+        key = 'MORPH_EXPERIMENTAL_HOST_ORIGIN'
+        parent = {key: '1', 'PATH': 'unchanged'}
+        args = types.SimpleNamespace(host_origin=None, cpus=1, tcg=False, terminate_launcher=False,
+                                     boot_seconds=240, experimental_hashes=['a', 'b'])
+        for mode in (None, 'off', 'on'):
+            args.host_origin = mode
+            env = origin_environment(args, parent)
+            self.assertEqual(env.get(key), '1' if mode == 'on' else None)
+            self.assertEqual(env['PATH'], 'unchanged')
+            self.assertEqual(parent[key], '1')
+        for key, value in [('cpus', 2), ('tcg', True), ('boot_seconds', None),
+                           ('experimental_hashes', None), ('terminate_launcher', True)]:
+            with patch.object(args, key, value), self.assertRaises(ValueError):
+                origin_environment(args, parent)
+
+    def test_require_marker_exactly_once_only_when_enabled(self):
+        marker = b'WHPX experimental host-origin initialized\r\n'
+        check_origin_marker('on', b'other status\n' + marker)
+        check_origin_marker('off', b'other status\n')
+        for mode, log in [('on', b''), ('on', marker * 2), ('off', marker),
+                          ('on', b'not ' + marker)]:
+            with self.assertRaises(RuntimeError):
+                check_origin_marker(mode, log)
+
 class WinpeTests(unittest.TestCase):
     def test_bounded_reference_gated_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,7 +143,10 @@ class WinpeTests(unittest.TestCase):
             (vm / "serial.log").write_bytes(b"BdsDxe: starting Boot")
             args = types.SimpleNamespace(vm=vm, capture_dir=captures, boot_seconds=100,
                 setup_reference=references["setup"], prompt_reference=references["prompt"],
-                version_reference=references["version"], diskpart=True)
+                version_reference=references["version"], diskpart=True, allow_reviewed_frames=True)
+            import hashlib, json
+            approved = hashlib.sha256(b'diskpart').hexdigest()
+            (captures / 'approved-frames.json').write_text(json.dumps({'diskpart-start': [approved]}))
             clock = [0.0]
             screen = ["unknown"]
             typed = []
@@ -148,6 +179,9 @@ class WinpeTests(unittest.TestCase):
                 result = winpe_acceptance(args, execute, 0)
             self.assertEqual(commands, ["ver", "diskpart", "list disk"])
             self.assertTrue(result["version_reference_matched"])
+            self.assertLess(result['matched_s']['setup'], result['matched_s']['prompt'])
+            self.assertLess(result['matched_s']['prompt'], result['matched_s']['version'])
+            self.assertLess(result['matched_s']['version'], result['matched_s']['diskpart-start'])
             self.assertFalse(result["diskpart_driver_verified"])
             self.assertEqual(pathlib.Path(result["diskpart_frame"]).read_bytes(), b"diskpart-result")
 

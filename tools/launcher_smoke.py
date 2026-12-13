@@ -5,10 +5,31 @@ import hashlib
 import json
 import pathlib
 import ntpath
+import os
 import queue
 import subprocess
 import threading
 import time
+
+
+def origin_environment(args, parent):
+    """Never inherit experimental counter initialization into an unrelated run."""
+    key = 'MORPH_EXPERIMENTAL_HOST_ORIGIN'
+    env = {k: v for k, v in parent.items() if k.upper() != key}
+    if args.host_origin is not None:
+        if (args.tcg or args.cpus != 1 or not args.boot_seconds or not args.experimental_hashes
+                or args.terminate_launcher):
+            raise ValueError('Counter comparison requires a pinned single-vCPU WHPX WinPE boot')
+        if args.host_origin == 'on':
+            env[key] = '1'
+    return env
+
+
+def check_origin_marker(mode, stderr):
+    marker = b'WHPX experimental host-origin initialized'
+    count = stderr.splitlines().count(marker)
+    if count != int(mode == 'on'):
+        raise RuntimeError(f'Host-origin mode {mode}: unexpected initialization count {count}')
 
 
 def local_path_key(path):
@@ -101,6 +122,7 @@ def winpe_acceptance(args, execute, start):
     phase = "setup"
     last_digest = None
     version_frame = None
+    matched_s = {}
     phase_start = start
     frame_index = 0
     operator_review = getattr(args, "allow_reviewed_frames", False)
@@ -154,32 +176,37 @@ def winpe_acceptance(args, execute, start):
             next_capture = time.monotonic() + (15 if phase == "setup" else 2.7)
             if phase == "setup" and matched(phase, digest, setup):
                 print(f"{elapsed:.1f}s: setup reference matched; opening guest prompt", flush=True)
+                matched_s[phase] = round(elapsed, 3)
                 send("shift", "f10")
                 phase, phase_start = "prompt", time.monotonic()
                 next_capture = phase_start + 4
             elif phase == "prompt" and matched(phase, digest, prompt):
                 print(f"{elapsed:.1f}s: command prompt reference matched; sending ver", flush=True)
+                matched_s[phase] = round(elapsed, 3)
                 type_command("ver")
                 phase, phase_start = "version", time.monotonic()
                 next_capture = phase_start + 4
             elif phase == "version" and matched(phase, digest, version):
+                matched_s[phase] = round(elapsed, 3)
                 version_frame = frame
                 print(f"{elapsed:.1f}s: version reference matched", flush=True)
                 if not args.diskpart:
-                    return {"version_frame": str(frame), "version_reference_matched": True}
+                    return {"version_frame": str(frame), "version_reference_matched": True,
+                            "matched_s": matched_s}
                 type_command("diskpart")
                 phase, phase_start = "diskpart-start", time.monotonic()
                 next_capture = phase_start + 10
             elif phase == "diskpart-start" and now - phase_start >= 10 and (
-                    reviewed_frame_matches(captures, phase, digest) if operator_review else digest not in version):
-                # This is a read-only diagnostic even if diskpart has not initialized.
+                    operator_review and reviewed_frame_matches(captures, phase, digest)):
+                matched_s[phase] = round(elapsed, 3)
                 type_command("list disk")
                 phase, phase_start = "diskpart-result", time.monotonic()
                 next_capture = phase_start + 12
             elif phase == "diskpart-result" and now - phase_start >= 12:
                 print(f"{elapsed:.1f}s: captured diskpart response for visual inspection", flush=True)
                 return {"version_frame": str(version_frame), "version_reference_matched": True,
-                        "diskpart_frame": str(frame), "diskpart_driver_verified": False}
+                        "diskpart_frame": str(frame), "diskpart_driver_verified": False,
+                        "matched_s": matched_s}
         if phase != "setup" and time.monotonic() - phase_start > 90:
             raise RuntimeError(f"Timed out in {phase}; stopped sending input")
         time.sleep(0.25)
@@ -233,8 +260,9 @@ def run(args):
         if not (60 <= args.boot_seconds <= 1200 and args.capture_dir and
                 args.setup_reference and args.prompt_reference and args.version_reference):
             raise ValueError("Long boot requires 60–1200 seconds, a new capture directory and all three explicit reference frame sets")
-    if args.diskpart and not (long_boot and args.private_disk):
-        raise ValueError("Diskpart acceptance requires a private disk and long boot")
+    if args.diskpart and not (long_boot and args.private_disk and args.allow_reviewed_frames):
+        raise ValueError("Diskpart requires a private disk, long boot and --allow-reviewed-frames")
+    env = origin_environment(args, os.environ)
     if args.trace_io and not long_boot:
         raise ValueError("I/O tracing requires a bounded long boot")
     if args.allow_reviewed_frames and not long_boot:
@@ -264,7 +292,7 @@ def run(args):
         stderr = (args.capture_dir / "launcher-stderr.log").open("wb")
     start = time.monotonic()
     try:
-        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=stderr, text=True, encoding="utf-8", errors="replace", bufsize=1)
     except Exception:
         if stderr:
@@ -380,8 +408,6 @@ def run(args):
             return
         if long_boot:
             result = winpe_acceptance(args, execute, start)
-            (args.capture_dir / "acceptance.json").write_text(json.dumps(result, indent=2))
-            print(json.dumps(result, indent=2), flush=True)
         if args.firmware_seconds:
             time.sleep(args.firmware_seconds)
             execute("screendump", {"filename": str((args.capture_dir / "firmware.ppm").resolve())})
@@ -390,6 +416,12 @@ def run(args):
         code = proc.wait(timeout=15)
         if code:
             raise RuntimeError(f"Launcher exited {code}")
+        if long_boot:
+            if args.host_origin is not None:
+                check_origin_marker(args.host_origin, (args.capture_dir / 'launcher-stderr.log').read_bytes())
+                result['host_origin'] = args.host_origin
+            (args.capture_dir / 'acceptance.json').write_text(json.dumps(result, indent=2))
+            print(json.dumps(result, indent=2), flush=True)
         print("PASS: hardware inventory, read-only installer, clean QMP shutdown.", flush=True)
     finally:
         if proc.poll() is None:
@@ -419,6 +451,8 @@ if __name__ == "__main__":
     parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument('--host-origin', choices=('on', 'off'),
+                        help='Experimental single-vCPU WHPX cold boot only; checks QEMU initialization marker')
     parser.add_argument("--trace-io", action="store_true",
                         help="Sample aggregate block I/O and host RAM at framebuffer captures")
     parser.add_argument("--allow-reviewed-frames", action="store_true",

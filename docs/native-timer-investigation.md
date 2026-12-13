@@ -39,7 +39,7 @@ The one-shot control establishes that MMIO throughput recovers after timer deliv
 
 Directly mapped constant reads are a useful synthetic control, not a safe replacement for arbitrary MMIO registers with side effects. External PPI injection is not validated. No documented transparent replacement for architectural timer delivery has been established on this host. Do not disable or suppress Windows architectural interrupts, alter the Windows ACPI timer description, or promote these probes into production device handling.
 
-The firmware-only SP804 workaround remains separate. Windows WinPE has previously booted interactively through WHPX, but slow and variable boot times, Windows-side storage recognition and full installation remain unresolved. The synthetic results do not independently establish the cause of Windows boot delays.
+The firmware-only SP804 workaround remains separate. The synthetic results do not independently establish the cause of Windows boot delays. See the [Windows cold-boot comparison](#windows-cold-boot-comparison) for guest-side evidence.
 
 Additional native controls: atomic timer/MMIO register restoration and partition-time suspend/resume both completed 64 IRQs and 32 foreground iterations in approximately four seconds, with 63 slow MMIO reads. Neither resolved starvation.
 
@@ -98,3 +98,32 @@ A controlled requested-origin sweep (three trials per configuration) retained no
 An additional 40-pair comparison tested a 2000-tick positive compensation (approximately 104 microseconds). Uncompensated host-origin initialization failed 4/40 trials; compensated initialization failed 1/40. The captured compensated backward transition was 127 ticks (approximately 6.6 microseconds). Compensation reduces the observed magnitude of the residual discontinuity but is not a validated monotonicity workaround. The failure-rate difference requires further replication.
 
 A randomized 120-trial sweep tested eight requested adjustments with 15 trials each. Failure counts were: 0 ticks, 0/15; 1600, 3/15; 1800, 1/15; 2000, 3/15; 2100, 2/15; 2200, 0/15; 2400, 0/15; 2800, 1/15. No fixed adjustment is established as reliable. In particular, the zero-failure groups are too small to establish monotonicity, and uncompensated initialization also passed all 15 trials in this batch. Do not select a production compensation from this sweep.
+
+### Upstream context
+
+[Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.
+
+## Windows cold-boot comparison
+
+[QEMU lab run 49107110975](https://github.com/Dummy-pixel-hash/morph/actions/runs/49107110975) at MORPH `fcbf34a`, variant `sp804-host-origin`, pinned QEMU `20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746`. The same executable supports both arms. No MMIO batching or profiler patch in this variant. The experimental code writes `WHvArm64RegisterCntvctEl0` once just before the first VP run. Firmware uses SP804 only until ExitBootServices; Windows retains the architectural timer. No timer masking or software PPI injection by the launcher.
+
+| SHA-256 pin | Value |
+|---|---|
+| QEMU SHA256SUMS | `8f6a146ef6b0db15d2a9a458057f6f9ac53c7f71cd6e833fee2473344e860302` |
+| qemu-system-aarch64.exe | `db513c4633f02cf3f67884fe19a5c8cab9ff4be8e63903ba2b7736c6a94c4f6d` |
+| SP804 pflash code, run 49072788418 | `fe930c846f0b2124fb532a35feeaca4760b782055cc8dc8844921e3a437d2197` |
+| Pristine variables | `b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f` |
+
+Each run used a new managed VM with a fresh variables copy, 256 MiB preallocated raw NVMe disk, read-only Windows ARM64 ISO, WHPX, one vCPU, 2048 MiB guest RAM, 3072 MiB process-tree commit limit and no guest network. Setup time means the first exact ready-screen match, not the first visible window. Captures during setup are approximately 15 seconds apart.
+
+The first enabled run showed the Setup window still loading at 61.3 s. The ready screen matched at 76.3 s, the command prompt at 83.2 s, and `ver` at 87.8 s. Visual inspection confirmed Windows version `10.0.26100.9457`. Only after visually reviewing the `DISKPART>` prompt did the tester approve the exact frame for `list disk`. At 153.2 s the result showed **Disk 0, Online, 256 MB, 256 MB free**. This includes manual review time. Sampled private disk activity: two reads totaling 1024 bytes, no writes. The device was the only guest hard disk. This verifies recognition in WinPE, not formatting, write persistence or installation. Clean QMP shutdown was confirmed.
+
+| Run order | Host origin | Ready Setup | Prompt | Version | Minimum sampled available host RAM |
+|---|---|---:|---:|---:|---:|
+| 1 | on | 76.3 s | 83.2 s | 87.8 s | 626 MiB |
+| 2 | off | no match within 150 s | — | — | 3451 MiB |
+| 3 | on | 61.1 s | 67.9 s | 72.5 s | 1922 MiB |
+
+The control still showed TianoCore at the last capture (136.8 s); it timed out before Setup, not necessarily permanently. Its sampled ISO reads stopped increasing at 642406400 bytes and the disk had no sampled I/O. The repeat enabled run stopped after matching `ver` and shut down cleanly. Each enabled log contained exactly one initialization marker; the control had none. No launcher or QEMU remained after the trials. First-run available memory came close to the 512 MiB emergency threshold. These are three observations, not a speedup ratio or a reliability guarantee.
+
+For repeats, use `tools/launcher_smoke.py` with `--host-origin on` or `--host-origin off`, `--cpus 1 --memory-mib 2048 --private-disk --verify-lock --trace-io`, the same hash-pinned experimental package and flash pair, a fresh capture directory, `--boot-seconds` and local Setup/prompt/version references. The controller strips any inherited origin flag and enables it only for `on`. It checks the marker and records matched times in `acceptance.json` after successful QMP shutdown. Runs 1 and 2 used the equivalent child environment directly, with manual log checks. For `--diskpart`, also pass `--allow-reviewed-frames`; approve only the exact visually verified `DISKPART>` frame under `diskpart-start`. Inspect the result manually. Do not use this clock experiment for persistent workloads, migration or multi-vCPU guests.
