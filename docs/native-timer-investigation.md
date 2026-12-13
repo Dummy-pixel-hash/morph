@@ -213,7 +213,7 @@ Separate `--irq-timed` and `--mmio-timed` tests each admitted 5/6 partitions. On
 python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe --out target/timer-lab/new-soak.jsonl --rounds 1 --modes timed-soak
 ```
 
-One Snapdragon X run admitted on attempt 5 completed 15,499,999 ordered handoffs in 47.590 s with no local or peer regressions detected. VP elapsed times were 47.590014 and 47.589948 s. This probes discontinuities across repeated exits and idle gaps in one synthetic partition, not guest reset, sustained Windows execution or unobserved instants between samples.
+Two Snapdragon X runs admitted on attempts 5 and 24 completed 15,499,999 ordered handoffs each in 47.590 s and 53.558 s respectively. Neither detected a local or peer regression. Final VP elapsed times were 47.590014/47.589948 s and 53.558782/53.558710 s. This probes discontinuities across repeated exits and idle gaps in one synthetic partition, not guest reset, sustained Windows execution or unobserved instants between samples.
 
 ### Experimental QEMU dual-VP clock gate
 
