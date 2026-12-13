@@ -106,6 +106,23 @@ unsafe extern "system" {
         protect: u32,
     ) -> *mut c_void;
     fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+    fn CreateWaitableTimerExW(
+        attributes: Handle,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> Handle;
+    fn SetWaitableTimerEx(
+        timer: Handle,
+        due: *const i64,
+        period: i32,
+        callback: Handle,
+        argument: Handle,
+        context: Handle,
+        tolerable_delay: u32,
+    ) -> i32;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: Handle) -> i32;
 }
 struct Memory(Handle);
 impl Drop for Memory {
@@ -256,7 +273,8 @@ fn word(b: &[u8], offset: usize) -> u64 {
 }
 
 pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Result<(), String> {
-    let deadline_wfi = refresh == "--deadline-wfi";
+    let hires = refresh == "--deadline-wfi-hires";
+    let deadline_wfi = matches!(refresh, "--deadline-wfi" | "--deadline-wfi-hires");
     let kick = kick || deadline_wfi;
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
@@ -305,7 +323,11 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         lpi_bits: 0,
         timer_ppi: if matches!(
             refresh,
-            "--alternate-ppi" | "--physical-timer" | "--deadline-pended-ppi" | "--deadline-wfi"
+            "--alternate-ppi"
+                | "--physical-timer"
+                | "--deadline-pended-ppi"
+                | "--deadline-wfi"
+                | "--deadline-wfi-hires"
         ) {
             30
         } else {
@@ -382,7 +404,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             | "--external-ppi"
             | "--software-ppi"
     );
-    let irq_code = if matches!(refresh, "--deadline-wfi" | "--native-wfi") {
+    let irq_code = if deadline_wfi || refresh == "--native-wfi" {
         include_bytes!("native_wfi_irq.bin")
     } else if refresh == "--delayed-first-irq" {
         include_bytes!("native_delayed_first_irq.bin")
@@ -560,6 +582,57 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     // The watchdog is joined before partition deletion, even on an error.
     let watchdog = std::thread::spawn(move || {
         let start = Instant::now();
+        if hires {
+            let timer =
+                unsafe { CreateWaitableTimerExW(ptr::null_mut(), ptr::null(), 2, 0x100002) };
+            if timer.is_null() {
+                eprintln!(
+                    "High-resolution timer creation failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            } else {
+                let due = -20_000i64;
+                let armed = unsafe {
+                    SetWaitableTimerEx(
+                        timer,
+                        &due,
+                        2,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+                if armed != 0 {
+                    while start.elapsed() < Duration::from_secs(12) {
+                        match done_rx.try_recv() {
+                            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                        if unsafe { WaitForSingleObject(timer, 100) } != 0 {
+                            eprintln!("High-resolution timer wait failed or timed out");
+                            break;
+                        }
+                        unsafe {
+                            WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(timer);
+                        WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+                    }
+                    return;
+                }
+                eprintln!(
+                    "High-resolution timer arming failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                unsafe {
+                    CloseHandle(timer);
+                }
+            }
+            eprintln!("Falling back to ordinary diagnostic watchdog");
+        }
         let interval = if kick {
             Duration::from_millis(2)
         } else {
