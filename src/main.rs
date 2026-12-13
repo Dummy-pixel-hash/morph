@@ -429,6 +429,7 @@ fn run() -> Result<(), String> {
                             | "--deadline-pended-ppi"
                             | "--deadline-wfi"
                             | "--deadline-wfi-hires"
+                            | "--deadline-wfi-adaptive"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"

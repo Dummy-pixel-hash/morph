@@ -273,8 +273,11 @@ fn word(b: &[u8], offset: usize) -> u64 {
 }
 
 pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Result<(), String> {
-    let hires = refresh == "--deadline-wfi-hires";
-    let deadline_wfi = matches!(refresh, "--deadline-wfi" | "--deadline-wfi-hires");
+    let adaptive = refresh == "--deadline-wfi-adaptive";
+    let hires = adaptive || refresh == "--deadline-wfi-hires";
+    let deadline_wfi = hires || refresh == "--deadline-wfi";
+    let next_wait_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2000));
+    let watchdog_wait_us = next_wait_us.clone();
     let kick = kick || deadline_wfi;
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
@@ -328,6 +331,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 | "--deadline-pended-ppi"
                 | "--deadline-wfi"
                 | "--deadline-wfi-hires"
+                | "--deadline-wfi-adaptive"
         ) {
             30
         } else {
@@ -596,7 +600,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                     SetWaitableTimerEx(
                         timer,
                         &due,
-                        2,
+                        if adaptive { 0 } else { 2 },
                         ptr::null_mut(),
                         ptr::null_mut(),
                         ptr::null_mut(),
@@ -608,6 +612,26 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                         match done_rx.try_recv() {
                             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
                             Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                        if adaptive {
+                            let due = -(watchdog_wait_us.load(std::sync::atomic::Ordering::Acquire)
+                                as i64
+                                * 10);
+                            if unsafe {
+                                SetWaitableTimerEx(
+                                    timer,
+                                    &due,
+                                    0,
+                                    ptr::null_mut(),
+                                    ptr::null_mut(),
+                                    ptr::null_mut(),
+                                    0,
+                                )
+                            } == 0
+                            {
+                                eprintln!("Adaptive timer arming failed");
+                                break;
+                            }
                         }
                         if unsafe { WaitForSingleObject(timer, 100) } != 0 {
                             eprintln!("High-resolution timer wait failed or timed out");
@@ -726,6 +750,18 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                 cancellations += 1;
                 if deadline_wfi && host_pended < 64 {
                     let state = get(p.0, &[0x5800e, 0x5800f, 0x58011, X0 + 13])?;
+                    if adaptive {
+                        let remaining = state[1].low.wrapping_sub(state[2].low) as i64;
+                        let delay = if state[0].low & 3 == 1
+                            && state[3].low == host_pended
+                            && remaining > 0
+                        {
+                            ((remaining as u128 * 1_000_000 / 19_200_000) as u64).clamp(100, 65_000)
+                        } else {
+                            500
+                        };
+                        next_wait_us.store(delay, std::sync::atomic::Ordering::Release);
+                    }
                     if state[0].low & 3 == 1
                         && state[2].low.wrapping_sub(state[1].low) as i64 >= 0
                         && state[3].low == host_pended
