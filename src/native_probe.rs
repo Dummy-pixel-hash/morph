@@ -268,7 +268,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         refresh,
         "--external-irq" | "--external-with-timer" | "--external-timer-masked" | "--external-ppi"
     );
-    let irq_code = if refresh == "--physical-timer" {
+    let irq_code = if refresh == "--one-then-poll" {
+        include_bytes!("native_one_then_poll.bin")
+    } else if refresh == "--physical-timer" {
         include_bytes!("native_physical_timer.bin")
     } else if refresh == "--alternate-ppi" {
         include_bytes!("native_alternate_ppi.bin")
@@ -567,7 +569,11 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     X0 + 28,
                                 ],
                             )?;
-                            if v[0].low != 64 || v[4].low == 0 || v[3].low < v[2].low {
+                            let expected_irqs = if refresh == "--one-then-poll" { 1 } else { 64 };
+                            if refresh == "--one-then-poll" && (v[1].low != 4096 || reads < 8192) {
+                                return Err("Post-interrupt MMIO completion mismatch".into());
+                            }
+                            if v[0].low != expected_irqs || v[4].low == 0 || v[3].low < v[2].low {
                                 return Err("Invalid IRQ completion counters".into());
                             }
                             println!(

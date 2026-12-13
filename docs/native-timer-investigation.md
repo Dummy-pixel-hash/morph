@@ -10,6 +10,7 @@ The guest normally receives 64 architectural virtual-timer interrupts in four se
 
 | Diagnostic option | Observed result |
 |---|---|
+| --one-then-poll | One IRQ, then timer disabled; 4096 foreground iterations and 8194 total reads; post-IRQ guest duration 0.320 s; only one slow read overall |
 | --split-eoi | 64 IRQs, 32 iterations; no improvement |
 | --toggle-timer | 64 IRQs, 32 iterations |
 | --reprogram-timer | 64 IRQs, 32 iterations |
@@ -31,6 +32,8 @@ The read-only GIC snapshot shows the timer PPI enabled, level-triggered, not ass
 ## Interpretation and constraints
 
 The observations strongly associate starvation with architectural virtual-timer interrupt delivery and intercepted memory accesses, independently of QEMU device models. Neither changing the tested interrupt acknowledgement ordering nor avoiding manual guest-PC advancement resolves it. Timer enablement and rearming alone are insufficient to reproduce the severe starvation when timer PPI delivery is disabled and an external SPI supplies the interrupts.
+
+The one-shot control establishes that MMIO throughput recovers after timer delivery stops. It does not establish a Windows-compatible workaround. The single-vCPU Windows comparison timed out at 1200 seconds: loading animation visible by 829 seconds, black framebuffer after approximately 1085 seconds, no Setup confirmation. ISO reads totaled 642408448 bytes with no failed operations; the private disk received two reads and no writes.
 
 Directly mapped constant reads are a useful synthetic control, not a safe replacement for arbitrary MMIO registers with side effects. External PPI injection is not validated. No documented transparent replacement for architectural timer delivery has been established on this host. Do not disable or suppress Windows architectural interrupts, alter the Windows ACPI timer description, or promote these probes into production device handling.
 

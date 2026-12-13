@@ -10,6 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 COMMON = ['--periodic', '--stress', '--absolute', '--very-slow-period', '--quiet-irq', '--no-callback', '--poll', '--no-barriers']
 VARIANTS = {
     'native_irq.bin': [],
+    'native_one_then_poll.bin': ['--one-then-poll'],
     'native_external_irq.bin': ['--external-irq'],
     'native_alternate_ppi.bin': ['--alternate-ppi'],
     'native_physical_timer.bin': ['--physical-timer'],

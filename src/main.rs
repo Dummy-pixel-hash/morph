@@ -419,6 +419,7 @@ fn run() -> Result<(), String> {
                             | "--sample-ctl"
                             | "--external-with-timer"
                             | "--external-ppi"
+                            | "--one-then-poll"
                             | "--external-timer-masked"
                             | "--mapped-read"
                     )
