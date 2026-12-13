@@ -84,6 +84,10 @@ jobs:
             sed -i 's|^#include <arpa/inet.h>$|#include <winsock2.h>|' "$testsrc"
             grep -Fx '#include <winsock2.h>' "$testsrc"
           done
+          # MSYS2 ships GNU stat. Keep the upstream NVChip byte count check.
+          grep -F '(Linux|CYGWIN_NT-|GNU)' tests/common
+          sed -i 's/(Linux|CYGWIN_NT-|GNU)/(Linux|CYGWIN_NT-|GNU|MSYS|MINGW|CLANG)/' tests/common
+          ( . ./tests/common; printf '1234' > morph-stat-check; test "$(get_filesize morph-stat-check)" = 4 )
           make -C tests -j2 LIBRT_LIBS=-lwinpthread check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
