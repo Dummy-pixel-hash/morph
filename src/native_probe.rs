@@ -1024,6 +1024,18 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                 println!(
                                     "Counter continuity: anomalies={counter_anomalies}, guest_detected={guest_anomalies}, maximum_gap_ticks={max_counter_gap}, cancellations={cancellations}"
                                 );
+                                if counter_no_mmio {
+                                    let samples =
+                                        get(p.0, &[X0 + 9, X0 + 10, X0 + 11, X0 + 12, X0 + 15])?;
+                                    println!(
+                                        "Guest anomaly evidence: previous={}, first={}, second={}, maximum_forward_delta={}, backward_transitions={}",
+                                        samples[0].low,
+                                        samples[1].low,
+                                        samples[2].low,
+                                        samples[3].low,
+                                        samples[4].low
+                                    );
+                                }
                                 if counter_anomalies != 0 || guest_anomalies != 0 {
                                     return Err(
                                         "Counter continuity diagnostic detected anomalies".into()

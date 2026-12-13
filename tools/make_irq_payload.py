@@ -202,6 +202,9 @@ if '--counter-continuity' in sys.argv:
     mrs(3, 3, 14, 0, counter_op2, 24)
     mov(20, 1920000)  # Maximum permitted sample interval: 100 ms
     mov(21, 0)  # Guest-observed discontinuity count
+    if '--counter-no-mmio' in sys.argv:
+        for reg in (9, 10, 11, 12, 15):
+            mov(reg, 0)
     emit(0xaa1803f1)  # mov x17,x24: previous sample
     label('counter_loop')
     isb()
@@ -216,6 +219,21 @@ if '--counter-continuity' in sys.argv:
     branch('counter_good', 0x54000009, 19, 5)  # b.ls
     label('counter_bad')
     emit(0x910006b5)  # add x21,x21,#1
+    if '--counter-no-mmio' in sys.argv:
+        emit(0xaa1103e9)  # mov x9,x17: previous sample
+        emit(0xaa1603ea)  # mov x10,x22: first sample
+        emit(0xaa1703eb)  # mov x11,x23: second sample
+        emit(0xeb1102df)  # cmp x22,x17
+        branch('counter_backward', 0x54000003, 19, 5)  # b.lo
+        emit(0xeb1602ff)  # cmp x23,x22
+        branch('counter_backward', 0x54000003, 19, 5)
+        emit(0xcb1102f2)  # sub x18,x23,x17
+        emit(0xeb0c025f)  # cmp x18,x12
+        branch('counter_good', 0x54000009, 19, 5)
+        emit(0xaa1203ec)  # mov x12,x18: maximum forward delta
+        branch('counter_good')
+        label('counter_backward')
+        emit(0x910005ef)  # add x15,x15,#1
     label('counter_good')
     emit(0xaa1703f1)  # mov x17,x23
     if '--counter-no-mmio' not in sys.argv:

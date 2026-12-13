@@ -54,3 +54,5 @@ Additional measurements and payload variants: [native timer investigation](nativ
 ## Additional guest-visible counter defect
 
 Checkout 1109df2 or later and run `native-irq-probe --counter-continuity` repeatedly. In 40 trials, three detected guest counter discontinuities despite the architectural timer being disabled and no cancellation exits. Independent guest arithmetic reported 20, 14 and 22 anomalies, matching host observations. The virtual counter occasionally jumped approximately 5.4 hours ahead before returning to its expected range. Consecutive ISB-separated counter reads could disagree. The cause remains unknown; the measurements are consistent with, but do not prove, intermittent virtual counter offset loss. Is there a supported way to diagnose or prevent this behavior?
+
+The stronger counter-only reproducer is `native-irq-probe --counter-no-mmio`. Four of 60 instrumented trials recorded multi-hour forward and backward jumps entirely within guest registers, without foreground MMIO or cancellation exits. Example consecutive samples: 380177429274, 380177429274, 6478812. The timer was disabled throughout the sampling loop.
