@@ -51,6 +51,12 @@ jobs:
           sed -i '/^#elif defined __APPLE__$/i #elif defined _WIN32\n #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n  #error Unsupported Windows byte order\n #endif\n #define BIG_ENDIAN_TPM NO' "$profile"
           # Windows supplies the standard network byte-order functions via Winsock.
           sed -i '/^#include <netinet\/in.h>/c\#ifdef _WIN32\n#include <winsock2.h>\n#else\n#include <netinet/in.h>\n#endif' include/libtpms/tpm_types.h
+          # MinGW defines the upstream POSIX compiler branch, but Windows
+          # SOCKET is pointer-sized and must come from Winsock, not int.
+          compiler=src/tpm2/TPMCmd/tpm/include/tpm_public/CompilerDependencies.h
+          grep -Fx '#ifdef _POSIX_' "$compiler"
+          sed -i '/^#ifdef _POSIX_$/c\#if defined(_WIN32)\n#include <winsock2.h>\n#elif defined(_POSIX_)' "$compiler"
+          grep -A 4 -F '#if defined(_WIN32)' "$compiler"
           make -j4 LIBS=-lws2_32
           test -f src/.libs/libtpms.a
           llvm-objdump -f src/.libs/libtpms.a > architecture.txt
