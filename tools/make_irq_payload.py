@@ -143,7 +143,10 @@ mrs(3, 3, 14, 0, 0, 26)  # Record architectural counter frequency
 mrs(3, 3, 14, 0, counter_op2, 24)  # Record starting counter
 if '--absolute' in sys.argv:
     mrs(3, 3, 14, 0, counter_op2, 17)
-    emit(0x8b060231)  # add x17,x17,x6
+    if '--delayed-first-irq' in sys.argv:
+        emit(0x8b061231)  # add x17,x17,x6,lsl #4: initial deadline 1 second away
+    else:
+        emit(0x8b060231)  # add x17,x17,x6
     msr(3, 3, 14, timer_crm, 2, 17)
 else:
     msr(3, 3, 14, timer_crm, 0, 6)

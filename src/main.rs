@@ -420,6 +420,7 @@ fn run() -> Result<(), String> {
                             | "--external-with-timer"
                             | "--external-ppi"
                             | "--one-then-poll"
+                            | "--delayed-first-irq"
                             | "--external-timer-masked"
                             | "--mapped-read"
                     )

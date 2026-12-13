@@ -11,6 +11,7 @@ COMMON = ['--periodic', '--stress', '--absolute', '--very-slow-period', '--quiet
 VARIANTS = {
     'native_irq.bin': [],
     'native_one_then_poll.bin': ['--one-then-poll'],
+    'native_delayed_first_irq.bin': ['--delayed-first-irq'],
     'native_external_irq.bin': ['--external-irq'],
     'native_alternate_ppi.bin': ['--alternate-ppi'],
     'native_physical_timer.bin': ['--physical-timer'],

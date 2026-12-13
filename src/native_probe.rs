@@ -268,7 +268,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         refresh,
         "--external-irq" | "--external-with-timer" | "--external-timer-masked" | "--external-ppi"
     );
-    let irq_code = if refresh == "--one-then-poll" {
+    let irq_code = if refresh == "--delayed-first-irq" {
+        include_bytes!("native_delayed_first_irq.bin")
+    } else if refresh == "--one-then-poll" {
         include_bytes!("native_one_then_poll.bin")
     } else if refresh == "--physical-timer" {
         include_bytes!("native_physical_timer.bin")
