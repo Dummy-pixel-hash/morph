@@ -594,31 +594,14 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
         "--mmio-shared-armed" => ("--shared-armed", Workload::Poll),
         "--mmio-shared-resume" => ("--shared-resume", Workload::Poll),
         "--mmio-frozen" => ("--frozen", Workload::Poll),
-        other => (other, Workload::Mailbox),
+        "--default" | "--primary-only" | "--entry" | "--stopped" | "--calibrate" | "--common"
+        | "--frozen" | "--shared-calibrate" | "--resume" | "--shared-resume" | "--exchange"
+        | "--exchange-gated" | "--timed-gate" | "--timed-pairs" | "--timed-soak" => {
+            (mode, Workload::Mailbox)
+        }
+        _ => return Err("Invalid dual-clock mode; see docs/native-timer-investigation.md".into()),
     };
     let timers = workload != Workload::Mailbox;
-    if !(workload == Workload::Poll && matches!(mode, "--armed" | "--shared-armed"))
-        && !matches!(
-            mode,
-            "--default"
-                | "--primary-only"
-                | "--entry"
-                | "--stopped"
-                | "--calibrate"
-                | "--common"
-                | "--frozen"
-                | "--shared-calibrate"
-                | "--resume"
-                | "--shared-resume"
-                | "--exchange"
-                | "--exchange-gated"
-                | "--timed-gate"
-                | "--timed-pairs"
-                | "--timed-soak"
-        )
-    {
-        return Err("Invalid dual-clock mode; see docs/native-timer-investigation.md".into());
-    }
     let code = page()?;
     let data = page()?;
     let preflight = (timers && matches!(mode, "--exchange-gated" | "--timed-gate"))
