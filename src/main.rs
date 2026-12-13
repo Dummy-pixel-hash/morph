@@ -169,6 +169,7 @@ fn boot_test(
     tcg: bool,
     headless: bool,
     resources: &BootResources,
+    experimental_firmware: Option<&Path>,
 ) -> Result<(), String> {
     resources.admit()?;
     let qemu = fs::canonicalize(qemu).map_err(|e| format!("QEMU: {e}"))?;
@@ -181,12 +182,13 @@ fn boot_test(
         .parent()
         .ok_or("QEMU path has no parent")?
         .join("share");
-    let firmware = share.join("edk2-aarch64-code.fd");
-    let vars_template = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
-        .into_iter()
-        .map(|name| share.join(name))
-        .find(|p| p.is_file())
-        .ok_or("Missing UEFI variables template")?;
+    if experimental_firmware.is_some() && !headless {
+        return Err("Experimental firmware currently requires --headless; the diagnostic QEMU build has no SDL frontend".into());
+    }
+    let firmware = match experimental_firmware {
+        Some(path) => fs::canonicalize(path).map_err(|e| format!("Experimental firmware: {e}"))?,
+        None => share.join("edk2-aarch64-code.fd"),
+    };
     if !firmware.is_file() {
         return Err("Missing ARM64 UEFI firmware".into());
     }
@@ -194,7 +196,12 @@ fn boot_test(
     let dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
     let vars = dir.join("vars.fd");
     // Never overwrite an existing VM's NVRAM.
-    if !vars.exists() {
+    if experimental_firmware.is_none() && !vars.exists() {
+        let vars_template = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
+            .into_iter()
+            .map(|name| share.join(name))
+            .find(|p| p.is_file())
+            .ok_or("Missing UEFI variables template")?;
         let mut source = fs::File::open(vars_template).map_err(|e| e.to_string())?;
         let mut dest = fs::OpenOptions::new()
             .write(true)
@@ -211,7 +218,7 @@ fn boot_test(
             "-accel",
             if tcg { "tcg,thread=multi" } else { "whpx" },
             "-machine",
-            if tcg {
+            if tcg && experimental_firmware.is_none() {
                 "virt,gic-version=3,msi=gicv2m,acpi=on"
             } else {
                 "virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off"
@@ -222,39 +229,50 @@ fn boot_test(
         .arg("-smp")
         .arg(resources.cpus.to_string())
         .arg("-m")
-        .arg(resources.memory_mib.to_string())
-        .arg("-drive")
-        .arg(format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            drive_path(&firmware)
-        ))
-        .arg("-drive")
-        .arg(format!("if=pflash,format=raw,file={}", drive_path(&vars)))
-        .args([
-            "-device",
-            "ramfb",
-            "-device",
-            "qemu-xhci",
-            "-device",
-            "usb-kbd",
-            "-device",
-            "usb-tablet",
-        ])
-        .arg("-drive")
-        .arg(format!(
-            "if=none,media=cdrom,format=raw,readonly=on,id=install,file={}",
-            drive_path(&iso)
-        ))
-        .args([
-            "-device",
-            "usb-storage,drive=install,bootindex=1",
-            "-nic",
-            "none",
-            "-no-reboot",
-        ])
-        .arg("-serial")
-        .arg(format!("file:{}", dir.join("serial.log").display()))
-        .args(["-display", if headless { "none" } else { "sdl" }]);
+        .arg(resources.memory_mib.to_string());
+    if experimental_firmware.is_some() {
+        eprintln!(
+            "WARNING: experimental paired SP804 firmware/QEMU required; Secure Boot and TPM not validated; Windows boot may take over ten minutes."
+        );
+        cmd.arg("-bios").arg(&firmware);
+    } else {
+        cmd.arg("-drive")
+            .arg(format!(
+                "if=pflash,format=raw,readonly=on,file={}",
+                drive_path(&firmware)
+            ))
+            .arg("-drive")
+            .arg(format!("if=pflash,format=raw,file={}", drive_path(&vars)));
+    }
+    cmd.args([
+        "-device",
+        "ramfb",
+        "-device",
+        if experimental_firmware.is_some() {
+            "nec-usb-xhci"
+        } else {
+            "qemu-xhci"
+        },
+        "-device",
+        "usb-kbd",
+        "-device",
+        "usb-tablet",
+    ])
+    .arg("-drive")
+    .arg(format!(
+        "if=none,media=cdrom,format=raw,readonly=on,id=install,file={}",
+        drive_path(&iso)
+    ))
+    .args([
+        "-device",
+        "usb-storage,drive=install,bootindex=1",
+        "-nic",
+        "none",
+        "-no-reboot",
+    ])
+    .arg("-serial")
+    .arg(format!("file:{}", dir.join("serial.log").display()))
+    .args(["-display", if headless { "none" } else { "sdl" }]);
     if headless {
         cmd.args(["-qmp", "stdio"]);
     }
@@ -334,11 +352,17 @@ fn run() -> Result<(), String> {
             let mut headless = false;
             let mut cpus = None;
             let mut memory = None;
+            let mut experimental_firmware = None;
             let mut flags = args[4..].iter();
             while let Some(flag) = flags.next() {
                 match flag.to_str() {
                     Some("--diagnostic-tcg") if !tcg => tcg = true,
                     Some("--headless") if !headless => headless = true,
+                    Some("--experimental-firmware") if experimental_firmware.is_none() => {
+                        experimental_firmware = Some(Path::new(
+                            flags.next().ok_or("Missing experimental firmware path")?,
+                        ));
+                    }
                     Some("--cpus") if cpus.is_none() => {
                         cpus = Some(
                             flags
@@ -366,7 +390,11 @@ fn run() -> Result<(), String> {
                 }
             }
             let resources = BootResources {
-                cpus: cpus.unwrap_or(if tcg { 2 } else { 1 }),
+                cpus: cpus.unwrap_or(if tcg || experimental_firmware.is_some() {
+                    2
+                } else {
+                    1
+                }),
                 memory_mib: memory.unwrap_or(2048),
             };
             boot_test(
@@ -376,11 +404,12 @@ fn run() -> Result<(), String> {
                 tcg,
                 headless,
                 &resources,
+                experimental_firmware,
             )
         }
         None | Some("--help") => {
             println!(
-                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N]"
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd]"
             );
             Ok(())
         }

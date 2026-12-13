@@ -14,12 +14,12 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 
 | Device | Planned access | Current status |
 | --- | --- | --- |
-| CPU | Native ARM64 through WHPX | Bare-metal execution verified; Windows boot unresolved |
+| CPU | Native ARM64 through WHPX | Bare-metal execution and interactive WinPE evidence; full installation unverified |
 | RAM | Dedicated guest memory with allocation bounds | Basic guest access verified |
 | Storage | Private sparse virtual disk through virtual NVMe | Not yet implemented |
-| Graphics | Linear virtual framebuffer | TCG installer verified; WHPX display unresolved |
+| Graphics | Linear virtual framebuffer | TCG and experimental WHPX installer framebuffer observed |
 | Network | Off by default; explicit restricted virtual networking | Off in current launcher |
-| USB | Virtual keyboard and tablet; opt-in physical-device access later | Virtual devices configured; physical passthrough unverified |
+| USB | Virtual keyboard and tablet; opt-in physical-device access later | Guest keyboard response observed; physical passthrough unverified |
 | Audio | Optional virtual output device | Not implemented |
 | TPM and Secure Boot | Per-VM TPM state and validated signed boot chain | Unsupported by current QEMU package or unverified |
 | GPU and NPU | Capability-dependent mediated access | No validated passthrough implementation |
