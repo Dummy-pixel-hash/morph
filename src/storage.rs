@@ -14,6 +14,7 @@ use std::{
 };
 
 const MIB: u64 = 1024 * 1024;
+const MAX_DISK_MIB: u64 = 128 * 1024;
 const RESERVE_BYTES: u64 = 8 * 1024 * MIB;
 const DISK_NAME: &str = "disk.raw";
 const REPARSE: u32 = 0x400;
@@ -36,8 +37,24 @@ struct FileInfo {
     index_low: u32,
 }
 
+// Windows SDK FILE_STANDARD_INFO (FileStandardInfo = 1).
+#[repr(C)]
+struct FileStandardInfo {
+    allocation_size: i64,
+    end_of_file: i64,
+    number_of_links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetFileInformationByHandleEx(
+        file: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        size: u32,
+    ) -> i32;
     fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInfo) -> i32;
     fn GetDiskFreeSpaceExW(
         path: *const u16,
@@ -49,8 +66,10 @@ unsafe extern "system" {
 }
 
 fn size_bytes(mib: u64) -> Result<u64, String> {
-    if !(256..=32768).contains(&mib) || mib % 256 != 0 {
-        return Err("Private disk must be 256–32768 MiB in 256 MiB increments".into());
+    if !(256..=MAX_DISK_MIB).contains(&mib) || mib % 256 != 0 {
+        return Err(format!(
+            "Private disk must be 256–{MAX_DISK_MIB} MiB in 256 MiB increments"
+        ));
     }
     Ok(mib * MIB)
 }
@@ -164,6 +183,30 @@ fn check_file(file: &fs::File, reject_allocation_flags: bool) -> Result<(), Stri
     Ok(())
 }
 
+fn check_full_allocation(file: &fs::File, expected: u64) -> Result<(), String> {
+    let mut info: FileStandardInfo = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            1,
+            (&mut info as *mut FileStandardInfo).cast(),
+            std::mem::size_of::<FileStandardInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if info.end_of_file != expected as i64
+        || info.allocation_size < info.end_of_file
+        || info.number_of_links != 1
+        || info.delete_pending != 0
+        || info.directory != 0
+    {
+        return Err("Private disk is not fully allocated or has unexpected file state".into());
+    }
+    Ok(())
+}
+
 pub fn check_existing(path: &Path) -> Result<(), String> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -255,6 +298,7 @@ pub fn private_disk(dir: &Path) -> Result<PathBuf, String> {
     if len % MIB != 0 || size_bytes(len / MIB)? != len {
         return Err("Invalid private raw disk size".into());
     }
+    check_full_allocation(&file, len)?;
     Ok(path)
 }
 
@@ -398,7 +442,9 @@ pub fn create(name: &str, mib: u64) -> Result<(), String> {
             file.write_all(&zero).map_err(|e| e.to_string())?;
         }
         file.sync_all().map_err(|e| e.to_string())?;
-        check_file(&file, true)
+        check_file(&file, true)?;
+        check_full_allocation(&file, bytes)?;
+        check_space(&dir, 0)
     })();
     drop(file);
     if let Err(e) = result {
@@ -418,10 +464,39 @@ mod tests {
             assert!(!valid_name(n), "{n}");
         }
         assert!(valid_name("win-arm64_1"));
-        for n in [0, 255, 257, 32769, u64::MAX] {
+        for n in [0, 255, 257, 32769, MAX_DISK_MIB + 256, u64::MAX] {
             assert!(size_bytes(n).is_err());
         }
         assert_eq!(size_bytes(256).unwrap(), 256 * MIB);
+        assert_eq!(size_bytes(65536).unwrap(), 65536 * MIB);
+        assert_eq!(size_bytes(MAX_DISK_MIB).unwrap(), MAX_DISK_MIB * MIB);
+        assert_eq!(std::mem::size_of::<FileStandardInfo>(), 24);
+    }
+    #[test]
+    fn full_allocation_checks_expected_length() {
+        let dir = env::temp_dir().join(format!(
+            "morph-allocation-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("allocation.raw");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&vec![0u8; MIB as usize]).unwrap();
+        file.sync_all().unwrap();
+        assert!(check_full_allocation(&file, MIB).is_ok());
+        assert!(check_full_allocation(&file, 2 * MIB).is_err());
+        drop(file);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn experimental_flash_identity_prevents_cross_firmware_reuse() {
