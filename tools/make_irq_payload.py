@@ -68,20 +68,26 @@ if bracket and not ('--counter-continuity' in sys.argv and '--counter-no-mmio' i
                     and '--physical-timer' not in sys.argv):
     raise SystemExit('Counter bracket requires the virtual counter-only no-MMIO workload')
 
-mov(0, 0x09000000)
-mov(1, 0x60)
-store(1, 0, 0x2c)
-mov(1, 0x301)
-store(1, 0, 0x30)
-uart('A\n')
+dual_wfi = '--dual-wfi' in sys.argv
+if dual_wfi and set(sys.argv[2:]) != {'--dual-wfi', '--absolute', '--periodic', '--stress',
+                                     '--very-slow-period', '--quiet-irq', '--no-callback'}:
+    raise SystemExit('Dual WFI requires the fixed absolute 64-IRQ profile')
+if not dual_wfi:
+    mov(0, 0x09000000)
+    mov(1, 0x60)
+    store(1, 0, 0x2c)
+    mov(1, 0x301)
+    store(1, 0, 0x30)
+    uart('A\n')
 # EL1 exception vector table at 0x40200800.
 mov(12, 0x40200800)
 msr(3, 0, 12, 0, 0, 12)
 isb()
-# GIC distributor and redistributor for the single CPU.
+# Dual mode gets the VP's own redistributor frames in x10/x11 from WHP setup.
 mov(9, 0x08000000)
-mov(10, 0x080a0000)
-mov(11, 0x080b0000)
+if not dual_wfi:
+    mov(10, 0x080a0000)
+    mov(11, 0x080b0000)
 store(31, 10, 0x14)  # GICR_WAKER: clear ProcessorSleep
 label('wake')
 load(7, 10, 0x14)
@@ -150,7 +156,13 @@ msr(3, 0, 12, 12, 4, 1)  # ICC_CTLR_EL1
 mov(1, 1)
 msr(3, 0, 12, 12, 7, 1)  # ICC_IGRPEN1_EL1
 isb()
-uart('G\nW\n')
+if dual_wfi:
+    mrs(3, 0, 0, 0, 5, 19)  # MPIDR_EL1
+    mov(20, 0)  # maximum observed IRQ lateness
+    label('dual_ready')
+    store(2, 3)  # host barrier before either VP starts its timer
+else:
+    uart('G\nW\n')
 # Program virtual timer to expire after 1/16 second.
 mrs(3, 3, 14, 0, 0, 6)  # CNTFRQ_EL0
 emit(0xd344fcc6 if '--very-slow-period' in sys.argv else (0xd346fcc6 if '--slow-period' in sys.argv else (0xd34afcc6 if '--stress' in sys.argv else 0xd344fcc6)))
@@ -335,6 +347,13 @@ if software_ppi:
     label('software_ppi_delivery')
 emit(0x710000ff | ((spi if external and not external_ppi and not software_ppi else timer_ppi) << 10))  # cmp expected INTID
 branch('fail', 0x54000001, 19, 5)  # b.ne
+if dual_wfi:
+    isb()
+    mrs(3, 3, 14, 0, 2, 21)
+    emit(0xeb1102b5)  # subs x21,x21,x17: sample minus programmed deadline
+    branch('fail', 0x54000003, 19, 5)  # b.lo: early delivery
+    emit(0xeb1402bf)  # cmp x21,x20
+    emit(0x9a9482b4)  # csel x20,x21,x20,hi
 rearm_first = '--rearm-before-eoi' in sys.argv
 if rearm_first and not ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv):
     raise SystemExit('--rearm-before-eoi requires periodic absolute timer and late EOI')
@@ -406,10 +425,17 @@ if rearm_first:
     msr(3, 0, 12, 12, 1, 7)
     isb()
 mrs(3, 3, 14, 0, counter_op2, 25)  # Record final counter
-uart('PASS\n')
+if dual_wfi:
+    label('dual_complete')
+    store(2, 3)
+else:
+    uart('PASS\n')
 branch('idle')
 label('fail')
-uart('FAIL\n')
+if dual_wfi:
+    store(2, 3)  # distinct PC: host rejects this marker
+else:
+    uart('FAIL\n')
 label('idle')
 emit(0xd5034fdf)  # msr daifset,#0xf
 emit(0xd503207f)

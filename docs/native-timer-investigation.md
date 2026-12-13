@@ -155,6 +155,12 @@ python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe -
 
 The runner requires a new output path, uses windowless child processes, stops before the next trial below 1200 MiB available RAM and exits nonzero if any trial fails. Do not run it alongside other guests. The original interleaved batch checked for guest time outrunning host time; the subsequent batches also rejected a guest lag exceeding 100 ms. All reported failures involved actual timestamp reversals.
 
+### Concurrent architectural timer wakeups
+
+`native-dual-clock --irq-default`, `--irq-frozen` and `--irq-shared` use the default, frozen common and shared-calibrated clock origins respectively. Both guest CPUs configure their own GIC redistributors, stop at a startup marker, then run concurrently. Each independently programs absolute CNTV deadlines at 62.5 ms intervals and waits with WFI. The guest rejects unexpected interrupt IDs and counter samples earlier than the current deadline. The host checks identity, completion, 64 PPI27 deliveries per VP, clock frequency, elapsed time and maximum measured lateness below one period. The six-second watchdog is still active.
+
+Three runs per mode passed on Snapdragon X: 9/9 trials, 1,152 guest acknowledgements total, approximately four seconds per run. Maximum sampled handler lateness was 30,051 ticks (~1.57 ms at 19.2 MHz). This tests idle wakeups, **not** cross-VP clock ordering, concurrent foreground MMIO, Windows SMP boot or restart safety. The experimental QEMU boot guard remains single-vCPU.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.

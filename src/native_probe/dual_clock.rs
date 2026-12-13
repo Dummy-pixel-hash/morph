@@ -89,7 +89,73 @@ fn marker(p: Handle, vp: u32, expected_pc: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn measurement(p: Handle, mode: &str) -> Result<(), String> {
+const WFI_CODE: &[u8; 4096] = include_bytes!("../native_dual_wfi.bin");
+const WFI_READY: u64 = BASE + 0x8c;
+const WFI_COMPLETE: u64 = BASE + 0x140;
+
+fn validate_irq_counts(
+    hz: u64,
+    count: u64,
+    start: u64,
+    end: u64,
+    late: u64,
+    wall: Duration,
+) -> bool {
+    let Some(elapsed) = end.checked_sub(start) else {
+        return false;
+    };
+    let period = hz / 16;
+    count == 64
+        && period != 0
+        && late < period
+        && elapsed >= period.saturating_mul(64)
+        && (elapsed as f64 / hz as f64 - wall.as_secs_f64()).abs() <= 0.1
+        && (3.99..=4.1).contains(&wall.as_secs_f64())
+}
+
+fn check_timers(p: Handle, wall: Duration) -> Result<(), String> {
+    let mut valid = true;
+    let mut freq = None;
+    for vp in 0..2 {
+        let values = get_vp(
+            p,
+            vp,
+            &[
+                X0 + 19,
+                X0 + 13,
+                X0 + 16,
+                X0 + 24,
+                X0 + 25,
+                X0 + 26,
+                X0 + 20,
+                X0 + 7,
+                0x5800e,
+            ],
+        )?;
+        let [id, count, waits, start, end, hz, late, intid, ctl] =
+            std::array::from_fn(|i| values[i].low);
+        println!(
+            "VP{vp}: irqs={count} last_intid={intid} wfi_loops={waits} hz={hz} elapsed_ticks={} max_late_ticks={late} wall_ms={}",
+            i128::from(end) - i128::from(start),
+            wall.as_millis()
+        );
+        valid &= id & 255 == u64::from(vp)
+            && intid == 27
+            && ctl & 1 == 0
+            && waits > 0
+            && freq.is_none_or(|f| f == hz)
+            && validate_irq_counts(hz, count, start, end, late, wall);
+        freq = Some(hz);
+    }
+    if !valid {
+        return Err("Dual timer delivery or timing validation failed".into());
+    }
+    println!("PASS: both VPs completed 64 virtual timer interrupts each");
+    Ok(())
+}
+
+fn measurement(p: Handle, mode: &str, wfi: bool) -> Result<(), String> {
+    let ready = if wfi { WFI_READY } else { BASE };
     if mode == "--common" {
         // Before the first run, partition time normally has not started yet.
         common_origin(p, 0)?;
@@ -100,8 +166,8 @@ fn measurement(p: Handle, mode: &str) -> Result<(), String> {
         if mode == "--entry" || (mode == "--primary-only" && vp == 0) {
             clocks::initialize(p, vp)?;
         }
-        marker(p, vp, BASE)?;
-        set_vp(p, vp, &[PC], &[BASE + 4])?;
+        marker(p, vp, ready)?;
+        set_vp(p, vp, &[PC], &[ready + 4])?;
     }
     if matches!(mode, "--frozen" | "--shared-calibrate") {
         // Both VPs are stopped before any guest clock access. Never rewrite
@@ -150,7 +216,11 @@ fn measurement(p: Handle, mode: &str) -> Result<(), String> {
         i128::from(secondary) - i128::from(after),
         i128::from(secondary) - i128::from(before)
     );
-    let finish = BASE + 4 * (CODE.len() as u64 - 1);
+    let finish = if wfi {
+        WFI_COMPLETE
+    } else {
+        BASE + 4 * (CODE.len() as u64 - 1)
+    };
     let handle = p as usize;
     let start = Instant::now();
     // Keep both VPs running concurrently; only the watchdog may cancel them.
@@ -162,6 +232,9 @@ fn measurement(p: Handle, mode: &str) -> Result<(), String> {
     let wall = start.elapsed();
     a?;
     b.map_err(|_| "VP1 worker panicked")??;
+    if wfi {
+        return check_timers(p, wall);
+    }
     let mut last = None;
     let mut frequency = None;
     let mut failed = false;
@@ -231,6 +304,12 @@ fn common_origin(p: Handle, correction: i64) -> Result<(), String> {
 }
 
 pub(crate) fn run(mode: &str) -> Result<(), String> {
+    let (mode, wfi) = match mode {
+        "--irq-default" => ("--default", true),
+        "--irq-shared" => ("--shared-calibrate", true),
+        "--irq-frozen" => ("--frozen", true),
+        other => (other, false),
+    };
     if !matches!(
         mode,
         "--default"
@@ -242,7 +321,7 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
             | "--frozen"
             | "--shared-calibrate"
     ) {
-        return Err("Expected --default, --primary-only, --entry, --stopped, --calibrate, --common, --frozen or --shared-calibrate".into());
+        return Err("Expected --default, --primary-only, --entry, --stopped, --calibrate, --common, --frozen, --shared-calibrate, --irq-default, --irq-frozen or --irq-shared".into());
     }
     let code = page()?;
     let data = page()?;
@@ -278,7 +357,11 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
     )?;
     assert!(std::mem::size_of_val(CODE) <= PAGE as usize);
     unsafe {
-        ptr::copy_nonoverlapping(CODE.as_ptr(), code.0.cast::<u32>(), CODE.len());
+        if wfi {
+            ptr::copy_nonoverlapping(WFI_CODE.as_ptr(), code.0.cast::<u8>(), WFI_CODE.len());
+        } else {
+            ptr::copy_nonoverlapping(CODE.as_ptr(), code.0.cast::<u32>(), CODE.len());
+        }
     }
     check(
         unsafe { WHvMapGpaRange(p.0, code.0, BASE, PAGE, 5) },
@@ -331,8 +414,8 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 id,
                 ROUNDS,
                 0,
-                0,
-                0,
+                if wfi { 0x080a0000 + id * 0x20000 } else { 0 },
+                if wfi { 0x080b0000 + id * 0x20000 } else { 0 },
                 0,
                 0,
             ],
@@ -360,7 +443,7 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
                 }
             }
         });
-        let result = measurement(p.0, mode);
+        let result = measurement(p.0, mode, wfi);
         let _ = tx.send(());
         if watchdog
             .join()
@@ -385,6 +468,21 @@ mod tests {
         assert!(!ordered(0, 0, 0.1, wall));
         assert!(!ordered(0, 0, 1.0, wall));
         assert!(!ordered(0, 0, -1.0, wall));
+    }
+
+    #[test]
+    fn dual_wfi_validation_and_markers() {
+        for pc in [WFI_READY, WFI_COMPLETE] {
+            let offset = (pc - BASE) as usize;
+            assert_eq!(WFI_CODE[offset..offset + 4], MARKER.to_le_bytes());
+        }
+        let wall = Duration::from_secs(4);
+        let valid = |count, end, late| validate_irq_counts(19_200_000, count, 1, end, late, wall);
+        assert!(valid(64, 76_800_001, 200));
+        assert!(!valid(63, 76_800_001, 200));
+        assert!(!valid(64, 76_800_000, 200));
+        assert!(!valid(64, 76_800_001, 1_200_000));
+        assert!(!valid(64, 0, 0));
     }
 
     #[test]

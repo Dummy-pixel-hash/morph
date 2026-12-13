@@ -38,6 +38,16 @@ class TimerPayloadTests(unittest.TestCase):
                     self.assertEqual(len(expected), 4096)
                     self.assertEqual(output.read_bytes(), expected)
 
+    def test_dual_wfi_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'dual.bin'
+            flags = [flag for flag in COMMON if flag not in ('--poll', '--no-barriers')]
+            cmd = [sys.executable, str(ROOT / 'tools/make_irq_payload.py'), str(output),
+                   '--dual-wfi', *flags]
+            self.assertNotEqual(subprocess.run([*cmd, '--poll'], capture_output=True, timeout=15).returncode, 0)
+            subprocess.run(cmd, check=True, capture_output=True, timeout=15)
+            self.assertEqual(output.read_bytes(), (ROOT / 'src/native_dual_wfi.bin').read_bytes())
+
     def test_wfi_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / 'wfi.bin'
