@@ -117,7 +117,7 @@ fn verify_bytes(source: impl Read, expected: &str, label: &str) -> Result<(), St
     Ok(())
 }
 
-fn verify_file(path: &Path, expected: &str) -> Result<(), String> {
+pub fn verify_file(path: &Path, expected: &str) -> Result<(), String> {
     crate::storage::check_existing(path)?;
     verify_bytes(
         fs::File::open(path).map_err(|e| e.to_string())?,

@@ -258,6 +258,58 @@ pub fn private_disk(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Copy a clean flash template once, preserving existing guest variables on later boots.
+/// The caller holds the exclusive VM lock for the entire operation.
+pub fn initialize_flash(dir: &Path, destination: &Path, template: &Path) -> Result<(), String> {
+    const FLASH_SIZE: u64 = 64 * MIB;
+    check_existing(template)?;
+    let mut source = fs::File::open(template).map_err(|e| e.to_string())?;
+    if source.metadata().map_err(|e| e.to_string())?.len() != FLASH_SIZE {
+        return Err("ARM64 flash template must be exactly 64 MiB".into());
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            check_existing(destination)?;
+            let existing = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(destination)
+                .map_err(|e| e.to_string())?;
+            check_file(&existing, true)?;
+            if existing.metadata().map_err(|e| e.to_string())?.len() != FLASH_SIZE {
+                return Err(
+                    "Existing VM variable flash has invalid size; refusing to overwrite".into(),
+                );
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    check_space(dir, FLASH_SIZE)?;
+    let mut dest = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(destination)
+        .map_err(|e| e.to_string())?;
+    let result = (|| {
+        check_file(&dest, true)?;
+        if io::copy(&mut source, &mut dest).map_err(|e| e.to_string())? != FLASH_SIZE {
+            return Err("Incomplete variable flash copy".into());
+        }
+        dest.sync_all().map_err(|e| e.to_string())?;
+        check_file(&dest, true)
+    })();
+    drop(dest);
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
 pub fn create(name: &str, mib: u64) -> Result<(), String> {
     let bytes = size_bytes(mib)?;
     if !valid_name(name) {
@@ -313,6 +365,51 @@ mod tests {
             assert!(size_bytes(n).is_err());
         }
         assert_eq!(size_bytes(256).unwrap(), 256 * MIB);
+    }
+    #[test]
+    fn flash_initialization_preserves_existing_state() {
+        use std::io::{Seek, SeekFrom};
+        let dir = env::temp_dir().join(format!(
+            "morph-flash-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let lock = VmLock::acquire(&dir).unwrap();
+        let template = dir.join("template.fd");
+        let destination = dir.join("vars.fd");
+        let mut source = fs::File::create(&template).unwrap();
+        source.write_all(b"template").unwrap();
+        source.set_len(64 * MIB).unwrap();
+        drop(source);
+        initialize_flash(&dir, &destination, &template).unwrap();
+        assert_eq!(fs::metadata(&destination).unwrap().len(), 64 * MIB);
+        let mut existing = fs::OpenOptions::new()
+            .write(true)
+            .open(&destination)
+            .unwrap();
+        existing.seek(SeekFrom::Start(0)).unwrap();
+        existing.write_all(b"modified").unwrap();
+        drop(existing);
+        initialize_flash(&dir, &destination, &template).unwrap();
+        let mut existing = fs::File::open(&destination).unwrap();
+        let mut prefix = [0; 8];
+        std::io::Read::read_exact(&mut existing, &mut prefix).unwrap();
+        assert_eq!(&prefix, b"modified");
+        drop(existing);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&destination)
+            .unwrap()
+            .set_len(128)
+            .unwrap();
+        assert!(initialize_flash(&dir, &destination, &template).is_err());
+        assert_eq!(fs::metadata(&destination).unwrap().len(), 128);
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn exclusive_lock_and_hard_link_rejection() {

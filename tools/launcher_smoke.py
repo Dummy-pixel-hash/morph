@@ -148,8 +148,10 @@ def run(args):
             raise ValueError("Long boot requires 60–1200 seconds, a new capture directory and all three explicit reference frame sets")
     if args.diskpart and not (long_boot and args.private_disk):
         raise ValueError("Diskpart acceptance requires a private disk and long boot")
-    if args.terminate_launcher and long_boot:
-        raise ValueError("Forced termination and long boot are separate tests")
+    if args.terminate_launcher and (long_boot or args.firmware_seconds):
+        raise ValueError("Forced termination and timed firmware/WinPE boots are separate tests")
+    if args.firmware_seconds and (long_boot or not 5 <= args.firmware_seconds <= 60 or not args.capture_dir):
+        raise ValueError("Firmware capture requires 5–60 seconds, a new capture directory and no long boot")
     command = [
         str(args.morph), "boot-test", str(args.qemu), str(args.iso),
         str(args.vm), "--headless", "--experimental-firmware",
@@ -162,6 +164,8 @@ def run(args):
         command.append("--diagnostic-tcg")
     if args.experimental_hashes:
         command.extend(["--experimental-hashes", *args.experimental_hashes])
+    if args.experimental_vars_template:
+        command.extend(["--experimental-vars-template", *args.experimental_vars_template])
     messages = queue.Queue()
     stderr = None
     if args.capture_dir:
@@ -264,6 +268,16 @@ def run(args):
                 print("Concurrent disk create rejected by exclusive VM lock.", flush=True)
         elif disks or nvme:
             raise RuntimeError("Unexpected disk attached")
+        if args.experimental_vars_template:
+            expected = [(args.firmware, True), (args.vm / "experimental-vars.fd", False)]
+            for path, read_only in expected:
+                matches = [b["inserted"] for b in blocks if b.get("inserted", {}).get("file")
+                           and pathlib.Path(b["inserted"]["file"]).resolve() == path.resolve()]
+                if (len(matches) != 1 or matches[0]["ro"] != read_only
+                        or matches[0]["drv"] != "raw"
+                        or matches[0]["image"]["virtual-size"] != 64 * 1024 * 1024):
+                    raise RuntimeError(f"Incorrect flash inventory for {path}: {matches}")
+            print("PASS: separate read-only firmware code and writable private variable flash", flush=True)
         if args.terminate_launcher:
             verify_interruption(proc, cpus[0])
             return
@@ -271,6 +285,10 @@ def run(args):
             result = winpe_acceptance(args, execute, start)
             (args.capture_dir / "acceptance.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result, indent=2), flush=True)
+        if args.firmware_seconds:
+            time.sleep(args.firmware_seconds)
+            execute("screendump", {"filename": str((args.capture_dir / "firmware.ppm").resolve())})
+            print("Captured firmware framebuffer; visual inspection required.", flush=True)
         execute("quit")
         code = proc.wait(timeout=15)
         if code:
@@ -301,8 +319,10 @@ if __name__ == "__main__":
                         help="Force-close the launcher after inventory; disposable VM tests only")
     parser.add_argument("--tcg", action="store_true")
     parser.add_argument("--experimental-hashes", nargs=2, metavar=("MANIFEST_SHA256", "FIRMWARE_SHA256"))
+    parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument("--firmware-seconds", type=int, help="Bounded firmware capture without guest keyboard input")
     parser.add_argument("--setup-reference", type=pathlib.Path, action="append", default=[])
     parser.add_argument("--prompt-reference", type=pathlib.Path, action="append", default=[])
     parser.add_argument("--version-reference", type=pathlib.Path, action="append", default=[])

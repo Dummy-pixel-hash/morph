@@ -177,8 +177,17 @@ fn boot_test(
     experimental_firmware: Option<&Path>,
     private_disk: bool,
     experimental_hashes: Option<(&str, &str)>,
+    experimental_vars: Option<(&Path, &str)>,
 ) -> Result<(), String> {
     resources.admit()?;
+    if experimental_vars.is_some()
+        && (experimental_firmware.is_none() || experimental_hashes.is_none())
+    {
+        return Err(
+            "Experimental persistent flash requires explicit firmware and artifact hash pins"
+                .into(),
+        );
+    }
     let qemu = fs::canonicalize(qemu).map_err(|e| format!("QEMU: {e}"))?;
     let iso = fs::canonicalize(iso).map_err(|e| format!("ISO: {e}"))?;
     if !iso.is_file() {
@@ -205,8 +214,24 @@ fn boot_test(
     } else if experimental_hashes.is_some() {
         return Err("--experimental-hashes requires --experimental-firmware".into());
     }
+    let vars_source = if let Some((template, digest)) = experimental_vars {
+        let template = fs::canonicalize(template)
+            .map_err(|e| format!("Experimental variables template: {e}"))?;
+        artifacts::verify_file(&template, digest)?;
+        const FLASH_SIZE: u64 = 64 * 1024 * 1024;
+        if fs::metadata(&template).map_err(|e| e.to_string())?.len() != FLASH_SIZE
+            || fs::metadata(&firmware).map_err(|e| e.to_string())?.len() != FLASH_SIZE
+        {
+            return Err(
+                "Experimental pflash requires paired 64 MiB code and variable images".into(),
+            );
+        }
+        Some(template)
+    } else {
+        None
+    };
     qemu_check(&qemu)?;
-    let dir = if private_disk {
+    let dir = if private_disk || vars_source.is_some() {
         storage::managed_dir(dir)?
     } else {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -219,24 +244,23 @@ fn boot_test(
         None
     };
     storage::check_optional(&dir.join("serial.log"))?;
-    let vars = dir.join("vars.fd");
-    if experimental_firmware.is_none() {
+    let persistent_flash = experimental_firmware.is_none() || vars_source.is_some();
+    let vars = dir.join(if vars_source.is_some() {
+        "experimental-vars.fd"
+    } else {
+        "vars.fd"
+    });
+    if persistent_flash {
         storage::check_optional(&vars)?;
-    }
-    // Never overwrite an existing VM's NVRAM.
-    if experimental_firmware.is_none() && !vars.exists() {
-        let vars_template = ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
-            .into_iter()
-            .map(|name| share.join(name))
-            .find(|p| p.is_file())
-            .ok_or("Missing UEFI variables template")?;
-        let mut source = fs::File::open(vars_template).map_err(|e| e.to_string())?;
-        let mut dest = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&vars)
-            .map_err(|e| e.to_string())?;
-        std::io::copy(&mut source, &mut dest).map_err(|e| e.to_string())?;
+        let template = match &vars_source {
+            Some(path) => path.clone(),
+            None => ["edk2-aarch64-vars.fd", "edk2-arm-vars.fd"]
+                .into_iter()
+                .map(|name| share.join(name))
+                .find(|p| p.is_file())
+                .ok_or("Missing UEFI variables template")?,
+        };
+        storage::initialize_flash(&dir, &vars, &template)?;
     }
     let drive_path = |p: &Path| p.to_string_lossy().replace(',', ",,");
     let mut cmd = Command::new(&qemu);
@@ -264,6 +288,8 @@ fn boot_test(
         eprintln!(
             "WARNING: experimental paired SP804 firmware/QEMU required; Secure Boot and TPM not validated; Windows boot may take over ten minutes."
         );
+    }
+    if !persistent_flash {
         cmd.arg("-bios").arg(&firmware);
     } else {
         cmd.arg("-drive")
@@ -412,6 +438,7 @@ fn run() -> Result<(), String> {
             let mut experimental_firmware = None;
             let mut private_disk = false;
             let mut experimental_hashes = None;
+            let mut experimental_vars = None;
             let mut flags = args[4..].iter();
             while let Some(flag) = flags.next() {
                 match flag.to_str() {
@@ -430,6 +457,19 @@ fn run() -> Result<(), String> {
                             .filter(|s| artifacts::valid_digest(s))
                             .ok_or("Invalid experimental firmware SHA256")?;
                         experimental_hashes = Some((manifest, firmware));
+                    }
+                    Some("--experimental-vars-template") if experimental_vars.is_none() => {
+                        let path = Path::new(
+                            flags
+                                .next()
+                                .ok_or("Missing experimental variable image path")?,
+                        );
+                        let digest = flags
+                            .next()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| artifacts::valid_digest(s))
+                            .ok_or("Invalid experimental variable image SHA256")?;
+                        experimental_vars = Some((path, digest));
                     }
                     Some("--experimental-firmware") if experimental_firmware.is_none() => {
                         experimental_firmware = Some(Path::new(
@@ -480,11 +520,12 @@ fn run() -> Result<(), String> {
                 experimental_firmware,
                 private_disk,
                 experimental_hashes,
+                experimental_vars,
             )
         }
         None | Some("--help") => {
             println!(
-                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--private-disk]"
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--experimental-vars-template VARS.fd SHA256] [--private-disk]"
             );
             Ok(())
         }
