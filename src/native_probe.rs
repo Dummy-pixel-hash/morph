@@ -322,7 +322,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let watchdog_wait_us = next_wait_us.clone();
     let cancel_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let watchdog_generation = cancel_generation.clone();
-    let counter_no_mmio = refresh == "--counter-no-mmio";
+    let counter_no_mmio = matches!(
+        refresh,
+        "--counter-no-mmio" | "--counter-init" | "--counter-init-offset"
+    );
     let counter_probe = counter_no_mmio
         || matches!(
             refresh,
@@ -604,6 +607,21 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     )?;
     if irq && refresh != "--no-gic" {
         set(p.0, &[0x63000, 0x5800e], &[0x080a0000, 0])?;
+    }
+    if matches!(refresh, "--counter-init" | "--counter-init-offset") {
+        let counter = get(p.0, &[0x58011])?[0].low;
+        println!("Initial virtual counter: {counter}");
+        let requested = if refresh == "--counter-init-offset" {
+            19_200_000_000
+        } else {
+            counter
+        };
+        println!("Requested virtual counter: {requested}");
+        set(p.0, &[0x58011], &[requested])?;
+        println!(
+            "Virtual counter round trip accepted: {}",
+            get(p.0, &[0x58011])?[0].low
+        );
     }
     if mmu {
         let tcr = 25u64 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 23) | (2 << 30);
@@ -1020,6 +1038,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                 64
                             };
                             if counter_probe {
+                                println!(
+                                    "Guest counter origin: start={}, end={}",
+                                    v[2].low, v[3].low
+                                );
                                 let guest_anomalies = get(p.0, &[X0 + 21])?[0].low;
                                 println!(
                                     "Counter continuity: anomalies={counter_anomalies}, guest_detected={guest_anomalies}, maximum_gap_ticks={max_counter_gap}, cancellations={cancellations}"

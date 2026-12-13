@@ -438,6 +438,8 @@ fn run() -> Result<(), String> {
                             | "--counter-affinity-first"
                             | "--counter-affinity-last"
                             | "--counter-no-mmio"
+                            | "--counter-init"
+                            | "--counter-init-offset"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"
