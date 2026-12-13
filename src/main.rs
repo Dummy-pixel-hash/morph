@@ -342,7 +342,7 @@ fn boot_test(
     if let Some(disk) = &disk {
         cmd.arg("-drive")
             .arg(format!(
-                "if=none,format=raw,id=private-disk,file={}",
+                "if=none,format=raw,id=private-disk,discard=ignore,detect-zeroes=off,file={}",
                 drive_path(disk)
             ))
             .args([

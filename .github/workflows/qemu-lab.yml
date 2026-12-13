@@ -69,8 +69,10 @@ jobs:
           cd qemu
           mkdir build
           cd build
-          ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --disable-tools --disable-sdl --disable-gtk --disable-werror
-          ninja -j 4 qemu-system-aarch64.exe
+          ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --enable-tools --disable-sdl --disable-gtk --disable-werror
+          ninja -j 4 qemu-system-aarch64.exe qemu-img.exe qemu-io.exe
+          ./qemu-img.exe --version
+          ./qemu-io.exe --version
           ./qemu-system-aarch64.exe -accel help | tee accelerators.txt
           grep -x whpx accelerators.txt
       - name: Collect binaries and reproducibility information
@@ -78,7 +80,7 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir output
-          cp qemu/build/qemu-system-aarch64.exe qemu/COPYING output/
+          cp qemu/build/qemu-system-aarch64.exe qemu/build/qemu-img.exe qemu/build/qemu-io.exe qemu/COPYING output/
           git -C qemu rev-parse HEAD > output/source-commit.txt
           git -C qemu diff > output/diagnostic.patch
           python - <<'PY'
@@ -87,7 +89,7 @@ jobs:
           dll_dir = pathlib.Path('C:/msys64/clangarm64/bin')
           compiler = pathlib.Path(shutil.which('clang')).resolve()
           dll_dir = compiler.parent
-          files = [output / 'qemu-system-aarch64.exe']
+          files = list(output.glob('*.exe'))
           seen = set()
           while files:
               binary = files.pop()
