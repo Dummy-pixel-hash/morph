@@ -1,11 +1,53 @@
 """Bounded MORPH launcher/QMP hardware acceptance; never writes guest disk data."""
 import argparse
+import ctypes
 import json
 import pathlib
 import queue
 import subprocess
 import threading
 import time
+
+
+def verify_interruption(proc, cpu):
+    """Kill the launcher only; confirm its exact QEMU process is signaled."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenThread.restype = ctypes.c_void_p
+    kernel.GetProcessIdOfThread.argtypes = [ctypes.c_void_p]
+    kernel.GetProcessIdOfThread.restype = ctypes.c_uint32
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.TerminateProcess.restype = ctypes.c_int
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    thread = kernel.OpenThread(0x0800, False, cpu["thread-id"])
+    if not thread:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        pid = kernel.GetProcessIdOfThread(thread)
+        if not pid or pid == proc.pid:
+            raise RuntimeError("Invalid QEMU child identity")
+        child = kernel.OpenProcess(0x00100001, False, pid)
+        if not child:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if kernel.WaitForSingleObject(child, 0) != 258:
+                raise RuntimeError("QEMU child was not running before interruption")
+            proc.kill()
+            proc.wait(timeout=10)
+            if kernel.WaitForSingleObject(child, 5000) != 0:
+                # Cleanup only the verified process whose vCPU thread QMP identified.
+                kernel.TerminateProcess(child, 1)
+                kernel.WaitForSingleObject(child, 5000)
+                raise RuntimeError("QEMU child survived launcher termination")
+            print("PASS: exact QEMU child exited after forced launcher termination.", flush=True)
+        finally:
+            kernel.CloseHandle(child)
+    finally:
+        kernel.CloseHandle(thread)
 
 
 def run(args):
@@ -102,6 +144,9 @@ def run(args):
                 print("Concurrent disk create rejected by exclusive VM lock.", flush=True)
         elif disks or nvme:
             raise RuntimeError("Unexpected disk attached")
+        if args.terminate_launcher:
+            verify_interruption(proc, cpus[0])
+            return
         execute("quit")
         code = proc.wait(timeout=15)
         if code:
@@ -126,5 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("--memory-mib", type=int, default=1024)
     parser.add_argument("--private-disk", action="store_true")
     parser.add_argument("--verify-lock", action="store_true")
+    parser.add_argument("--terminate-launcher", action="store_true",
+                        help="Force-close the launcher after inventory; disposable VM tests only")
     parser.add_argument("--tcg", action="store_true")
     run(parser.parse_args())

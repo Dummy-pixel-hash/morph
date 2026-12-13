@@ -1,8 +1,7 @@
 //! Windows process-tree lifetime and committed-memory controls.
 use std::{
     ffi::c_void,
-    os::windows::io::AsRawHandle,
-    process::{Child, Command, ExitStatus},
+    process::{Command, ExitStatus},
     ptr,
 };
 
@@ -35,7 +34,6 @@ struct ExtendedLimits {
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, length: u32) -> i32;
-    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
 }
 
@@ -76,14 +74,6 @@ impl Job {
         }
         Ok(job)
     }
-
-    fn attach(&self, child: &Child) -> std::io::Result<()> {
-        if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle().cast()) } == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
 }
 
 impl Drop for Job {
@@ -94,16 +84,11 @@ impl Drop for Job {
     }
 }
 
-/// The child is attached immediately after spawn. This is a lifetime/resource
-/// control, not an atomic launch sandbox or a guest security boundary.
+/// Creation-time job assignment and explicit standard-handle inheritance.
+/// This is a lifetime/resource control, not a guest security boundary.
 pub fn run(command: &mut Command, memory_mib: u64) -> std::io::Result<ExitStatus> {
     let job = Job::create(memory_mib)?;
-    let mut child = command.spawn()?;
-    if let Err(error) = job.attach(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+    let child = crate::process::spawn(command, job.0)?;
     // A low-frequency host reserve watchdog complements the commit limit.
     // Under sustained critical pressure terminate this VM only, not other apps.
     let mut low_samples = 0;
@@ -147,20 +132,16 @@ mod tests {
     #[test]
     fn job_close_terminates_child() {
         let job = Job::create(512).unwrap();
-        let mut child = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ])
-            .spawn()
-            .unwrap();
-        if let Err(e) = job.attach(&child) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Job assignment failed: {e}");
-        }
+        let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let mut command = Command::new(shell);
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        let child = crate::process::spawn(&command, job.0).unwrap();
         drop(job);
         for _ in 0..100 {
             if child.try_wait().unwrap().is_some() {
@@ -168,8 +149,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let _ = child.kill();
-        let _ = child.wait();
         panic!("Job close did not terminate child within two seconds");
     }
 }

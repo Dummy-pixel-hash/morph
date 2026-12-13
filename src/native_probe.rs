@@ -120,7 +120,11 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         its_translator: 0x08080000,
         reserved2: 0,
         lpi_bits: 0,
-        timer_ppi: if refresh == "--alternate-ppi" { 30 } else { 27 },
+        timer_ppi: if matches!(refresh, "--alternate-ppi" | "--physical-timer") {
+            30
+        } else {
+            27
+        },
         pmu_ppi: 23,
         reserved3: [0; 6],
     };
@@ -140,7 +144,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         0xb9401804, 0xb9403005, 0x910006f7, 0xf1000463, 0x54ffff81, 0xb9000001, 0x14000000,
     ];
     let external = refresh == "--external-irq";
-    let irq_code = if refresh == "--alternate-ppi" {
+    let irq_code = if refresh == "--physical-timer" {
+        include_bytes!("native_physical_timer.bin")
+    } else if refresh == "--alternate-ppi" {
         include_bytes!("native_alternate_ppi.bin")
     } else if external {
         include_bytes!("native_external_irq.bin")
@@ -331,6 +337,12 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                             ready.store(true, std::sync::atomic::Ordering::Release);
                         }
                         if serial.ends_with(b"FAIL\n") {
+                            if let Ok(v) = get(p.0, &[0x40015, 0x40008, 0x40014, X0 + 7, X0 + 13]) {
+                                eprintln!(
+                                    "Guest diagnostic FAIL: ELR={:#x} ESR={:#x} SPSR={:#x} last IAR={:#x} IRQ count={}",
+                                    v[0].low, v[1].low, v[2].low, v[3].low, v[4].low
+                                );
+                            }
                             return Err("IRQ payload reported FAIL".into());
                         }
                         if serial.ends_with(b"PASS\n") {

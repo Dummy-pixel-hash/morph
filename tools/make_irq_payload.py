@@ -75,9 +75,13 @@ load(7, 10, 0x14)
 branch('wake', 0x37100007, 14, 5)  # tbnz w7,#2 (ChildrenAsleep)
 sp804 = '--sp804' in sys.argv
 external = '--external-irq' in sys.argv or sp804
+physical_timer = '--physical-timer' in sys.argv
+assert not (physical_timer and external), 'physical timer test must not use external interrupts'
+timer_crm = 2 if physical_timer else 3
+counter_op2 = 1 if physical_timer else 2
 spi = 43 if sp804 else 32
 assert not sp804 or ('--periodic' in sys.argv and '--absolute' in sys.argv and '--early-eoi' not in sys.argv and '--rearm-before-eoi' not in sys.argv)
-timer_ppi = 30 if '--alternate-ppi' in sys.argv else 27
+timer_ppi = 30 if physical_timer or '--alternate-ppi' in sys.argv else 27
 mov(1, 1 << timer_ppi)
 store(1, 11, 0x80)   # GICR_IGROUPR0: timer PPI as group 1
 store(1, 11, 0x180)  # GICR_ICENABLER0
@@ -122,15 +126,15 @@ uart('G\nW\n')
 mrs(3, 3, 14, 0, 0, 6)  # CNTFRQ_EL0
 emit(0xd344fcc6 if '--very-slow-period' in sys.argv else (0xd346fcc6 if '--slow-period' in sys.argv else (0xd34afcc6 if '--stress' in sys.argv else 0xd344fcc6)))
 mrs(3, 3, 14, 0, 0, 26)  # Record architectural counter frequency
-mrs(3, 3, 14, 0, 2, 24)  # Record starting counter  # counter frequency / 1024 or / 16
+mrs(3, 3, 14, 0, counter_op2, 24)  # Record starting counter
 if '--absolute' in sys.argv:
-    mrs(3, 3, 14, 0, 2, 17)  # CNTVCT_EL0
+    mrs(3, 3, 14, 0, counter_op2, 17)
     emit(0x8b060231)  # add x17,x17,x6
-    msr(3, 3, 14, 3, 2, 17)  # CNTV_CVAL_EL0
+    msr(3, 3, 14, timer_crm, 2, 17)
 else:
-    msr(3, 3, 14, 3, 0, 6)  # CNTV_TVAL_EL0
+    msr(3, 3, 14, timer_crm, 0, 6)
 mov(8, 0 if external else 1)
-msr(3, 3, 14, 3, 1, 8)  # Timer stays disabled for external interrupts
+msr(3, 3, 14, timer_crm, 1, 8)  # Timer stays disabled for external interrupts
 isb()
 if sp804:
     mov(21, 0x090d0000)
@@ -154,7 +158,7 @@ if '--poll' in sys.argv:
     if timer_guard:
         emit(0xd50342df)  # mask IRQ while changing timer state
         mov(20, 3 if '--timer-mask-mmio' in sys.argv else 0)
-        msr(3, 3, 14, 3, 1, 20)
+        msr(3, 3, 14, timer_crm, 1, 20)
         isb()
     if '--mask-mmio' in sys.argv:
         emit(0xd50342df)  # msr daifset,#2: mask IRQ around MMIO
@@ -169,7 +173,7 @@ if '--poll' in sys.argv:
         load(14, 0, 0x18)
         load(14, 0, 0x30)
     if timer_guard:
-        msr(3, 3, 14, 3, 1, 8)  # restore timer enable
+        msr(3, 3, 14, timer_crm, 1, 8)  # restore timer enable
         isb()
         emit(0xd50342ff)
         isb()
@@ -183,7 +187,7 @@ if '--one-then-poll' in sys.argv:
     label('post_irq')
     mov(16, 0)
     mov(19, 4096)
-    mrs(3, 3, 14, 0, 2, 24)
+    mrs(3, 3, 14, 0, counter_op2, 24)
     label('post_irq_loop')
     load(14, 0, 0x18)
     load(14, 0, 0x30)
@@ -215,7 +219,7 @@ if '--stress' in sys.argv and '--no-callback' not in sys.argv:
     emit(0xf10005ef)  # subs x15,x15,#1
     branch('callback', 0x54000001, 19, 5)
 if not rearm_first:
-    msr(3, 3, 14, 3, 1, 31)  # disable virtual timer
+    msr(3, 3, 14, timer_crm, 1, 31)  # disable selected timer
     isb()
 if sp804:
     mov(1, 1)
@@ -236,16 +240,16 @@ elif '--periodic' in sys.argv:
     if external:
         pass
     elif '--absolute' in sys.argv:
-        mrs(3, 3, 14, 0, 2, 18)
+        mrs(3, 3, 14, 0, counter_op2, 18)
         label('catch_up')
         emit(0x8b060231)  # add x17,x17,x6
         emit(0xeb12023f)  # cmp x17,x18
         branch('catch_up', 0x54000009, 19, 5)  # b.ls
-        msr(3, 3, 14, 3, 2, 17)
+        msr(3, 3, 14, timer_crm, 2, 17)
     else:
-        msr(3, 3, 14, 3, 0, 6)  # rearm CNTV_TVAL_EL0
+        msr(3, 3, 14, timer_crm, 0, 6)
     if not rearm_first:
-        msr(3, 3, 14, 3, 1, 8)  # enable timer
+        msr(3, 3, 14, timer_crm, 1, 8)  # enable timer
     isb()
     if rearm_first:
         msr(3, 0, 12, 12, 1, 7)  # acknowledge after programming next deadline
@@ -260,11 +264,11 @@ if sp804:
     load(22, 21, 8)  # report disabled control
     load(23, 21, 0x14)  # report cleared MIS
 if rearm_first:
-    msr(3, 3, 14, 3, 1, 31)
+    msr(3, 3, 14, timer_crm, 1, 31)
     isb()
     msr(3, 0, 12, 12, 1, 7)
     isb()
-mrs(3, 3, 14, 0, 2, 25)  # Record final counter
+mrs(3, 3, 14, 0, counter_op2, 25)  # Record final counter
 uart('PASS\n')
 branch('idle')
 label('fail')

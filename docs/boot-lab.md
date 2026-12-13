@@ -110,6 +110,12 @@ The native external-IRQ payload disables CNTV and uses SPI 32, configured as an 
 
 Regenerate the external interrupt payload with `python tools/make_irq_payload.py src/native_external_irq.bin --external-irq --periodic --stress --absolute --very-slow-period --quiet-irq --no-callback --poll --no-barriers`.
 
+## Physical architectural timer control
+
+The earlier alternate-PPI test only changed interrupt routing. A separate physical-timer payload now uses CNTPCT_EL0, CNTP_CVAL_EL0 and CNTP_CTL_EL0 with PPI30, rather than the CNTV registers. Regenerate it with `python tools/make_irq_payload.py src/native_physical_timer.bin --physical-timer --periodic --stress --absolute --very-slow-period --quiet-irq --no-callback --poll --no-barriers`. SHA256: feb8542b10114c33c82e863d4ef91637b3d61bf0e163c01495c8d4eab0be1c95. The original virtual-timer payload remains byte-identical.
+
+The TCG control completed the generated payload and emitted PASS. Direct WHP execution using `morph native-irq-probe --physical-timer` instead emitted FAIL before any timer IRQ, with ELR 0x402000f4 and ESR 0x02000000 (undefined/unknown instruction exception class). The instruction at that address is 0xd51be251, MSR CNTP_CVAL_EL0, X17. The same host's virtual-timer baseline still completed with 63 MMIO reads above 10 ms and maximum run duration 62722 us. This does not prove physical timers are unsupported on every WHP host; it rules out this particular direct-WHP physical-timer path on the tested configuration. Do not change Windows GTDT or suppress timer/interrupt behavior based on this result.
+
 Changing the architectural timer routing from PPI 27 to PPI 30 in both the native partition configuration and guest payload produced the same 64 interrupts and 32 foreground iterations. Guest-side masking or disabling CNTV around individual MMIO operations improved foreground progress but did not complete the required interrupt workload within 15 seconds. Neither is adopted as a production workaround.
 
 Hyper-V enlightenments (`-accel whpx,hyperv=on`) initialized successfully with the synchronized QMP runner. Both enabled and disabled configurations produced 32 foreground iterations in the periodic architectural timer benchmark. A separate 120-second Windows ISO test using 2048 MiB and enlightenments enabled stalled at the same firmware PC (0x46693dd0) and 555 serial bytes. Windows boot remains unverified under WHPX. No host security settings were changed.

@@ -1,6 +1,7 @@
 mod artifacts;
 mod job;
 mod native_probe;
+mod process;
 mod resources;
 mod storage;
 use resources::BootResources;
@@ -240,7 +241,8 @@ fn boot_test(
     let drive_path = |p: &Path| p.to_string_lossy().replace(',', ",,");
     let mut cmd = Command::new(&qemu);
     cmd.current_dir(qemu.parent().ok_or("QEMU path has no parent")?);
-    cmd.arg("-L")
+    cmd.arg("-no-user-config")
+        .arg("-L")
         .arg(&share)
         .args([
             "-accel",
@@ -372,6 +374,7 @@ fn run() -> Result<(), String> {
                             | "--refresh-pstate"
                             | "--external-irq"
                             | "--alternate-ppi"
+                            | "--physical-timer"
                     )
                 ) =>
         {
