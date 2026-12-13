@@ -39,6 +39,14 @@ struct InterruptControl {
 unsafe extern "system" {
     fn WHvRequestInterrupt(p: Handle, control: *const InterruptControl, size: u32) -> i32;
     fn WHvSuspendPartitionTime(p: Handle) -> i32;
+    fn WHvAdviseGpaRange(
+        p: Handle,
+        ranges: *const u64,
+        count: u32,
+        advice: u32,
+        buffer: *const c_void,
+        size: u32,
+    ) -> i32;
     fn WHvResumePartitionTime(p: Handle) -> i32;
     fn WHvMapGpaRange(p: Handle, address: *mut c_void, gpa: u64, size: u64, flags: u32) -> i32;
     fn WHvUnmapGpaRange(p: Handle, gpa: u64, size: u64) -> i32;
@@ -259,6 +267,25 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         unsafe { WHvSetPartitionProperty(p.0, 0x1012, (&gic as *const GicParameters).cast(), 64) },
         "set GIC",
     )?;
+    if refresh == "--gpa-fault-exit" {
+        let mut supported = 0u64;
+        let mut written = 0u32;
+        check(
+            unsafe {
+                super::WHvGetCapability(2, (&mut supported as *mut u64).cast(), 8, &mut written)
+            },
+            "query extended VM exits",
+        )?;
+        println!("Extended VM exit capabilities: {supported:#018x}");
+        let requested = 1u64 << 14;
+        if written != 8 || supported & requested == 0 {
+            return Err("GpaAccessFaultExit is not advertised by this host".into());
+        }
+        check(
+            unsafe { WHvSetPartitionProperty(p.0, 1, (&requested as *const u64).cast(), 8) },
+            "enable GPA access fault exits",
+        )?;
+    }
     check(unsafe { WHvSetupPartition(p.0) }, "setup partition")?;
     check(unsafe { WHvCreateVirtualProcessor(p.0, 0, 0) }, "create VP")?;
     // x0=synthetic device address, x3=loop count. Read two registers,
@@ -337,6 +364,14 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         check(
             unsafe { WHvMapGpaRange(p.0, page.0, MMIO, 4096, flags) },
             "map synthetic device page",
+        )?;
+    }
+    if refresh == "--gpa-fault-exit" {
+        let range = [BASE, SIZE as u64];
+        let advice = [0u32, 2u32]; // Populate executable guest memory.
+        check(
+            unsafe { WHvAdviseGpaRange(p.0, range.as_ptr(), 1, 0, advice.as_ptr().cast(), 8) },
+            "populate executable guest range",
         )?;
     }
     let original_sctlr = get(p.0, &[0x40002])?[0].low;
@@ -515,6 +550,14 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             let pc = word(b, 24);
             let gpa = word(b, 64);
             let syndrome = word(b, 72);
+            if refresh == "--gpa-fault-exit" && syndrome == 0 {
+                eprintln!(
+                    "GPA fault diagnostic: reason={reason:#x} pc={pc:#x} gpa={gpa:#x} access_type={} access_info={:#x} context={:02x?}",
+                    b[21],
+                    b[45],
+                    &b[..80]
+                );
+            }
             if !(BASE..BASE + code_size as u64).contains(&pc)
                 || syndrome >> 26 & 0x3f != 0x24
                 || syndrome & (1 << 24) == 0

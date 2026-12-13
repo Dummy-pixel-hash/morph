@@ -404,6 +404,7 @@ fn run() -> Result<(), String> {
                             | "--refresh-cval"
                             | "--atomic-timer-resume"
                             | "--sync-partition-time"
+                            | "--gpa-fault-exit"
                             | "--refresh-pstate"
                             | "--external-irq"
                             | "--alternate-ppi"
