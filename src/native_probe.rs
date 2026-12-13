@@ -294,7 +294,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let mut p = Partition(ptr::null_mut());
     check(unsafe { WHvCreatePartition(&mut p.0) }, "create partition")?;
     let count = 1u32;
-    let gic = GicParameters {
+    let mut gic = GicParameters {
         mode: 1,
         reserved: 0,
         distributor: 0x08000000,
@@ -313,6 +313,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
         unsafe { WHvSetPartitionProperty(p.0, 0x1fff, (&count as *const u32).cast(), 4) },
         "set processor count",
     )?;
+    if refresh == "--no-gic" {
+        // Documented None mode, with all unused union fields zeroed.
+        gic = unsafe { std::mem::zeroed() };
+    }
     check(
         unsafe { WHvSetPartitionProperty(p.0, 0x1012, (&gic as *const GicParameters).cast(), 64) },
         "set GIC",
@@ -486,7 +490,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             0,
         ],
     )?;
-    if irq {
+    if irq && refresh != "--no-gic" {
         set(p.0, &[0x63000, 0x5800e], &[0x080a0000, 0])?;
     }
     if mmu {
@@ -641,6 +645,17 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             if kick && reason == 0xffffffff {
                 cancellations += 1;
                 continue;
+            }
+            if refresh == "--no-gic" {
+                eprintln!("No-GIC exit: reason={reason:#x}, context={:02x?}", &b[..80]);
+                if matches!(reason, 0x80000000 | 0x80000001)
+                    && (0x08000000..0x08100000).contains(&word(b, 64))
+                {
+                    println!(
+                        "GIC MMIO intercepted without built-in emulation; system-register interception remains unverified"
+                    );
+                    return Ok(());
+                }
             }
             if !matches!(reason, 0x80000000 | 0x80000001) {
                 return Err(format!("Unexpected exit {reason:#x}"));
