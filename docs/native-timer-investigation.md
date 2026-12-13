@@ -159,7 +159,7 @@ The runner requires a new output path, uses windowless child processes, stops be
 
 `native-dual-clock --irq-default`, `--irq-frozen` and `--irq-shared` use the default, frozen common and shared-calibrated clock origins respectively. Both guest CPUs configure their own GIC redistributors, stop at a startup marker, then run concurrently. Each independently programs absolute CNTV deadlines at 62.5 ms intervals and waits with WFI. The guest rejects unexpected interrupt IDs and counter samples earlier than the current deadline. The host checks identity, completion, 64 PPI27 deliveries per VP, clock frequency, elapsed time and maximum measured lateness below one period. The six-second watchdog is still active.
 
-Three runs per mode passed on Snapdragon X: 9/9 trials, 1,152 guest acknowledgements total, approximately four seconds per run. Maximum sampled handler lateness was 30,051 ticks (~1.57 ms at 19.2 MHz). This tests idle wakeups, **not** cross-VP clock ordering, concurrent foreground MMIO, Windows SMP boot or restart safety. The experimental QEMU boot guard remains single-vCPU.
+Three runs per mode passed on Snapdragon X: 9/9 trials, 1,152 guest acknowledgements total, approximately four seconds per run. Maximum sampled handler lateness was 30,051 ticks (~1.57 ms at 19.2 MHz). This tests idle wakeups, **not** cross-VP clock ordering, concurrent foreground MMIO, Windows SMP boot or restart safety. The original `sp804-host-origin` build remains single-vCPU.
 
 ### Concurrent timer delivery with intercepted reads
 
@@ -203,7 +203,7 @@ The stopped-VP register API alone has a wide sampling window. Instead, `--exchan
 python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe --out target/timer-lab/new-pairs.jsonl --rounds 32 --seed 2720 --modes timed-pairs
 ```
 
-Separate `--irq-timed` and `--mmio-timed` tests each admitted 5/6 partitions. One idle preflight could not narrow the interval; one MMIO preflight detected inconsistent samples. All ten admitted runs delivered 64 interrupts per VP. MMIO runs completed 84,395–88,160 reads per VP with no reads over 10 ms. These modes use a separate temporary RX page for the exchange code. They do not test an installed OS, migration, or timekeeping after a real VM reset. The QEMU experiment remains single-vCPU.
+Separate `--irq-timed` and `--mmio-timed` tests each admitted 5/6 partitions. One idle preflight could not narrow the interval; one MMIO preflight detected inconsistent samples. All ten admitted runs delivered 64 interrupts per VP. MMIO runs completed 84,395–88,160 reads per VP with no reads over 10 ms. These modes use a separate temporary RX page for the exchange code. They do not test an installed OS, migration, or timekeeping after a real VM reset. The separate two-VP QEMU experiment below uses a startup check, not a change to the single-VP build.
 
 ### Experimental QEMU dual-VP clock gate
 
@@ -220,6 +220,8 @@ The first build (49131512005) reached UEFI but QEMU tried to set redistributor b
 | qemu-system-aarch64.exe | `eed8906e814e8737834ef7b4616c950d9bbbcf3fe9c1ab9ba504d24284408a2d` |
 
 Verified the ZIP digest against GitHub Actions, the pinned QEMU source commit, ARM64 PE architecture and all 17 executable/DLL hashes. Four 256 MiB no-media firmware probes on the corrected build produced three accepted boots (attempts 46, 13 and 61), each reaching `BdsDxe` without the register error. One incomplete/inconsistent VP0 probe was rejected before firmware startup. A one-VP negative control was also rejected as intended. These firmware trials did not run Windows.
+
+The first Windows ARM64 cold boot with the corrected build used a fresh private 256 MiB NVMe disk, the pinned SP804 pflash pair, a read-only installer, two WHPX VPs, 2048 MiB RAM, a 3072 MiB process-tree commit cap, no network and a 210-second budget. Preflight passed on calibration attempt 19. The ready Setup frame matched at **46.1 s**, the command prompt at 52.9 s and `ver` at 57.5 s. At 64.4 s visual review of the WinPE console confirmed `Microsoft Windows [Version 10.0.26100.9457]` and `NUMBER_OF_PROCESSORS=2`. The controller deliberately leaves automated processor verification false. Eight trace samples showed a minimum of 2079 MiB available host RAM and two private disk reads totaling 1024 bytes, no writes. QMP shutdown succeeded; no guest process remained. This is one successful boot with guest-visible CPU enumeration, not evidence of sustained SMP correctness, installation or a reliable speedup ratio.
 
 ### Upstream context
 
