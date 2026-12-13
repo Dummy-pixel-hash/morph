@@ -191,6 +191,10 @@ fn trace_timer(p: Handle, pc: u64, run_us: u128, reads: u64) {
 
 // Synthetic guest only; called while the VP is stopped at an MMIO exit.
 fn pend_diagnostic_ppi(p: Handle) -> Result<bool, String> {
+    update_diagnostic_gic(p, true)
+}
+
+fn update_diagnostic_gic(p: Handle, pend: bool) -> Result<bool, String> {
     let buffer = Memory(unsafe { VirtualAlloc(ptr::null_mut(), 4096, 0x3000, 4) });
     if buffer.0.is_null() {
         return Err("GIC allocation failed".into());
@@ -208,13 +212,15 @@ fn pend_diagnostic_ppi(p: Handle) -> Result<bool, String> {
         return Err("Unexpected GIC state version".into());
     }
     let flags = &mut bytes[72 + 27 * 4];
-    if *flags & 1 == 0 || *flags & 0x1c != 0 {
-        return Ok(false);
+    if pend {
+        if *flags & 1 == 0 || *flags & 0x1c != 0 {
+            return Ok(false);
+        }
+        *flags |= 8;
     }
-    *flags |= 8;
     check(
         unsafe { WHvSetVirtualProcessorState(p, 0, 0x80000000, buffer.0, written) },
-        "software-pend diagnostic PPI27",
+        "update diagnostic GIC state",
     )?;
     Ok(true)
 }
@@ -841,6 +847,11 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             }
             if irq {
                 match refresh {
+                    "--refresh-gic" => {
+                        // Round-trip the unchanged local interrupt state on the
+                        // stopped synthetic VP; leave timer registers untouched.
+                        update_diagnostic_gic(p.0, false)?;
+                    }
                     "--sync-partition-time" => {
                         // Isolated diagnostic only: test whether the documented
                         // partition clock synchronization path clears stale state.

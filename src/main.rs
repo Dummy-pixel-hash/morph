@@ -426,6 +426,7 @@ fn run() -> Result<(), String> {
                             | "--external-ppi"
                             | "--software-ppi"
                             | "--host-pended-ppi"
+                            | "--refresh-gic"
                             | "--one-then-poll"
                             | "--delayed-first-irq"
                             | "--external-timer-masked"
