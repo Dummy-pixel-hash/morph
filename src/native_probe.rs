@@ -39,6 +39,13 @@ struct InterruptControl {
 unsafe extern "system" {
     fn WHvRequestInterrupt(p: Handle, control: *const InterruptControl, size: u32) -> i32;
     fn WHvSuspendPartitionTime(p: Handle) -> i32;
+    fn WHvGetPartitionProperty(
+        p: Handle,
+        code: u32,
+        buffer: *mut c_void,
+        size: u32,
+        written: *mut u32,
+    ) -> i32;
     fn WHvAdviseGpaRange(
         p: Handle,
         ranges: *const u64,
@@ -286,6 +293,28 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             "enable GPA access fault exits",
         )?;
     }
+    if refresh == "--explicit-clock" {
+        let mut frequency = 0u64;
+        let mut written = 0u32;
+        check(
+            unsafe {
+                super::WHvGetCapability(
+                    0x1004,
+                    (&mut frequency as *mut u64).cast(),
+                    8,
+                    &mut written,
+                )
+            },
+            "query host clock frequency",
+        )?;
+        if written != 8 || frequency == 0 {
+            return Err("Invalid host clock frequency".into());
+        }
+        check(
+            unsafe { WHvSetPartitionProperty(p.0, 0x1007, (&frequency as *const u64).cast(), 8) },
+            "explicit partition clock frequency",
+        )?;
+    }
     check(unsafe { WHvSetupPartition(p.0) }, "setup partition")?;
     check(unsafe { WHvCreateVirtualProcessor(p.0, 0, 0) }, "create VP")?;
     // x0=synthetic device address, x3=loop count. Read two registers,
@@ -373,6 +402,31 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             unsafe { WHvAdviseGpaRange(p.0, range.as_ptr(), 1, 0, advice.as_ptr().cast(), 8) },
             "populate executable guest range",
         )?;
+    }
+    if refresh == "--clock-properties" {
+        for (code, name) in [
+            (0x1007, "ProcessorClockFrequency"),
+            (0x100b, "ReferenceTime"),
+        ] {
+            let mut value = 0u64;
+            let mut written = 0u32;
+            let hr = unsafe {
+                WHvGetPartitionProperty(p.0, code, (&mut value as *mut u64).cast(), 8, &mut written)
+            };
+            println!(
+                "Clock property {name}: HRESULT={:#010x}, bytes={written}, value={value}",
+                hr as u32
+            );
+        }
+        let mut value = 0u64;
+        let mut written = 0u32;
+        let hr = unsafe {
+            super::WHvGetCapability(0x1004, (&mut value as *mut u64).cast(), 8, &mut written)
+        };
+        println!(
+            "Host clock capability: HRESULT={:#010x}, bytes={written}, value={value}",
+            hr as u32
+        );
     }
     let original_sctlr = get(p.0, &[0x40002])?[0].low;
     set(

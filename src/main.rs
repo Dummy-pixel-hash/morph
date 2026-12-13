@@ -405,6 +405,8 @@ fn run() -> Result<(), String> {
                             | "--atomic-timer-resume"
                             | "--sync-partition-time"
                             | "--gpa-fault-exit"
+                            | "--clock-properties"
+                            | "--explicit-clock"
                             | "--refresh-pstate"
                             | "--external-irq"
                             | "--alternate-ppi"
