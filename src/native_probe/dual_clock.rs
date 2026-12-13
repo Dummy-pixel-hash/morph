@@ -231,6 +231,82 @@ fn check_timers(p: Handle, wall: Duration, polling: Option<[PollStats; 2]>) -> R
     Ok(())
 }
 
+const TIMER_REGS: [u32; 2] = [0x5800e, 0x5800f]; // CNTV_CTL, CNTV_CVAL
+
+// Only called while both synthetic VPs are stopped. Always attempt to resume
+// partition time, including when a register read or write fails.
+fn with_frozen_time<T>(
+    p: Handle,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    check(
+        unsafe { super::WHvSuspendPartitionTime(p) },
+        "freeze dual-clock partition",
+    )?;
+    let result = operation();
+    check(
+        unsafe { super::WHvResumePartitionTime(p) },
+        "resume dual-clock partition",
+    )?;
+    result
+}
+
+fn timer_state(p: Handle, vp: u32) -> Result<[u64; 2], String> {
+    let state = get_vp(p, vp, &TIMER_REGS)?;
+    // ISTATUS is read-only and may disagree with the guest. Never restore it.
+    Ok([state[0].low & 3, state[1].low])
+}
+
+fn resume_from_primary(p: Handle, armed: bool) -> Result<(), String> {
+    let saved = with_frozen_time(p, || {
+        let ticks = get_vp(p, 0, &[CNTVCT])?[0].low;
+        let saved = [timer_state(p, 0)?, timer_state(p, 1)?];
+        if armed {
+            for (vp, state) in saved.iter().enumerate() {
+                // x17 is the guest's programmed absolute compare value. Do not
+                // infer expiry from the unreliable host-side ISTATUS snapshot.
+                let cval = get_vp(p, vp as u32, &[X0 + 17])?[0].low;
+                if !armed_deadline(*state, cval, ticks) {
+                    return Err(format!("VP{vp}: no matching future deadline at pause"));
+                }
+            }
+        }
+        for vp in 0..2 {
+            set_vp(p, vp, &[CNTVCT], &[ticks])?;
+        }
+        Ok(saved)
+    })?;
+    for (vp, state) in saved.iter().enumerate() {
+        let vp = vp as u32;
+        set_vp(p, vp, &TIMER_REGS, state)?;
+        if timer_state(p, vp)? != *state {
+            return Err(format!("VP{vp}: timer configuration changed on resume"));
+        }
+    }
+    Ok(())
+}
+
+fn armed_deadline(state: [u64; 2], programmed: u64, paused: u64) -> bool {
+    state == [1, programmed] && (programmed.wrapping_sub(paused) as i64) > 0
+}
+
+fn pause_at_first_read(p: Handle) -> Result<(), String> {
+    // Both timer workloads are still stopped at TIMER_READY. Stop each VP
+    // again at its first foreground load, with its own timer now running.
+    for vp in 0..2 {
+        let exit = run_to_exit(p, vp)?;
+        if !is_poll_read(&exit) || get_vp(p, vp, &[X0 + 13])?[0].low != 0 {
+            return Err(format!("VP{vp}: expected the first load before any IRQ"));
+        }
+    }
+    resume_from_primary(p, true)?;
+    for vp in 0..2 {
+        set_vp(p, vp, &[X0 + 14, PC], &[0x90, READ_PC + 4])?;
+    }
+    println!("Restored both guest-programmed deadlines after the first read exit");
+    Ok(())
+}
+
 fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> {
     let ready = if workload == Workload::Mailbox {
         BASE
@@ -250,22 +326,16 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
         marker(p, vp, ready)?;
         set_vp(p, vp, &[PC], &[ready + 4])?;
     }
-    if matches!(mode, "--frozen" | "--shared-calibrate") {
+    if matches!(
+        mode,
+        "--frozen" | "--shared-calibrate" | "--shared-resume" | "--shared-armed"
+    ) {
         // Both VPs are stopped before any guest clock access. Never rewrite
         // clocks in the workload or correct timestamps already observed.
         let attempts = if mode == "--frozen" { 1 } else { 4 };
         let mut correction = 0;
         for attempt in 1..=attempts {
-            check(
-                unsafe { super::WHvSuspendPartitionTime(p) },
-                "freeze dual-clock partition",
-            )?;
-            let write = common_origin(p, correction);
-            check(
-                unsafe { super::WHvResumePartitionTime(p) },
-                "resume dual-clock partition",
-            )?;
-            write?;
+            with_frozen_time(p, || common_origin(p, correction))?;
             if attempt == attempts {
                 break;
             }
@@ -280,6 +350,9 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
             }
             correction = next as i64;
         }
+    }
+    if matches!(mode, "--resume" | "--shared-resume") {
+        resume_from_primary(p, false)?;
     }
     for vp in 0..2 {
         match mode {
@@ -299,6 +372,10 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
     );
     let handle = p as usize;
     let start = Instant::now();
+    let armed = matches!(mode, "--armed" | "--shared-armed");
+    if armed {
+        pause_at_first_read(p)?;
+    }
     // Keep both VPs running concurrently; only the watchdog may cancel them.
     let (a, b) = thread::scope(|scope| {
         let other = scope.spawn(move || finish_workload(handle as Handle, 1, workload, start));
@@ -306,7 +383,14 @@ fn measurement(p: Handle, mode: &str, workload: Workload) -> Result<(), String> 
         (first, other.join())
     });
     let wall = start.elapsed();
-    let stats = [a?, b.map_err(|_| "VP1 worker panicked")??];
+    let mut stats = [a?, b.map_err(|_| "VP1 worker panicked")??];
+    if armed {
+        // Count the load serviced at the barrier but keep setup time out of
+        // the steady-state latency histogram.
+        for s in &mut stats {
+            s.reads += 1;
+        }
+    }
     if workload != Workload::Mailbox {
         return check_timers(p, wall, (workload == Workload::Poll).then_some(stats));
     }
@@ -382,25 +466,35 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
     let (mode, workload) = match mode {
         "--irq-default" => ("--default", Workload::Wfi),
         "--irq-shared" => ("--shared-calibrate", Workload::Wfi),
+        "--irq-resume" => ("--resume", Workload::Wfi),
+        "--irq-shared-resume" => ("--shared-resume", Workload::Wfi),
         "--irq-frozen" => ("--frozen", Workload::Wfi),
         "--mmio-default" => ("--default", Workload::Poll),
         "--mmio-shared" => ("--shared-calibrate", Workload::Poll),
+        "--mmio-resume" => ("--resume", Workload::Poll),
+        "--mmio-armed" => ("--armed", Workload::Poll),
+        "--mmio-shared-armed" => ("--shared-armed", Workload::Poll),
+        "--mmio-shared-resume" => ("--shared-resume", Workload::Poll),
         "--mmio-frozen" => ("--frozen", Workload::Poll),
         other => (other, Workload::Mailbox),
     };
     let timers = workload != Workload::Mailbox;
-    if !matches!(
-        mode,
-        "--default"
-            | "--primary-only"
-            | "--entry"
-            | "--stopped"
-            | "--calibrate"
-            | "--common"
-            | "--frozen"
-            | "--shared-calibrate"
-    ) {
-        return Err("Expected --default, --primary-only, --entry, --stopped, --calibrate, --common, --frozen, --shared-calibrate, --irq-default, --irq-frozen, --irq-shared, --mmio-default, --mmio-frozen or --mmio-shared".into());
+    if !(workload == Workload::Poll && matches!(mode, "--armed" | "--shared-armed"))
+        && !matches!(
+            mode,
+            "--default"
+                | "--primary-only"
+                | "--entry"
+                | "--stopped"
+                | "--calibrate"
+                | "--common"
+                | "--frozen"
+                | "--shared-calibrate"
+                | "--resume"
+                | "--shared-resume"
+        )
+    {
+        return Err("Invalid dual-clock mode; see docs/native-timer-investigation.md".into());
     }
     let code = page()?;
     let data = page()?;
@@ -542,6 +636,17 @@ pub(crate) fn run(mode: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armed_checkpoint_requires_a_live_guest_deadline() {
+        assert!(armed_deadline([1, 120], 120, 100));
+        assert!(!armed_deadline([0, 120], 120, 100));
+        assert!(!armed_deadline([3, 120], 120, 100));
+        assert!(!armed_deadline([1, 120], 121, 100));
+        assert!(!armed_deadline([1, 120], 120, 120));
+        assert!(!armed_deadline([1, 120], 120, 121));
+        assert!(armed_deadline([1, 5], 5, u64::MAX - 2));
+    }
 
     #[test]
     fn reject_peer_only_reversal_and_bad_elapsed_time() {

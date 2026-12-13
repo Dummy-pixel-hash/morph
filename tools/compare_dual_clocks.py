@@ -39,7 +39,8 @@ def main():
     ap.add_argument('--out', type=pathlib.Path, required=True, help='New local JSONL file')
     ap.add_argument('--rounds', type=int, default=8)
     ap.add_argument('--seed', type=int, default=3481)
-    ap.add_argument('--modes', nargs='+', choices=MODES + ('shared-calibrate', 'stopped'), default=MODES)
+    ap.add_argument('--modes', nargs='+', default=MODES,
+                    choices=MODES + ('shared-calibrate', 'stopped', 'resume', 'shared-resume'))
     args = ap.parse_args()
     if not 1 <= args.rounds <= 100 or len(set(args.modes)) != len(args.modes):
         ap.error('Use 1-100 rounds with no duplicate modes')
