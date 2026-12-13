@@ -1,0 +1,144 @@
+/* MORPH lab only: one real software TPM per process, no host TPM or sockets.
+ * The trusted test parent owns all state. This is not a guest-facing protocol.
+ * Wire format: one operation byte, big-endian uint32 length, then payload.
+ * Fresh/restore must come first. Export ends the session. No state on disk.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <io.h>
+#include <libtpms/tpm_library.h>
+#include <libtpms/tpm_memory.h>
+#include <libtpms/tpm_error.h>
+#include <libtpms/tpm_nvfilename.h>
+
+#define STATE_LIMIT (512u * 1024u)
+#define PACKET_LIMIT 4096u
+#define MAX_COMMANDS 128u
+
+static unsigned char permanent[STATE_LIMIT];
+static uint32_t used;
+static int state_error;
+
+static uint32_t be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static TPM_RESULT load_state(unsigned char **out, uint32_t *len,
+                             uint32_t number, const char *name)
+{
+    *out = NULL;
+    *len = 0;
+    if (number || !name) {
+        state_error = 1;
+        return TPM_FAIL;
+    }
+    if (!strcmp(name, TPM_VOLATILESTATE_NAME) || !strcmp(name, TPM_SAVESTATE_NAME))
+        return TPM_RETRY; /* deliberately cold start, not snapshot resume */
+    if (strcmp(name, TPM_PERMANENT_ALL_NAME)) {
+        state_error = 1;
+        return TPM_FAIL;
+    }
+    if (!used)
+        return TPM_RETRY;
+    /* The statically linked libtpms frees the returned copy with free(). */
+    *out = malloc(used);
+    if (!*out) {
+        state_error = 1;
+        return TPM_FAIL;
+    }
+    memcpy(*out, permanent, used);
+    *len = used;
+    return TPM_SUCCESS;
+}
+
+static TPM_RESULT store_state(const unsigned char *data, uint32_t len,
+                              uint32_t number, const char *name)
+{
+    if (number || !name || strcmp(name, TPM_PERMANENT_ALL_NAME) ||
+        !data || !len || len > STATE_LIMIT) {
+        state_error = 1;
+        return TPM_FAIL;
+    }
+    memcpy(permanent, data, len);
+    used = len;
+    return TPM_SUCCESS;
+}
+
+static int send_frame(unsigned char op, const unsigned char *data, uint32_t n)
+{
+    unsigned char h[5] = {op, n >> 24, n >> 16, n >> 8, n};
+    return fwrite(h, 1, sizeof(h), stdout) == sizeof(h) &&
+           (!n || fwrite(data, 1, n, stdout) == n) && fflush(stdout) == 0;
+}
+
+static int valid_packet(const unsigned char *p, uint32_t n)
+{
+    return n >= 10 && n <= PACKET_LIMIT && p[0] == 0x80 &&
+           (p[1] == 1 || p[1] == 2) && be32(p + 2) == n;
+}
+
+static int commands(void)
+{
+    unsigned char h[5], cmd[PACKET_LIMIT];
+    unsigned char *resp = NULL, *snapshot = NULL;
+    uint32_t size = 0, capacity = 0, state_size = 0;
+    int result = 2;
+    for (unsigned i = 0; i <= MAX_COMMANDS; ++i) {
+        if (fread(h, 1, sizeof(h), stdin) != sizeof(h))
+            break;
+        uint32_t n = be32(h + 1);
+        if (h[0] == 'E' && n == 0) {
+            if (TPMLIB_GetState(TPMLIB_STATE_PERMANENT, &snapshot, &state_size) ||
+                state_error || !snapshot || !state_size || state_size > STATE_LIMIT ||
+                !send_frame('E', snapshot, state_size))
+                break;
+            result = 0;
+            break;
+        }
+        if (i == MAX_COMMANDS || h[0] != 'C' || n < 10 || n > sizeof(cmd) ||
+            fread(cmd, 1, n, stdin) != n || !valid_packet(cmd, n))
+            break;
+        if (TPMLIB_Process(&resp, &size, &capacity, cmd, n) || state_error ||
+            !resp || size > capacity || !valid_packet(resp, size) ||
+            !send_frame('C', resp, size))
+            break;
+    }
+    if (snapshot) TPM_Free(snapshot);
+    if (resp) TPM_Free(resp);
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    unsigned char h[5];
+    struct libtpms_callbacks callbacks = {
+        .sizeOfStruct = sizeof(callbacks),
+        .tpm_nvram_loaddata = load_state,
+        .tpm_nvram_storedata = store_state,
+    };
+    if (argc != 2 || strcmp(argv[1], "--private-lab") ||
+        _isatty(_fileno(stdin)) || _isatty(_fileno(stdout)) ||
+        _setmode(_fileno(stdin), _O_BINARY) == -1 ||
+        _setmode(_fileno(stdout), _O_BINARY) == -1 ||
+        fread(h, 1, sizeof(h), stdin) != sizeof(h))
+        return 2;
+    used = be32(h + 1);
+    if (!((h[0] == 'F' && used == 0) ||
+          (h[0] == 'R' && used && used <= STATE_LIMIT)) ||
+        (used && fread(permanent, 1, used, stdin) != used))
+        return 2;
+    if (TPMLIB_ChooseTPMVersion(TPMLIB_TPM_VERSION_2) ||
+        TPMLIB_RegisterCallbacks(&callbacks) || TPMLIB_MainInit())
+        return 3;
+    int rc = 3;
+    if (!state_error && (!!TPMLIB_WasManufactured() == (h[0] == 'F')) &&
+        send_frame(h[0], NULL, 0))
+        rc = commands();
+    TPMLIB_Terminate();
+    return rc;
+}

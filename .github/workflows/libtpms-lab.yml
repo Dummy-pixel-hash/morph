@@ -63,6 +63,11 @@ jobs:
           sed -i '/^#elif defined(__unix__) || defined(__APPLE__)$/i #elif defined(_WIN32)\n#  include <winsock2.h>\n#  include <windows.h>' "$simulator"
           grep -A 3 -F '#elif defined(_WIN32)' "$simulator"
           python3 ../tools/patch_libtpms_regex.py .
+          # A failed OpenSSL entropy request must never fall back to rand().
+          entropy=src/tpm2/TPMCmd/Platform/src/Entropy.c
+          grep -F 'if (amount > 0 && RAND_bytes(entropy, amount) == 1)' "$entropy"
+          sed -i '/if (amount > 0 && RAND_bytes(entropy, amount) == 1)/,+1c\    if (amount > 0) return RAND_bytes(entropy, amount) == 1 ? (int32_t)amount : -1;' "$entropy"
+          grep -F 'if (amount > 0) return RAND_bytes(entropy, amount) == 1 ? (int32_t)amount : -1;' "$entropy"
           # Upstream probes -lc and falls back to Unix -lrt. Verify the real
           # MinGW monotonic clock links and runs before overriding that fallback.
           printf '%s\n' '#include <time.h>' 'int main(void) { struct timespec t; return clock_gettime(CLOCK_MONOTONIC, &t) != 0; }' > morph-clock.c
@@ -89,5 +94,14 @@ jobs:
           sed -i 's/(Linux|CYGWIN_NT-|GNU)/(Linux|CYGWIN_NT-|GNU|MSYS|MINGW|CLANG)/' tests/common
           ( . ./tests/common; printf '1234' > morph-stat-check; test "$(get_filesize morph-stat-check)" = 4 )
           make -C tests -j2 LIBRT_LIBS=-lwinpthread check || { find tests -name '*.log' -exec tail -n 60 {} \;; exit 1; }
+      - name: Verify private software TPM worker across process restarts
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          cd libtpms
+          clang -std=c11 -Wall -Wextra -Werror -Iinclude ../tools/tpm_lab_worker.c \
+            src/.libs/libtpms.a -lcrypto -lpcre2-posix -lpcre2-8 -lws2_32 -lwinpthread -o morph-tpm-lab.exe
+          llvm-objdump -f morph-tpm-lab.exe | grep -iE 'aarch64|arm64'
+          python3 ../tools/verify_tpm_worker.py ./morph-tpm-lab.exe
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
