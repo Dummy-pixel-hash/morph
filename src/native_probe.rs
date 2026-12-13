@@ -660,7 +660,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                     {
                         host_pended += 1;
                         if host_pended <= 2 || host_pended == 64 {
-                            println!("WFI deadline PPI27: {host_pended}, lateness_ticks={}", state[2].low.wrapping_sub(state[1].low));
+                            println!(
+                                "WFI deadline PPI27: {host_pended}, lateness_ticks={}",
+                                state[2].low.wrapping_sub(state[1].low)
+                            );
                         }
                     }
                 }
