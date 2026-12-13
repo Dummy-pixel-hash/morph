@@ -647,8 +647,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             if !permitted_read {
                 return Err(format!("Unexpected guest read {gpa:#x}, register {reg}"));
             }
-            if matches!(refresh, "--trace-timer" | "--edge-timer" | "--sample-ctl")
-                && (reads < 2 || (run_us > 10_000 && slow_reads < 8))
+            if matches!(
+                refresh,
+                "--trace-timer" | "--edge-timer" | "--sample-ctl" | "--delayed-first-irq"
+            ) && (reads < 2 || (run_us > 10_000 && slow_reads < 8))
             {
                 trace_timer(p.0, pc, run_us, reads);
                 if refresh == "--sample-ctl" {
