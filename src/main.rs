@@ -432,6 +432,8 @@ fn run() -> Result<(), String> {
                             | "--deadline-wfi-adaptive"
                             | "--deadline-timer-states"
                             | "--native-timer-states"
+                            | "--counter-continuity"
+                            | "--counter-continuity-kick"
                             | "--native-wfi"
                             | "--refresh-gic"
                             | "--no-gic"

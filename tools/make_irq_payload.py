@@ -153,7 +153,7 @@ if '--absolute' in sys.argv:
 else:
     msr(3, 3, 14, timer_crm, 0, 6)
 mov(8, (3 if '--external-timer-masked' in sys.argv else 1) if external_timer else (0 if external else 1))
-msr(3, 3, 14, timer_crm, 1, 8)  # Timer stays disabled for external interrupts
+msr(3, 3, 14, timer_crm, 1, 31 if '--counter-continuity' in sys.argv else 8)  # Keep counter-only control disabled
 isb()
 if sp804:
     mov(21, 0x090d0000)
@@ -170,7 +170,8 @@ if '--retry-mmio' in sys.argv:
     mov(20, 0x09002000)
 mov(13, 0)  # Count delivered interrupts
 mov(16, 0)  # Count foreground loop iterations
-emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
+if '--counter-continuity' not in sys.argv:
+    emit(0xd50342ff)  # msr daifclr,#2: unmask IRQ
 if '--timer-state-transitions' in sys.argv:
     assert '--absolute' in sys.argv and '--periodic' in sys.argv
     # Hold an expired timer masked, then disabled. Neither state may deliver an IRQ.
@@ -193,6 +194,35 @@ if '--timer-state-transitions' in sys.argv:
     msr(3, 3, 14, timer_crm, 2, 17)
     msr(3, 3, 14, timer_crm, 1, 8)
     isb()
+if '--counter-continuity' in sys.argv:
+    emit(0xd5034fdf)  # Mask all exceptions
+    msr(3, 3, 14, timer_crm, 1, 31)
+    isb()
+    mov(19, 4096)
+    mrs(3, 3, 14, 0, counter_op2, 24)
+    mov(20, 1920000)  # Maximum permitted sample interval: 100 ms
+    mov(21, 0)  # Guest-observed discontinuity count
+    emit(0xaa1803f1)  # mov x17,x24: previous sample
+    label('counter_loop')
+    isb()
+    mrs(3, 3, 14, 0, counter_op2, 22)
+    isb()
+    mrs(3, 3, 14, 0, counter_op2, 23)
+    emit(0xcb1102d2)  # sub x18,x22,x17
+    emit(0xeb14025f)  # cmp x18,x20
+    branch('counter_bad', 0x54000008, 19, 5)  # b.hi
+    emit(0xcb1602f2)  # sub x18,x23,x22
+    emit(0xeb14025f)  # cmp x18,x20
+    branch('counter_good', 0x54000009, 19, 5)  # b.ls
+    label('counter_bad')
+    emit(0x910006b5)  # add x21,x21,#1
+    label('counter_good')
+    emit(0xaa1703f1)  # mov x17,x23
+    load(14, 0, 0x18)
+    emit(0x91000610)  # Increment foreground count
+    emit(0xf1000673)  # Decrement remaining iterations
+    branch('counter_loop', 0x54000001, 19, 5)
+    branch('done')
 label('wait')
 if '--one-then-poll' in sys.argv:
     branch('post_irq', 0xb500000d, 19, 5)  # cbnz x13

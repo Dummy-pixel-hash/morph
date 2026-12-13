@@ -281,7 +281,13 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let deadline_wfi = hires || refresh == "--deadline-wfi";
     let next_wait_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2000));
     let watchdog_wait_us = next_wait_us.clone();
-    let kick = kick || deadline_wfi;
+    let cancel_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let watchdog_generation = cancel_generation.clone();
+    let counter_probe = matches!(
+        refresh,
+        "--counter-continuity" | "--counter-continuity-kick"
+    );
+    let kick = kick || deadline_wfi || refresh == "--counter-continuity-kick";
     let ram = Memory(unsafe { VirtualAlloc(ptr::null_mut(), SIZE, 0x3000, 4) });
     if ram.0.is_null() {
         return Err("Guest allocation failed".into());
@@ -412,7 +418,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             | "--external-ppi"
             | "--software-ppi"
     );
-    let irq_code = if matches!(refresh, "--deadline-timer-states" | "--native-timer-states") {
+    let irq_code = if counter_probe {
+        include_bytes!("native_counter_continuity.bin")
+    } else if matches!(refresh, "--deadline-timer-states" | "--native-timer-states") {
         include_bytes!("native_timer_states.bin")
     } else if deadline_wfi || refresh == "--native-wfi" {
         include_bytes!("native_wfi_irq.bin")
@@ -643,8 +651,35 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                             eprintln!("High-resolution timer wait failed or timed out");
                             break;
                         }
+                        let generation =
+                            watchdog_generation.load(std::sync::atomic::Ordering::Acquire);
                         unsafe {
                             WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+                        }
+                        if adaptive {
+                            let acknowledged = Instant::now();
+                            while watchdog_generation.load(std::sync::atomic::Ordering::Acquire)
+                                == generation
+                                && acknowledged.elapsed() < Duration::from_millis(5)
+                            {
+                                match done_rx.try_recv() {
+                                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                                        unsafe {
+                                            CloseHandle(timer);
+                                        }
+                                        return;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                }
+                                std::thread::yield_now();
+                            }
+                            if watchdog_generation.load(std::sync::atomic::Ordering::Acquire)
+                                == generation
+                            {
+                                unsafe {
+                                    WHvCancelRunVirtualProcessor(handle as Handle, 0, 0);
+                                }
+                            }
                         }
                     }
                     unsafe {
@@ -685,6 +720,9 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
     let result = (|| {
         let start = Instant::now();
         let mut reads = 0u64;
+        let mut previous_counter: Option<u64> = None;
+        let mut counter_anomalies = 0u64;
+        let mut max_counter_gap = 0u64;
         let mut host_pended = 0u64;
         let mut next_ppi = start + Duration::from_millis(62);
         let mut mapped_retry_gpa: Option<u64> = None;
@@ -807,11 +845,15 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                         host_pended += 1;
                         if host_pended <= 2 || host_pended == 64 {
                             println!(
-                                "WFI deadline PPI27: {host_pended}, lateness_ticks={}",
-                                state[2].low.wrapping_sub(state[1].low)
+                                "WFI deadline PPI27: {host_pended}, ctl={:#x}, signed_counter_delta={}",
+                                state[0].low,
+                                state[2].low.wrapping_sub(state[1].low) as i64
                             );
                         }
                     }
+                }
+                if adaptive {
+                    cancel_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
                 continue;
             }
@@ -905,7 +947,27 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     X0 + 28,
                                 ],
                             )?;
-                            let expected_irqs = if refresh == "--one-then-poll" { 1 } else { 64 };
+                            let expected_irqs = if counter_probe {
+                                0
+                            } else if refresh == "--one-then-poll" {
+                                1
+                            } else {
+                                64
+                            };
+                            if counter_probe {
+                                let guest_anomalies = get(p.0, &[X0 + 21])?[0].low;
+                                println!(
+                                    "Counter continuity: anomalies={counter_anomalies}, guest_detected={guest_anomalies}, maximum_gap_ticks={max_counter_gap}, cancellations={cancellations}"
+                                );
+                                if counter_anomalies != 0 || guest_anomalies != 0 {
+                                    return Err(
+                                        "Counter continuity diagnostic detected anomalies".into()
+                                    );
+                                }
+                            }
+                            if counter_probe && (v[1].low != 4096 || reads != 4096) {
+                                return Err("Counter workload completion mismatch".into());
+                            }
                             if refresh == "--one-then-poll" && (v[1].low != 4096 || reads < 8192) {
                                 return Err("Post-interrupt MMIO completion mismatch".into());
                             }
@@ -914,6 +976,24 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                                     "Invalid IRQ completion counters: delivered={}, expected={expected_irqs}, foreground={}, start={}, end={}, frequency={}, host_pended={host_pended}, cancellations={cancellations}",
                                     v[0].low, v[1].low, v[2].low, v[3].low, v[4].low
                                 ));
+                            }
+                            if deadline_wfi || refresh == "--deadline-pended-ppi" {
+                                let minimum_ticks = if refresh == "--deadline-timer-states" {
+                                    v[4].low.saturating_mul(17) / 4
+                                } else {
+                                    v[4].low.saturating_mul(4)
+                                };
+                                let elapsed_ticks = v[3].low - v[2].low;
+                                let guest_seconds = elapsed_ticks as f64 / v[4].low as f64;
+                                let wall_seconds = start.elapsed().as_secs_f64();
+                                if elapsed_ticks < minimum_ticks
+                                    || host_pended != expected_irqs
+                                    || (guest_seconds - wall_seconds).abs() > 0.1
+                                {
+                                    return Err(format!(
+                                        "Timer delivery validation failed: elapsed_ticks={elapsed_ticks}, minimum_ticks={minimum_ticks}, host_pended={host_pended}"
+                                    ));
+                                }
                             }
                             println!(
                                 "PASS: IRQs={}, foreground={}, MMIO reads={reads}, guest seconds={:.6}, host ms={}, activity_nonzero={activity_nonzero}, first/last ELR={:#x}/{:#x}, batched={batched}",
@@ -983,6 +1063,32 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             };
             if !permitted_read {
                 return Err(format!("Unexpected guest read {gpa:#x}, register {reg}"));
+            }
+            if counter_probe {
+                let v = get(p.0, &[X0 + 22, 0x58011, 0x5800e, X0 + 23])?;
+                let guest = v[0].low;
+                let host = v[1].low;
+                let gap = guest.abs_diff(host);
+                max_counter_gap = max_counter_gap.max(gap);
+                let discontinuity =
+                    previous_counter.is_some_and(|prev| guest < prev || guest - prev > 1_920_000);
+                let second = v[3].low;
+                let pair_invalid = second < guest
+                    || second.abs_diff(guest) > 1_920_000
+                    || second.abs_diff(host) > 1_920_000;
+                if discontinuity || gap > 1_920_000 || pair_invalid || v[2].low & 1 != 0 {
+                    counter_anomalies += 1;
+                    if counter_anomalies <= 8 {
+                        eprintln!(
+                            "Counter anomaly: read={reads}, guest={guest}, second={second}, host={host}, previous={previous_counter:?}, ctl={:#x}, cancellations={cancellations}",
+                            v[2].low
+                        );
+                    }
+                }
+                if reads < 3 {
+                    println!("Counter sample: read={reads}, guest={guest}, host={host}, gap={gap}");
+                }
+                previous_counter = Some(guest);
             }
             if matches!(
                 refresh,
