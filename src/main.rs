@@ -386,6 +386,9 @@ fn run() -> Result<(), String> {
             );
             probe()
         }
+        Some("native-dual-clock") if args.len() == 2 => {
+            native_probe::dual_clock::run(args[1].to_str().ok_or("Invalid dual-clock mode")?)
+        }
         Some("native-probe") if args.len() == 1 => {
             native_probe::run(false, false, false, false, "")
         }

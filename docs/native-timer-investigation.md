@@ -131,6 +131,30 @@ The separate `--bracket-default`, `--bracket-entry` and `--bracket-calibrate` pr
 
 On this host all 12 trials (four per mode) returned **zero** for both guest-visible physical counter samples at both endpoints, while virtual time advanced. The diagnostic rejects a reference that does not advance. These failures mean the guest physical counter was unusable as a reference on this configuration, not that host physical time stopped or that all 12 runs had virtual clock regressions. This test does not program the physical timer or modify Windows ACPI tables.
 
+### Two-vCPU clock ordering
+
+`native-dual-clock` creates a disposable WHP partition with two VPs, one RX code page and one RW mailbox page. Both VPs stop at startup markers before any counter reads. After initialization, two host threads run the guest concurrently. The VPs take 250,000 turns each, publishing a timestamp followed by a release store of the next turn number. The peer waits with an acquire load, reads that timestamp and executes DSB/ISB before sampling CNTVCT. Each VP counts strict regressions against both its own previous sample and its peer's published sample. Equal timestamps are allowed. The first zero sentinel isn't a handoff. There are 499,999 ordered handoffs and no foreground MMIO during that loop. The host checks both processor IDs, final turn numbers, last handoff, clock rates and elapsed times. The workload is bounded by a six-second cancellation watchdog and a 13-second outer process timeout in the runner.
+
+Initializing VP0 alone is **not** a partition-wide clock change. The `--primary-only` negative control had 250,000 peer reversals on VP1 in a single trial, despite zero local reversals on either VP. Do not remove the one-vCPU restriction on the experimental QEMU build.
+
+First interleaved comparison (seed 3481, 16 fresh partitions per mode; paused after 47 records for host RAM, resumed at the next scheduled trial):
+
+| Mode | Counter initialization | Runs with local reversal | Runs with peer reversal |
+|---|---|---:|---:|
+| `--default` | No writes | 2 | 2 |
+| `--entry` | Separate host sample just before each VP's first run | 0 | 16 |
+| `--common` | Same value to both before either runs | 4 | 4 |
+| `--frozen` | Same value to both with partition time suspended after both markers | 0 | 0 |
+| `--calibrate` | Separate midpoint calibration after both markers | 0 | 1 |
+
+The apparent 0/16 result did not hold up. With seed 118, `frozen` failed 2/32 and `calibrate` failed 4/32. With seed 370, `frozen` failed 4/32 and `shared-calibrate` failed 3/32. Shared calibration repeats the frozen write with a common correction derived from VP0's measured midpoint (at most four passes). **All three shared-calibration failures were invisible to local-only checks.** The largest observed peer reversal in that arm was 14 ticks (~0.73 µs at 19.2 MHz), compared with 878 ticks in its frozen control. This is neither a guaranteed bound nor proof of improvement across hosts. No production path adjusts time, and no Windows SMP, idle wakeup or interrupt behavior is tested by this probe.
+
+```powershell
+python tools/compare_dual_clocks.py --morph target/timer-lab/release/morph.exe --rounds 32 --seed 370 --modes frozen shared-calibrate --out target/timer-lab/dual-local.jsonl
+```
+
+The runner requires a new output path, uses windowless child processes, stops before the next trial below 1200 MiB available RAM and exits nonzero if any trial fails. Do not run it alongside other guests. The original interleaved batch checked for guest time outrunning host time; the subsequent batches also rejected a guest lag exceeding 100 ms. All reported failures involved actual timestamp reversals.
+
 ### Upstream context
 
 [Linux KVM commit 0bc9a9e](https://github.com/torvalds/linux/commit/0bc9a9e85fcf4ffb69846b961273fde4eb0d03ab) reports a virtual timer interrupt storm with nonzero `CNTVOFF_EL2` on Qualcomm X1E under VHE. KVM forces the hardware offset to zero, trapping and emulating guest timer/counter accesses with FEAT_ECV. That is **not** what MORPH does. The [public WHP register interface](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/WinHvPlatformDefs.h) exposes `CntvctEl0`, not direct `CNTVOFF_EL2` control. Setting the guest counter near the host's cannot guarantee zero offset, and the Linux report does not identify the internal cause of the Windows behavior.

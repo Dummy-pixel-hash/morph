@@ -1,5 +1,5 @@
 //! Host observations for the synthetic counter-only guest. No VM boot path uses this.
-use super::{Handle, X0, get, host_counter, set};
+use super::{Handle, X0, get, get_vp, host_counter, set_vp};
 
 const CNTVCT: u32 = 0x58011;
 
@@ -124,9 +124,9 @@ fn host_frequency() -> Result<u64, String> {
 
 // Estimate the guest-to-host offset after the VP has started, not before
 // WHP starts partition time. The two host samples bound the register read.
-pub(super) fn offset(p: Handle) -> Result<(i128, i128), String> {
+pub(super) fn offset(p: Handle, vp: u32) -> Result<(i128, i128), String> {
     let lo = host_counter()?;
-    let guest = get(p, &[CNTVCT])?[0].low;
+    let guest = get_vp(p, vp, &[CNTVCT])?[0].low;
     let hi = host_counter()?;
     if hi < lo {
         return Err("Host counter regressed during WHP read".into());
@@ -174,21 +174,23 @@ fn validate_bracket(
     Ok(())
 }
 
-pub(super) fn initialize(p: Handle) -> Result<(), String> {
-    set(p, &[CNTVCT], &[host_counter()?])
+pub(super) fn initialize(p: Handle, vp: u32) -> Result<(), String> {
+    set_vp(p, vp, &[CNTVCT], &[host_counter()?])
 }
 
 // Disposable single-VP experiment only, after startup UART exits but before
 // the first guest clock read. Never adjust time in the measured workload.
-pub(super) fn calibrate(p: Handle) -> Result<(), String> {
+pub(super) fn calibrate(p: Handle, vp: u32) -> Result<(), String> {
     let mut correction = 0i64;
     for attempt in 1..=4 {
         let requested = host_counter()?
             .checked_add_signed(correction)
             .ok_or("Counter overflow")?;
-        set(p, &[CNTVCT], &[requested])?;
-        let (lo, hi) = offset(p)?;
-        println!("Calibration {attempt}: adjustment={correction} low_ticks={lo} high_ticks={hi}");
+        set_vp(p, vp, &[CNTVCT], &[requested])?;
+        let (lo, hi) = offset(p, vp)?;
+        println!(
+            "Calibration {attempt}: vp={vp} adjustment={correction} low_ticks={lo} high_ticks={hi}"
+        );
         // A bracket spanning zero may still be hundreds of ticks wide.
         // The midpoint is a heuristic, not a direct measurement of CNTVOFF.
         let midpoint = (lo + hi) / 2;

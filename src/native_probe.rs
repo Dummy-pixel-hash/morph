@@ -1,6 +1,7 @@
 //! Isolated diagnostic for ARM64 WHP execution and synthetic MMIO.
 //! Only executes internally generated instructions, never external guest code.
 mod clocks;
+pub(super) mod dual_clock;
 use super::{
     GicParameters, Partition, WHvCreatePartition, WHvCreateVirtualProcessor,
     WHvSetPartitionProperty, WHvSetupPartition, check,
@@ -173,22 +174,28 @@ impl Drop for Memory {
     }
 }
 fn set(p: Handle, names: &[u32], values: &[u64]) -> Result<(), String> {
+    set_vp(p, 0, names, values)
+}
+fn set_vp(p: Handle, vp: u32, names: &[u32], values: &[u64]) -> Result<(), String> {
     assert_eq!(names.len(), values.len());
     let v: Vec<Value> = values.iter().map(|&low| Value { low, high: 0 }).collect();
     check(
         unsafe {
-            WHvSetVirtualProcessorRegisters(p, 0, names.as_ptr(), names.len() as u32, v.as_ptr())
+            WHvSetVirtualProcessorRegisters(p, vp, names.as_ptr(), names.len() as u32, v.as_ptr())
         },
         "set VP registers",
     )
 }
 fn get(p: Handle, names: &[u32]) -> Result<Vec<Value>, String> {
+    get_vp(p, 0, names)
+}
+fn get_vp(p: Handle, vp: u32, names: &[u32]) -> Result<Vec<Value>, String> {
     let mut v = vec![Value::default(); names.len()];
     check(
         unsafe {
             WHvGetVirtualProcessorRegisters(
                 p,
-                0,
+                vp,
                 names.as_ptr(),
                 names.len() as u32,
                 v.as_mut_ptr(),
@@ -960,7 +967,7 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
             };
             let status = if let Some(trace) = &mut trace {
                 if exit_index == 0 && at_entry {
-                    clocks::initialize(p.0)?;
+                    clocks::initialize(p.0, 0)?;
                 }
                 // The unchanged payload has no foreground exits between W and PASS.
                 trace.run(serial == b"A\nG\nW\n", run_vp)?
@@ -1100,10 +1107,10 @@ pub fn run(batched: bool, irq: bool, mmu: bool, kick: bool, refresh: &str) -> Re
                         }
                         serial.push(value as u8);
                         if calibrate && serial == b"A\nG\nW\n" {
-                            clocks::calibrate(p.0)?;
+                            clocks::calibrate(p.0, 0)?;
                         }
                         if clock_probe && (serial == b"A\nG\nW\n" || serial == b"A\nG\nW\nP") {
-                            let (lo, hi) = clocks::offset(p.0)?;
+                            let (lo, hi) = clocks::offset(p.0, 0)?;
                             let phase = if value == b'P' as u64 {
                                 "after"
                             } else {

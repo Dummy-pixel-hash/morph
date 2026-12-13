@@ -1,0 +1,60 @@
+"""Validate two-VP diagnostics without starting a guest."""
+import pathlib
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import compare_dual_clocks as dual
+
+
+VPS = '''VP0: turns=250000 hz=19200000 local=0 peer=0 max_local_ticks=0 max_peer_ticks=0 guest_s=0.650000
+VP1: turns=250000 hz=19200000 local=0 peer=0 max_local_ticks=0 max_peer_ticks=0 guest_s=0.650010
+'''
+PASS = 'PASS: mode=--frozen ordered_handoffs=499999 wall_ms=651\n'
+FAIL = 'morph: Dual-clock ordering or duration failure\n'
+
+
+class DualClockTests(unittest.TestCase):
+    def test_peer_only_failure(self):
+        failed = VPS.replace('peer=0', 'peer=2', 1).replace('max_peer_ticks=0', 'max_peer_ticks=13', 1)
+        row = dual.parse('frozen', failed + FAIL, 1)
+        self.assertTrue(row['failed'])
+        self.assertEqual(row['vps'][0]['max_peer_ticks'], 13)
+        with self.assertRaises(ValueError):
+            dual.parse('frozen', failed + PASS, 0)
+
+    def test_reject_invalid_workloads(self):
+        self.assertFalse(dual.parse('frozen', VPS + PASS, 0)['failed'])
+        for text, code in [(VPS, 0), (VPS + VPS + PASS, 0), (VPS + 'watchdog expired', 1),
+                           (VPS.replace('VP1', 'VP0') + PASS, 0),
+                           (VPS.replace('19200000', '10000000', 1) + PASS, 0),
+                           (VPS.replace('250000', '100') + PASS, 0),
+                           (VPS + PASS.replace('frozen', 'entry'), 0)]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                dual.parse('frozen', text, code)
+
+    def test_low_ram_stops_before_spawn_and_otherwise_no_window(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
+                patch.object(dual, 'available_mib', side_effect=[1199, 2000]), \
+                patch.object(subprocess, 'run') as run:
+            run.return_value = subprocess.CompletedProcess([], 0, VPS + PASS, '')
+            for name in ['low', 'ok']:
+                args = ['test', '--morph', __file__, '--rounds', '1', '--modes', 'frozen',
+                        '--out', str(pathlib.Path(temp) / name)]
+                with patch('sys.argv', args):
+                    if name == 'low':
+                        with self.assertRaises(SystemExit):
+                            dual.main()
+                        run.assert_not_called()
+                    else:
+                        dual.main()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs['creationflags'], 0x08000000)
+            self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertGreater(run.call_args.kwargs['timeout'], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

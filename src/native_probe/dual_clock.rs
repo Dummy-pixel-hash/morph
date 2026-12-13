@@ -1,0 +1,404 @@
+//! Two synthetic VPs exchange timestamps through a private shared mailbox.
+//! No firmware, storage, networking or changes to the QEMU boot path.
+use super::{
+    ACTIVITY, BASE, ExitContext, GicParameters, Handle, Instant, MMIO, Memory, PC, PSTATE,
+    Partition, VirtualAlloc, WHvCancelRunVirtualProcessor, WHvCreatePartition,
+    WHvCreateVirtualProcessor, WHvMapGpaRange, WHvRunVirtualProcessor, WHvSetPartitionProperty,
+    WHvSetupPartition, X0, check, clocks, get_vp, mpsc, ptr, set_vp, word,
+};
+use std::{thread, time::Duration};
+
+const PAGE: u64 = 4096;
+const ROUNDS: u64 = 250_000;
+const CNTVCT: u32 = 0x58011;
+const MPIDR: u32 = 0x40001;
+const SCTLR: u32 = 0x40002;
+const MARKER: u32 = 0xb9000062; // str w2, [x3]
+
+// Each VP owns alternate turns. Release the next turn only after publishing
+// the timestamp. Acquire the peer's turn before reading its timestamp. A zero
+// timestamp on the initial turn is a sentinel, not an observation from VP1.
+const CODE: &[u32] = &[
+    MARKER,     // both VPs stop here before the first timestamp
+    0xd53be006, // mrs x6, cntfrq_el0
+    0xd53800a7, // mrs x7, mpidr_el1
+    0xd5033fdf, // isb
+    0xd53be048, // mrs x8, cntvct_el0
+    0xaa0803f2, // mov x18, x8 (start)
+    0xc8dffc0e, // 6: ldar x14, [x0] (turn)
+    0xeb0401df, // cmp x14, x4
+    0x54ffffc1, // b.ne 6
+    0xf940040f, // ldr x15, [x0,#8] (peer timestamp)
+    0xd5033f9f, // dsb sy
+    0xd5033fdf, // isb
+    0xd53be050, // mrs x16, cntvct_el0
+    0xeb08021f, // cmp x16, x8 (previous local timestamp)
+    0x540000a2, // b.hs 19
+    0x91000529, // add x9, x9, #1 (local reversals)
+    0xcb100111, // sub x17, x8, x16
+    0xeb0c023f, // cmp x17, x12
+    0x9a8c822c, // csel x12, x17, x12, hi (max local reversal)
+    0xeb0f021f, // 19: cmp x16, x15
+    0x540000a2, // b.hs 25
+    0x9100054a, // add x10, x10, #1 (peer reversals)
+    0xcb1001f1, // sub x17, x15, x16
+    0xeb0b023f, // cmp x17, x11
+    0x9a8b822b, // csel x11, x17, x11, hi (max peer reversal)
+    0xaa1003e8, // 25: mov x8, x16
+    0xf9000410, // str x16, [x0,#8]
+    0x9100048e, // add x14, x4, #1
+    0xc89ffc0e, // stlr x14, [x0]
+    0x91000884, // add x4, x4, #2
+    0x910005ad, // add x13, x13, #1
+    0xf10004a5, // subs x5, x5, #1
+    0x54fffcc1, // b.ne 6
+    MARKER,     // completion, not resumed
+];
+
+fn page() -> Result<Memory, String> {
+    let memory = Memory(unsafe { VirtualAlloc(ptr::null_mut(), PAGE as usize, 0x3000, 4) });
+    if memory.0.is_null() {
+        return Err("Dual-clock memory allocation failed".into());
+    }
+    Ok(memory)
+}
+
+fn marker(p: Handle, vp: u32, expected_pc: u64) -> Result<(), String> {
+    let mut exit = ExitContext([0; 272]);
+    check(
+        unsafe { WHvRunVirtualProcessor(p, vp, (&mut exit as *mut ExitContext).cast(), 272) },
+        "run dual-clock VP",
+    )?;
+    let b = &exit.0;
+    let reason = u32::from_le_bytes(b[..4].try_into().unwrap());
+    let pc = word(b, 24);
+    let esr = word(b, 72);
+    if reason != 0x80000000
+        || pc != expected_pc
+        || word(b, 64) != MMIO
+        || (esr >> 26) & 63 != 0x24
+        || esr & (1 << 24) == 0
+        || (esr >> 22) & 3 != 2
+        || esr & 64 == 0
+        || (esr >> 16) & 31 != 2
+    {
+        return Err(format!(
+            "VP{vp}: unexpected exit reason={reason:#x} pc={pc:#x} esr={esr:#x}"
+        ));
+    }
+    Ok(())
+}
+
+fn measurement(p: Handle, mode: &str) -> Result<(), String> {
+    if mode == "--common" {
+        // Before the first run, partition time normally has not started yet.
+        common_origin(p, 0)?;
+    }
+    // The primary-only negative control tests whether a VP0 write also
+    // initializes VP1. Entry mode samples the host separately per VP.
+    for vp in 0..2 {
+        if mode == "--entry" || (mode == "--primary-only" && vp == 0) {
+            clocks::initialize(p, vp)?;
+        }
+        marker(p, vp, BASE)?;
+        set_vp(p, vp, &[PC], &[BASE + 4])?;
+    }
+    if matches!(mode, "--frozen" | "--shared-calibrate") {
+        // Both VPs are stopped before any guest clock access. Never rewrite
+        // clocks in the workload or correct timestamps already observed.
+        let attempts = if mode == "--frozen" { 1 } else { 4 };
+        let mut correction = 0;
+        for attempt in 1..=attempts {
+            check(
+                unsafe { super::WHvSuspendPartitionTime(p) },
+                "freeze dual-clock partition",
+            )?;
+            let write = common_origin(p, correction);
+            check(
+                unsafe { super::WHvResumePartitionTime(p) },
+                "resume dual-clock partition",
+            )?;
+            write?;
+            if attempt == attempts {
+                break;
+            }
+            let (lo, hi) = clocks::offset(p, 0)?;
+            let midpoint = (lo + hi) / 2;
+            if midpoint.abs() <= 8 {
+                break;
+            }
+            let next = i128::from(correction) + midpoint;
+            if !(-19_200..=19_200).contains(&next) {
+                return Err("Shared calibration outside diagnostic bounds".into());
+            }
+            correction = next as i64;
+        }
+    }
+    for vp in 0..2 {
+        match mode {
+            "--stopped" => clocks::initialize(p, vp)?,
+            "--calibrate" => clocks::calibrate(p, vp)?,
+            _ => {}
+        }
+    }
+    let (lo, hi) = clocks::offset(p, 0)?;
+    let before = get_vp(p, 0, &[CNTVCT])?[0].low;
+    let secondary = get_vp(p, 1, &[CNTVCT])?[0].low;
+    let after = get_vp(p, 0, &[CNTVCT])?[0].low;
+    println!(
+        "Stopped clocks: primary_offset=[{lo},{hi}] secondary_minus_primary=[{},{}]",
+        i128::from(secondary) - i128::from(after),
+        i128::from(secondary) - i128::from(before)
+    );
+    let finish = BASE + 4 * (CODE.len() as u64 - 1);
+    let handle = p as usize;
+    let start = Instant::now();
+    // Keep both VPs running concurrently; only the watchdog may cancel them.
+    let (a, b) = thread::scope(|scope| {
+        let other = scope.spawn(move || marker(handle as Handle, 1, finish));
+        let first = marker(p, 0, finish);
+        (first, other.join())
+    });
+    let wall = start.elapsed();
+    a?;
+    b.map_err(|_| "VP1 worker panicked")??;
+    let mut last = None;
+    let mut frequency = None;
+    let mut failed = false;
+    for vp in 0..2 {
+        let regs: Vec<_> = (4..=18).map(|n| X0 + n).collect();
+        let v = get_vp(p, vp, &regs)?;
+        let x = |n: usize| v[n - 4].low;
+        let id = u64::from(vp);
+        if x(4) != ROUNDS * 2 + id
+            || x(5) != 0
+            || x(6) == 0
+            || x(7) & 0xff != id
+            || x(13) != ROUNDS
+            || x(14) != ROUNDS * 2 + id - 1
+            || x(15) == 0
+            || x(16) != x(8)
+            || last.is_some_and(|stamp| x(15) != stamp)
+            || frequency.is_some_and(|hz| x(6) != hz)
+            || x(9) > ROUNDS
+            || x(10) > ROUNDS
+            || (x(9) == 0) != (x(12) == 0)
+            || (x(10) == 0) != (x(11) == 0)
+        {
+            return Err(format!(
+                "VP{vp} failed mailbox, identity or completion validation"
+            ));
+        }
+        last = Some(x(16));
+        frequency = Some(x(6));
+        let elapsed = (i128::from(x(16)) - i128::from(x(18))) as f64 / x(6) as f64;
+        println!(
+            "VP{vp}: turns={} hz={} local={} peer={} max_local_ticks={} max_peer_ticks={} guest_s={elapsed:.6}",
+            x(13),
+            x(6),
+            x(9),
+            x(10),
+            x(12),
+            x(11)
+        );
+        failed |= !ordered(x(9), x(10), elapsed, wall);
+    }
+    if failed {
+        return Err("Dual-clock ordering or duration failure".into());
+    }
+    println!(
+        "PASS: mode={mode} ordered_handoffs={} wall_ms={}",
+        2 * ROUNDS - 1,
+        wall.as_millis()
+    );
+    Ok(())
+}
+
+fn ordered(local: u64, peer: u64, seconds: f64, wall: Duration) -> bool {
+    // The VPs may start at slightly different times, but neither should lose
+    // a substantial part of the shared workload or outrun wall time.
+    local == 0 && peer == 0 && seconds > 0.0 && (seconds - wall.as_secs_f64()).abs() <= 0.1
+}
+
+fn common_origin(p: Handle, correction: i64) -> Result<(), String> {
+    let origin = super::host_counter()?
+        .checked_add_signed(correction)
+        .ok_or("Counter overflow")?;
+    for vp in 0..2 {
+        set_vp(p, vp, &[CNTVCT], &[origin])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run(mode: &str) -> Result<(), String> {
+    if !matches!(
+        mode,
+        "--default"
+            | "--primary-only"
+            | "--entry"
+            | "--stopped"
+            | "--calibrate"
+            | "--common"
+            | "--frozen"
+            | "--shared-calibrate"
+    ) {
+        return Err("Expected --default, --primary-only, --entry, --stopped, --calibrate, --common, --frozen or --shared-calibrate".into());
+    }
+    let code = page()?;
+    let data = page()?;
+    // Drop the partition before either mapped allocation, including on error.
+    let mut p = Partition(ptr::null_mut());
+    check(
+        unsafe { WHvCreatePartition(&mut p.0) },
+        "create dual-clock partition",
+    )?;
+    let cpus = 2u32;
+    let gic = GicParameters {
+        mode: 1,
+        reserved: 0,
+        distributor: 0x08000000,
+        its_translator: 0x08080000,
+        reserved2: 0,
+        lpi_bits: 0,
+        timer_ppi: 27,
+        pmu_ppi: 23,
+        reserved3: [0; 6],
+    };
+    check(
+        unsafe { WHvSetPartitionProperty(p.0, 0x1fff, (&cpus as *const u32).cast(), 4) },
+        "set two processors",
+    )?;
+    check(
+        unsafe { WHvSetPartitionProperty(p.0, 0x1012, (&gic as *const GicParameters).cast(), 64) },
+        "set GICv3",
+    )?;
+    check(
+        unsafe { WHvSetupPartition(p.0) },
+        "set up dual-clock partition",
+    )?;
+    assert!(std::mem::size_of_val(CODE) <= PAGE as usize);
+    unsafe {
+        ptr::copy_nonoverlapping(CODE.as_ptr(), code.0.cast::<u32>(), CODE.len());
+    }
+    check(
+        unsafe { WHvMapGpaRange(p.0, code.0, BASE, PAGE, 5) },
+        "map RX guest code",
+    )?;
+    check(
+        unsafe { WHvMapGpaRange(p.0, data.0, BASE + PAGE, PAGE, 3) },
+        "map RW mailbox",
+    )?;
+    for vp in 0..2 {
+        check(
+            unsafe { WHvCreateVirtualProcessor(p.0, vp, 0) },
+            "create dual-clock VP",
+        )?;
+        let id = u64::from(vp);
+        let sctlr = get_vp(p.0, vp, &[SCTLR])?[0].low;
+        set_vp(
+            p.0,
+            vp,
+            &[
+                PC,
+                PSTATE,
+                SCTLR,
+                MPIDR,
+                ACTIVITY,
+                0x63000,
+                0x5800e,
+                X0,
+                X0 + 2,
+                X0 + 3,
+                X0 + 4,
+                X0 + 5,
+                X0 + 9,
+                X0 + 10,
+                X0 + 11,
+                X0 + 12,
+                X0 + 13,
+            ],
+            &[
+                BASE,
+                0x3c5,
+                sctlr & !1,
+                0x80000000 | id,
+                0,
+                0x080a0000 + id * 0x20000,
+                0,
+                BASE + PAGE,
+                0x4d,
+                MMIO,
+                id,
+                ROUNDS,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )?;
+    }
+    let handle = p.0 as usize;
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let watchdog = scope.spawn(move || {
+            if rx.recv_timeout(Duration::from_secs(6)).is_ok() {
+                return false;
+            }
+            // Retry cancellation if a VP was between its setup and workload run.
+            loop {
+                for vp in 0..2 {
+                    unsafe {
+                        WHvCancelRunVirtualProcessor(handle as Handle, vp, 0);
+                    }
+                }
+                if !matches!(
+                    rx.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return true;
+                }
+            }
+        });
+        let result = measurement(p.0, mode);
+        let _ = tx.send(());
+        if watchdog
+            .join()
+            .map_err(|_| "Dual-clock watchdog panicked")?
+        {
+            return Err(format!("Dual-clock deadline exceeded: {result:?}"));
+        }
+        result
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_peer_only_reversal_and_bad_elapsed_time() {
+        let wall = Duration::from_millis(680);
+        assert!(ordered(0, 0, 0.679, wall));
+        assert!(!ordered(0, 1, 0.679, wall));
+        assert!(!ordered(1, 0, 0.679, wall));
+        assert!(!ordered(0, 0, 0.1, wall));
+        assert!(!ordered(0, 0, 1.0, wall));
+        assert!(!ordered(0, 0, -1.0, wall));
+    }
+
+    #[test]
+    fn guest_branch_targets_and_handshake() {
+        assert_eq!(CODE.len(), 34);
+        assert_eq!(CODE[0], MARKER);
+        assert_eq!(CODE[33], MARKER);
+        assert_eq!(CODE[6], 0xc8dffc0e); // acquire turn
+        assert_eq!(CODE[28], 0xc89ffc0e); // publish turn
+        for (pc, target, cond) in [(8, 6, 1), (14, 19, 2), (20, 25, 2), (32, 6, 1)] {
+            let op = CODE[pc];
+            assert_eq!(op & 0xff00001f, 0x54000000 | cond);
+            let relative = ((op << 8) as i32) >> 13;
+            assert_eq!(pc as i32 + relative, target);
+        }
+    }
+}
