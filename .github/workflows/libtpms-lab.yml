@@ -58,6 +58,10 @@ jobs:
           grep -Fx '#ifdef _POSIX_' "$compiler"
           sed -i '/^#ifdef _POSIX_$/c\#if defined(_WIN32)\n#include <winsock2.h>\n#elif defined(_POSIX_)' "$compiler"
           grep -A 4 -F '#if defined(_WIN32)' "$compiler"
+          simulator=src/tpm2/TPMCmd/Simulator/src/simulator_sysheaders.h
+          grep -Fx '#elif defined(__unix__) || defined(__APPLE__)' "$simulator"
+          sed -i '/^#elif defined(__unix__) || defined(__APPLE__)$/i #elif defined(_WIN32)\n#  include <winsock2.h>\n#  include <windows.h>' "$simulator"
+          grep -A 3 -F '#elif defined(_WIN32)' "$simulator"
           python3 ../tools/patch_libtpms_regex.py .
           make -j4
           test -f src/.libs/libtpms.a
