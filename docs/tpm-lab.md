@@ -1,0 +1,23 @@
+# Native ARM64 software TPM investigation
+
+The pinned QEMU build disables TPM emulation on Windows in `meson.build`. Its existing emulator backend requires Unix socket descriptor passing, so enabling its build flag alone is insufficient. The host's physical TPM must never be attached to a guest.
+
+The Microsoft/TCG TPM 2.0 reference implementation is a candidate for a native software core. Its simulator uses a TCP protocol, and its CMake build is experimental. The repository describes it as reference/test code, not a production security boundary.
+
+## First gate: native core compilation
+
+`.github/workflows/tpm-lab.yml` pins upstream revision `ee21db0a941decd3cac67925ea3310873af60ab3` and builds only the static TPM core with the CLANGARM64 toolchain and native OpenSSL headers. It checks the target architecture. No simulator, network listener, host TPM, guest state or binary distribution is involved. ARM64 and the chosen compiler combination are experimental; the workflow may uncover upstream portability issues.
+
+## Required subsequent gates
+
+1. Build and test a private process wrapper for the real reference core and its platform interface. Use OS-provided entropy, reliable clock and bounded persistent state; do not substitute mock TPM responses for a guest's TPM.
+2. Design an explicit, bounded local IPC channel using inherited handles or access-controlled local pipes. Authenticate ownership, validate framing, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
+3. Integrate the Windows-compatible backend with QEMU's TPM frontend and ARM64 ACPI/device model. Test real TPM startup, capabilities, PCR extend/read, NV state and reboot persistence.
+4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.
+5. Independently verify signed UEFI boot, key enrollment, measured boot and Windows guest TPM recognition. Secure Boot and measured boot are separate checks. No installation requirement bypass is part of this plan.
+
+Upstream sources:
+- https://github.com/microsoft/ms-tpm-20-ref/tree/ee21db0a941decd3cac67925ea3310873af60ab3
+- https://github.com/microsoft/ms-tpm-20-ref/blob/ee21db0a941decd3cac67925ea3310873af60ab3/docs/BuildSystems/Build.CMake.md
+- https://github.com/qemu/qemu/blob/20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746/meson.build
+- https://github.com/qemu/qemu/blob/20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746/backends/tpm/tpm_emulator.c

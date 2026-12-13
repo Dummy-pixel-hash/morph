@@ -1,0 +1,51 @@
+name: Experimental native ARM64 TPM core lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-build:
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: CLANGARM64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-cmake
+            mingw-w64-clang-aarch64-ninja
+            mingw-w64-clang-aarch64-openssl
+      - name: Retrieve pinned reference implementation
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          git init tpm-reference
+          git -C tpm-reference fetch --depth 1 https://github.com/microsoft/ms-tpm-20-ref.git ee21db0a941decd3cac67925ea3310873af60ab3
+          git -C tpm-reference checkout --detach FETCH_HEAD
+          test "$(git -C tpm-reference rev-parse HEAD)" = ee21db0a941decd3cac67925ea3310873af60ab3
+      - name: Compile native TPM core only
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          # The upstream CMake path says x64 for any 64-bit target. Populate
+          # that path with native ARM64 OpenSSL headers, not x64 binaries.
+          mkdir -p tpm-reference/TPMCmd/OsslInclude/x64
+          cp -r /clangarm64/include/openssl tpm-reference/TPMCmd/OsslInclude/x64/
+          clang -dumpmachine | grep -E '^aarch64.*windows'
+          cmake -S tpm-reference/TPMCmd -B tpm-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang \
+            -DTpm_BuildOption_LibOnly=ON
+          cmake --build tpm-build --parallel 4
+          find tpm-build -name '*CoreLib*.a' -print
+          lib=$(find tpm-build -name '*CoreLib*.a' -print -quit)
+          test -n "$lib"
+          llvm-objdump -f "$lib" > core-architecture.txt
+          grep -iE 'aarch64|arm64' core-architecture.txt
+      # Compile feasibility only: no simulator server, guest, physical TPM,
+      # secret state, binary distribution or security claim in this job.
