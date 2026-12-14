@@ -94,7 +94,7 @@ On Snapdragon X, the [pinned dual-gate QEMU build](native-timer-investigation.md
 
 For this query add `--boot-security secureboot` to the pinned dual-gate long-boot harness with paired flash and local reference frames. A separate `--boot-security tpm` requests a read-only TPM tool query; a missing utility is not evidence of a missing device. Review the captured console: neither flag automatically establishes security status.
 
-After exit, `python tools/inspect_boot_keys.py <path-to-experimental-vars.fd>` reported no active `PK`, `KEK`, `db` or `dbx` in the expected namespaces. The pristine template was also empty. This inspector reads only the pinned authenticated store layout and reports payload lengths, not key contents. It does not verify trust, revocation freshness or enforcement. Next: enroll appropriate trust material in **new private guest flash only**, verify the signed boot path and test rejection of an unsigned test image. Neither host firmware settings nor host TPM state are used.
+After exit, `python tools/inspect_boot_keys.py <path-to-experimental-vars.fd>` reported no active `PK`, `KEK`, `db` or `dbx` in the expected namespaces. The pristine template was also empty. This inspector reads only the pinned authenticated store layout and reports payload lengths, not key contents. It does not verify trust, revocation freshness or enforcement. See the [subsequent enrollment and EFI enforcement tests](secure-boot-lab.md) with new private guest flash. Neither host firmware settings nor host TPM state are used.
 
 ## Repeated NVMe boot acceptance
 
