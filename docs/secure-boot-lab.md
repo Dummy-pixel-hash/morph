@@ -31,6 +31,19 @@ Optional `--signed-efi <local-efi> <sha256>` tests a separate, independently pin
 
 Read-only inspection of the local ISO's El Torito FAT12 `EFI/BOOT/BOOTAA64.EFI` certificate table found the exact 2011 PCA certificate in `dbx`. The separate accepted ARM64 boot manager contained the exact 2023 CA certificate in `db`. These are certificate fingerprints, not an independent validation of all signatures. Neither the ISO nor application binaries are part of this repository.
 
+## Optical ISO patcher
+
+For general use, get [Windows 11 ARM64](https://www.microsoft.com/software-download/windows11arm64) and follow [Microsoft's full conversion procedure](https://support.microsoft.com/help/5053484) ([Microsoft script](https://github.com/microsoft/secureboot_objects/blob/81b51ff1a4bcbba9f61464df6c2d9413b86f687d/scripts/windows/Make2023BootableMedia.ps1)). Use trusted Microsoft media and verify its published hash first.
+
+MORPH's narrower Windows-only experiment tests the **optical EFI boot path**. It recognizes one exact 2011-signed ARM64 El Torito FAT image and one exact same-size 2023-signed `efisys_EX.bin` from `%SystemRoot%\Boot\DVD_EX\EFI\en-US`. Both are SHA-256 pinned. It does not service the WIM, replace extracted USB boot files, update fonts, or establish that later boot stages are compatible. If either pin differs, use Microsoft's method; do not relax the checks.
+
+```powershell
+python tools/patch_arm64_iso.py C:\Media\Windows11.iso          # inspect only
+python tools/patch_arm64_iso.py C:\Media\Windows11.iso --create # new Windows11.morph-2023.iso
+```
+
+No admin rights or mounts are needed. The tool streams a sibling copy, verifies its SHA-256 and boot-image digest and refuses overwrite. Keep space for one extra ISO plus an 8 GiB reserve. A local copy passed read-back verification; this is not a Windows boot test. Keep all images private.
+
 ## Next gate
 
 Use current Windows ARM64 media with a Windows UEFI CA 2023 boot path or prepare a **separate** updated ISO via [Microsoft KB5053484](https://support.microsoft.com/help/5053484). Validate it against this policy before a full WHPX WinPE run. Do not remove revocations, disable Secure Boot, or change host firmware to make older media pass. The TPM backend and operating system installation are separate gates.
