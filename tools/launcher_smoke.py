@@ -157,6 +157,11 @@ def winpe_acceptance(args, execute, start):
         execute("send-key", {"keys": [{"type": "qcode", "data": k} for k in keys],
                              "hold-time": 100})
 
+    security = getattr(args, 'boot_security', None)
+    security_command = {
+        'secureboot': r'reg query hklm\system\currentcontrolset\control\secureboot\state /v uefisecurebootenabled',
+        'tpm': 'tpmtool getdeviceinformation',
+    }.get(security)
     proof = getattr(args, 'nvme_proof', None)
     proof_command = {'create': r'if exist c:\morph.id copy c:\morph.id c:\proof.txt',
                      'read': r'type c:\proof.txt'}.get(proof)
@@ -166,6 +171,7 @@ def winpe_acceptance(args, execute, start):
     def type_command(command):
         # Fixed diagnostic commands only, no caller-provided text.
         if command not in ('ver', 'diskpart', 'list disk', 'set number') and not (
+                (security_command and command == security_command and phase == 'version') or
                 (proof_command and command == proof_command and phase == 'version') or
                 (proof == 'create' and command == flush_command and phase == 'nvme-copy')):
             raise ValueError('Unexpected guest diagnostic')
@@ -173,7 +179,7 @@ def winpe_acceptance(args, execute, start):
             if char == ':':
                 send('shift', 'semicolon')
             else:
-                send({' ': 'spc', '.': 'dot', '\\': 'backslash'}.get(char, char))
+                send({' ': 'spc', '.': 'dot', '\\': 'backslash', '/': 'slash'}.get(char, char))
             time.sleep(0.18)
         send("ret")
 
@@ -225,7 +231,11 @@ def winpe_acceptance(args, execute, start):
                 matched_s[phase] = round(elapsed, 3)
                 version_frame = frame
                 print(f"{elapsed:.1f}s: version reference matched", flush=True)
-                if proof_command:
+                if security_command:
+                    type_command(security_command)
+                    phase, phase_start = 'security-result', time.monotonic()
+                    next_capture = phase_start + 10
+                elif proof_command:
                     type_command(proof_command)
                     phase = 'nvme-copy' if proof == 'create' else 'nvme-result'
                     phase_start = time.monotonic()
@@ -242,6 +252,11 @@ def winpe_acceptance(args, execute, start):
                 else:
                     return {"version_frame": str(frame), "version_reference_matched": True,
                             "matched_s": matched_s}
+            elif phase == 'security-result' and now - phase_start >= 10:
+                print('Captured WinPE security query; operator review required', flush=True)
+                return {'version_frame': str(version_frame), 'version_reference_matched': True,
+                        'security_query': security, 'security_frame': str(frame),
+                        'guest_output_verified': False, 'matched_s': matched_s}
             elif phase == 'nvme-copy' and now - phase_start >= 5:
                 # QMP quit cannot flush filesystem metadata cached inside WinPE.
                 type_command(flush_command)
@@ -335,6 +350,9 @@ def run(args):
         raise ValueError("Forced termination and timed firmware/WinPE boots are separate tests")
     if args.firmware_seconds and (long_boot or not 5 <= args.firmware_seconds <= 60 or not args.capture_dir):
         raise ValueError("Firmware capture requires 5–60 seconds, a new capture directory and no long boot")
+    if args.boot_security and not (args.dual_gate and args.experimental_vars_template
+                                   and not args.nvme_proof and not args.diskpart):
+        raise ValueError('Security query requires paired flash and a standalone gated dual boot')
     if args.nvme_proof:
         import nvme_fixture
         fixture_id = nvme_fixture.prepare(args)
@@ -535,10 +553,12 @@ if __name__ == "__main__":
     parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument('--boot-security', choices=('secureboot', 'tpm'),
+                        help='Capture a fixed read-only WinPE security query for manual review')
     parser.add_argument('--nvme-proof', choices=('create', 'read'),
                         help='Create new disposable FAT16 VM for a fixed guest copy, or read its proof after cold boot')
     parser.add_argument('--dual-gate', action='store_true',
-                        help='Require two-VP preflight; capture WinPE processor count unless testing NVMe')
+                        help='Require two-VP preflight; default diagnostic captures WinPE processor count')
     parser.add_argument('--host-origin', choices=('on', 'off'),
                         help='Experimental single-vCPU WHPX cold boot only; checks QEMU initialization marker')
     parser.add_argument("--trace-io", action="store_true",

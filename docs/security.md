@@ -25,7 +25,7 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 | Network | Off by default; explicit restricted virtual networking | Off in current launcher |
 | USB | Virtual keyboard and tablet; opt-in physical-device access later | Guest keyboard response observed; physical passthrough unverified |
 | Audio | Optional virtual output device | Not implemented |
-| TPM and Secure Boot | Per-VM TPM state and validated signed boot chain | Unsupported by current QEMU package or unverified |
+| TPM and Secure Boot | Per-VM TPM state and validated signed boot chain | [Encrypted state tested separately](tpm-lab.md#encrypted-state-across-parent-processes); QEMU lacks a TPM backend and [guest Secure Boot was off](sp804-experiment.md#guest-secure-boot-baseline) |
 | GPU and NPU | Capability-dependent mediated access | No validated passthrough implementation |
 
 Do not expose raw host disks, arbitrary host directories, microphones, cameras or physical USB devices by default. Virtual devices are not equivalent to unrestricted physical hardware passthrough.

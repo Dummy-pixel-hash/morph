@@ -168,7 +168,12 @@ class WinpeTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.run_commands(True, mode)
 
-    def run_commands(self, dual, proof=None):
+    def test_security_queries_after_version_require_review(self):
+        for query in ('secureboot', 'tpm'):
+            with self.subTest(query=query):
+                self.run_commands(True, security=query)
+
+    def run_commands(self, dual, proof=None, security=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             vm = root / "vm"
@@ -184,7 +189,7 @@ class WinpeTests(unittest.TestCase):
             args = types.SimpleNamespace(vm=vm, capture_dir=captures, boot_seconds=100,
                 setup_reference=references["setup"], prompt_reference=references["prompt"],
                 version_reference=references["version"], diskpart=not dual, dual_gate=dual,
-                allow_reviewed_frames=True, nvme_proof=proof)
+                allow_reviewed_frames=True, nvme_proof=proof, boot_security=security)
             import hashlib, json
             approved = hashlib.sha256(b'diskpart').hexdigest()
             (captures / 'approved-frames.json').write_text(json.dumps({'diskpart-start': [approved]}))
@@ -212,6 +217,10 @@ class WinpeTests(unittest.TestCase):
                             command = "".join(typed)
                             typed.clear()
                             commands.append(command)
+                            if security and command != 'ver':
+                                self.assertEqual(screen[0], 'version')
+                                screen[0] = 'security-output'
+                                return
                             if proof and command != 'ver':
                                 self.assertEqual(screen[0], 'version' if len(commands) == 2 else 'copy')
                                 screen[0] = 'copy' if proof == 'create' and len(commands) == 2 else 'nvme-result'
@@ -223,12 +232,20 @@ class WinpeTests(unittest.TestCase):
                     elif keys == ['shift', 'semicolon']:
                         typed.append(':')
                     else:
-                        typed.append({'spc': ' ', 'dot': '.', 'backslash': '\\'}.get(keys[0], keys[0]))
+                        typed.append({'spc': ' ', 'dot': '.', 'backslash': '\\', 'slash': '/'}.get(keys[0], keys[0]))
 
             with patch("launcher_smoke.time.monotonic", side_effect=lambda: clock[0]), \
                  patch("launcher_smoke.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = winpe_acceptance(args, execute, 0)
+            if security:
+                expected = (r'reg query hklm\system\currentcontrolset\control\secureboot\state /v uefisecurebootenabled'
+                            if security == 'secureboot' else 'tpmtool getdeviceinformation')
+                self.assertEqual(commands, ['ver', expected])
+                self.assertFalse(result['guest_output_verified'])
+                self.assertEqual(result['security_query'], security)
+                self.assertEqual(pathlib.Path(result['security_frame']).read_bytes(), b'security-output')
+                return
             if proof:
                 expected = (r'if exist c:\morph.id copy c:\morph.id c:\proof.txt' if proof == 'create'
                             else r'type c:\proof.txt')

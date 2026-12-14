@@ -34,9 +34,17 @@ The test parent holds the state in memory only. Limits: 4096 bytes per command/r
 
 The native worker recovered an acknowledged NV value from the parent after forced worker termination without Shutdown or final export. A denied second write returned no TPM reply and restoring the last accepted checkpoint recovered the original value. Both TPM `Time` and `Clock` advanced across a 500 ms parent-thread delay. This tests neither host suspend/resume nor clock drift over long intervals. Checkpoints still live only in the test parent's RAM: parent failure, disk exhaustion, power failure, durable commits and rollback protection are not covered.
 
+### Encrypted state across parent processes
+
+[Actions run 49284782514](https://github.com/Dummy-pixel-hash/morph/actions/runs/49284782514) at `1755e64` passed the preceding suite and an independent Windows ARM64 persistence test. In this separate lab, `tools/tpm_state_lab.py` protects permanent state with current-user DPAPI plus a domain tag and a VM UUID supplied by the parent. The UUID is a binding, not a secret. A new VM gets an exclusive `0700` directory under native Windows Python 3.13+. Every changed checkpoint is encrypted, written to a fresh file, flushed and moved into place in the same directory with `MOVEFILE_WRITE_THROUGH` before the parent acknowledges the worker. Existing state is never silently replaced with a fresh TPM on failed load.
+
+`tools/verify_tpm_state.py` restored a real TPM NV value in two new parent/worker pairs without relying on Shutdown or a final export. An injected `fsync` failure retained the prior encrypted file and withheld the reply. Wrong UUID, missing, oversized, truncated and modified state were rejected. Run `py -3.14 tools/verify_tpm_state.py` on Windows for just the disposable store tests. The CI-only worker argument adds the real NV tests. No production VM state, guest integration or physical TPM is involved.
+
+Limitations: single trusted writer, no rollback prevention, no host power-cut test, and no protection against hostile code running as the same user. Python may retain plaintext in memory. A real integration must use the VM lock, secure the VM identity and parent directories, and plan for Windows profile loss or migration. The test parent does not expose storage controls to QEMU.
+
 ## Required subsequent gates
 
-1. Verify entropy failure handling and durable recovery across parent/host failures. Do not substitute mock TPM responses for a guest's TPM.
+1. Verify entropy failure handling and durable recovery across host failures. Do not substitute mock TPM responses for a guest's TPM.
 2. Restrict and authenticate local IPC ownership, separate state management from guest commands, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
 3. Integrate the Windows-compatible backend with QEMU's TPM frontend and ARM64 ACPI/device model. Test real TPM startup, capabilities, PCR extend/read, NV state and reboot persistence.
 4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.

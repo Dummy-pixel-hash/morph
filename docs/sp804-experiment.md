@@ -86,6 +86,16 @@ The full profiling records covered approximately 706 s for CPU 0 and 708 s for C
 
 The separate security-capable firmware pair reached BDS in a fresh managed VM with 1024 MiB and one vCPU; QMP confirmed the isolated storage inventory, and clean shutdown passed. The ISO confirmation timed out intentionally in this short no-input test. The new firmware identity file recorded the code and template hashes. Attempting to launch the same VM with the non-secure firmware pair was rejected, and the private variable image remained byte-identical. This is a compatibility and state-isolation test, not evidence of Secure Boot enforcement or a functional TPM.
 
+## Guest Secure Boot baseline
+
+The security-capable artifact from [run 49072788418](https://github.com/Dummy-pixel-hash/morph/actions/runs/49072788418) was checked against its GitHub ZIP SHA-256 `6cecdaef64889bd8f54ccb3be5c547fbebd3b35aef714a5c59881a5ed9ddfd76`. Code SHA-256: `4b9ca1fdae1c803dc205ac4c0319488b4bc652aa66c1db2be9f943755998c0d2`. Pristine variable image SHA-256: `b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f`.
+
+On Snapdragon X, the [pinned dual-gate QEMU build](native-timer-investigation.md#experimental-qemu-dual-vp-clock-gate) with this pair, two WHPX VPs and 2048 MiB admitted on attempt 28. A fresh private variable image, read-only installer, no guest disk and no network were used. Setup matched at 76.9 s, prompt at 83.8 s, version at 88.4 s. At 114.7 s visual review showed WinPE `10.0.26100.9457` reporting **`UEFISecureBootEnabled REG_DWORD 0x0`**. The guest ran with Secure Boot **off**, despite firmware support being compiled in. Minimum sampled available host RAM was 2774 MiB. QMP quit succeeded.
+
+For this query add `--boot-security secureboot` to the pinned dual-gate long-boot harness with paired flash and local reference frames. A separate `--boot-security tpm` requests a read-only TPM tool query; a missing utility is not evidence of a missing device. Review the captured console: neither flag automatically establishes security status.
+
+After exit, `python tools/inspect_boot_keys.py <path-to-experimental-vars.fd>` reported no active `PK`, `KEK`, `db` or `dbx` in the expected namespaces. The pristine template was also empty. This inspector reads only the pinned authenticated store layout and reports payload lengths, not key contents. It does not verify trust, revocation freshness or enforcement. Next: enroll appropriate trust material in **new private guest flash only**, verify the signed boot path and test rejection of an unsigned test image. Neither host firmware settings nor host TPM state are used.
+
 ## Repeated NVMe boot acceptance
 
 A subsequent fresh managed VM with the same profiled QEMU, persistent non-secure firmware, 256 MiB private NVMe disk, two vCPUs and 2048 MiB RAM did not reach Setup within its 900-second acceptance window. Visual inspection showed the TianoCore logo, Windows loading animation from approximately 634 seconds, and a black framebuffer from the 846-second sample through the final 891.5-second sample. No guest diagnostic commands were sent. This is a bounded unsuccessful acceptance run, not proof of a permanent hang.
