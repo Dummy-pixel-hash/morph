@@ -104,5 +104,15 @@ jobs:
           llvm-objdump -f morph-tpm-lab.exe | grep -iE 'aarch64|arm64'
           python3 ../tools/verify_tpm_worker.py ./morph-tpm-lab.exe
           python3 ../tools/verify_tpm_checkpoint.py ./morph-tpm-lab.exe
+          echo "MORPH_LAB_DLL_DIR=$(cygpath -w "$MINGW_PREFIX/bin")" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+          architecture: arm64
+      - name: Check encrypted TPM state across independent Windows parent processes
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:MORPH_LAB_DLL_DIR;$env:PATH"
+          & "$env:pythonLocation\python.exe" tools/verify_tpm_state.py libtpms/morph-tpm-lab.exe
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.

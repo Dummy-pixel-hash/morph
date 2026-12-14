@@ -49,13 +49,18 @@ def worker(exe, folder, saved=None):
             timer.join()
 
 
-def execute(child, request, saved, must_commit=False):
+def execute(child, request, saved, must_commit=False, *, commit=None):
     send(child, b'C', request)
     state = receive(child, b'S', MAX_STATE)
     if must_commit:
         require(state and state != saved, 'Missing changed permanent state')
-    # Only an in-memory handoff. This is not a durable disk commit.
     if state:
+        if commit is not None:
+            try:
+                commit(state)
+            except (OSError, ValueError):
+                send(child, b'N')
+                raise
         saved = state
     send(child, b'A')
     return response(receive(child, b'C', MAX_PACKET), request), saved
