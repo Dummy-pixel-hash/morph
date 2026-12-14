@@ -49,6 +49,8 @@ CI run 49072788418 produces separate 64 MiB code and variable images in `edk2-sp
 
 ## Optional private NVMe disk (experimental)
 
+A separate [bounded QCOW2 lab](docs/disk-ceiling.md) tests virtual capacity, hard write limits and offline growth without booting Windows. It is not enabled in `boot-test`.
+
 ```powershell
 .\target\release\morph.exe disk-create nvme-test 256
 .\target\release\morph.exe boot-test C:\path\to\qemu.exe C:\path\to\Windows-arm64.iso "$env:LOCALAPPDATA\MORPH\vms\nvme-test" --headless --experimental-firmware C:\path\to\QEMU_EFI.fd --private-disk --memory-mib 1024 --cpus 1
