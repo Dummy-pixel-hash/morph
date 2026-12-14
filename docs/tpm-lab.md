@@ -28,9 +28,15 @@ The test parent holds the state in memory only. Limits: 4096 bytes per command/r
 
 [Actions run 49151421266](https://github.com/Dummy-pixel-hash/morph/actions/runs/49151421266) at `d4de810` repeated these checks and verified the TPM 2.0 family property, nondecreasing `Clock`, incremented `resetCount` and zero `restartCount` across orderly cold starts. `TPMLIB_ValidateState` rejected a truncated and an all-zero permanent blob before startup. This does not authenticate state, prevent rollback or prove clock accuracy.
 
+### Checkpoint before reply
+
+[Actions run 49219429253](https://github.com/Dummy-pixel-hash/morph/actions/runs/49219429253) at `1447e4d` passed all ten upstream tests, the cold-start suite and `tools/verify_tpm_checkpoint.py`. In `--checkpoint-lab` mode each command produces a private state frame (empty if unchanged) before the TPM response. Only the trusted parent may acknowledge the frame. A negative or missing acknowledgement stops the worker without sending the command response. Never expose state or acknowledgement frames to guest software.
+
+The native worker recovered an acknowledged NV value from the parent after forced worker termination without Shutdown or final export. A denied second write returned no TPM reply and restoring the last accepted checkpoint recovered the original value. Both TPM `Time` and `Clock` advanced across a 500 ms parent-thread delay. This tests neither host suspend/resume nor clock drift over long intervals. Checkpoints still live only in the test parent's RAM: parent failure, disk exhaustion, power failure, durable commits and rollback protection are not covered.
+
 ## Required subsequent gates
 
-1. Verify elapsed TPM time, entropy failure handling and crash recovery. Do not substitute mock TPM responses for a guest's TPM.
+1. Verify entropy failure handling and durable recovery across parent/host failures. Do not substitute mock TPM responses for a guest's TPM.
 2. Restrict and authenticate local IPC ownership, separate state management from guest commands, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
 3. Integrate the Windows-compatible backend with QEMU's TPM frontend and ARM64 ACPI/device model. Test real TPM startup, capabilities, PCR extend/read, NV state and reboot persistence.
 4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.
