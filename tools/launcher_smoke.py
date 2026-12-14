@@ -1,4 +1,4 @@
-"""Bounded MORPH launcher/QMP hardware acceptance; never writes guest disk data."""
+"""Bounded launcher/QMP acceptance. Only --nvme-proof create requests a guest file write."""
 import argparse
 import ctypes
 import hashlib
@@ -157,12 +157,23 @@ def winpe_acceptance(args, execute, start):
         execute("send-key", {"keys": [{"type": "qcode", "data": k} for k in keys],
                              "hold-time": 100})
 
+    proof = getattr(args, 'nvme_proof', None)
+    proof_command = {'create': r'if exist c:\morph.id copy c:\morph.id c:\proof.txt',
+                     'read': r'type c:\proof.txt'}.get(proof)
+
+    flush_command = r'if exist c:\proof.txt fsutil volume dismount c:'
+
     def type_command(command):
         # Fixed diagnostic commands only, no caller-provided text.
-        if command not in ('ver', 'diskpart', 'list disk', 'set number'):
+        if command not in ('ver', 'diskpart', 'list disk', 'set number') and not (
+                (proof_command and command == proof_command and phase == 'version') or
+                (proof == 'create' and command == flush_command and phase == 'nvme-copy')):
             raise ValueError('Unexpected guest diagnostic')
         for char in command:
-            send("spc" if char == " " else char)
+            if char == ':':
+                send('shift', 'semicolon')
+            else:
+                send({' ': 'spc', '.': 'dot', '\\': 'backslash'}.get(char, char))
             time.sleep(0.18)
         send("ret")
 
@@ -214,7 +225,12 @@ def winpe_acceptance(args, execute, start):
                 matched_s[phase] = round(elapsed, 3)
                 version_frame = frame
                 print(f"{elapsed:.1f}s: version reference matched", flush=True)
-                if getattr(args, 'dual_gate', False):
+                if proof_command:
+                    type_command(proof_command)
+                    phase = 'nvme-copy' if proof == 'create' else 'nvme-result'
+                    phase_start = time.monotonic()
+                    next_capture = phase_start + 5
+                elif getattr(args, 'dual_gate', False):
                     # cmd.exe prints variables starting with NUMBER; no assignment.
                     type_command('set number')
                     phase, phase_start = 'processor-result', time.monotonic()
@@ -226,6 +242,19 @@ def winpe_acceptance(args, execute, start):
                 else:
                     return {"version_frame": str(frame), "version_reference_matched": True,
                             "matched_s": matched_s}
+            elif phase == 'nvme-copy' and now - phase_start >= 5:
+                # QMP quit cannot flush filesystem metadata cached inside WinPE.
+                type_command(flush_command)
+                phase, phase_start = 'nvme-result', time.monotonic()
+                next_capture = phase_start + 30
+            elif phase == 'nvme-result' and now - phase_start >= 5:
+                stats = block_progress(execute('query-blockstats'))['private-disk']
+                if (stats['failed_wr_operations'] or stats['failed_rd_operations'] or
+                        (proof == 'create' and not stats['wr_bytes'])):
+                    raise RuntimeError('NVMe proof failed I/O checks')
+                return {'version_frame': str(version_frame), 'version_reference_matched': True,
+                        'proof_frame': str(frame), 'guest_output_verified': False,
+                        'nvme_proof': proof, 'private_disk_stats': stats, 'matched_s': matched_s}
             elif phase == 'processor-result' and now - phase_start >= 5:
                 print('Captured guest processor count for visual inspection', flush=True)
                 return {'version_frame': str(version_frame), 'version_reference_matched': True,
@@ -306,6 +335,9 @@ def run(args):
         raise ValueError("Forced termination and timed firmware/WinPE boots are separate tests")
     if args.firmware_seconds and (long_boot or not 5 <= args.firmware_seconds <= 60 or not args.capture_dir):
         raise ValueError("Firmware capture requires 5–60 seconds, a new capture directory and no long boot")
+    if args.nvme_proof:
+        import nvme_fixture
+        fixture_id = nvme_fixture.prepare(args)
     command = [
         str(args.morph), "boot-test", str(args.qemu), str(args.iso),
         str(args.vm), "--headless", "--experimental-firmware",
@@ -419,6 +451,9 @@ def run(args):
             if (disk["drv"] != "raw" or disk["ro"] or disk.get("backing_file")
                     or disk["image"]["virtual-size"] != (args.vm / "disk.raw").stat().st_size):
                 raise RuntimeError(f"Unexpected private disk configuration: {disk}")
+            if args.nvme_proof and (disk['image']['virtual-size'] != nvme_fixture.SIZE or
+                    local_path_key(disk['file']) != local_path_key(args.vm / 'disk.raw')):
+                raise RuntimeError('NVMe lab image is not the requested fixture')
             if args.verify_lock:
                 result = subprocess.run([str(args.morph), "disk-create", args.vm.name, "256"],
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
@@ -465,6 +500,10 @@ def run(args):
             if args.host_origin is not None:
                 check_origin_marker(args.host_origin, (args.capture_dir / 'launcher-stderr.log').read_bytes())
                 result['host_origin'] = args.host_origin
+            if args.nvme_proof:
+                if nvme_fixture.check_fixture(args.vm, True) != fixture_id:
+                    raise RuntimeError('NVMe fixture identity changed')
+                result['offline_proof_verified'] = True
             (args.capture_dir / 'acceptance.json').write_text(json.dumps(result, indent=2))
             print(json.dumps(result, indent=2), flush=True)
         print("PASS: hardware inventory, read-only installer, clean QMP shutdown.", flush=True)
@@ -496,8 +535,10 @@ if __name__ == "__main__":
     parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
+    parser.add_argument('--nvme-proof', choices=('create', 'read'),
+                        help='Create new disposable FAT16 VM for a fixed guest copy, or read its proof after cold boot')
     parser.add_argument('--dual-gate', action='store_true',
-                        help='Two-vCPU lab build only; require preflight and capture WinPE processor count')
+                        help='Require two-VP preflight; capture WinPE processor count unless testing NVMe')
     parser.add_argument('--host-origin', choices=('on', 'off'),
                         help='Experimental single-vCPU WHPX cold boot only; checks QEMU initialization marker')
     parser.add_argument("--trace-io", action="store_true",

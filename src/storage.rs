@@ -411,7 +411,21 @@ pub fn initialize_flash(dir: &Path, destination: &Path, template: &Path) -> Resu
     result
 }
 
+mod fixture;
+
 pub fn create(name: &str, mib: u64) -> Result<(), String> {
+    create_raw(name, mib, false)
+}
+
+/// Lab only: the fixture must never target an existing VM or user disk.
+pub fn create_fixture(name: &str) -> Result<(), String> {
+    if !name.starts_with("nvme-lab-") {
+        return Err("Fixture requires a new nvme-lab- VM name".into());
+    }
+    create_raw(name, 256, true)
+}
+
+fn create_raw(name: &str, mib: u64, fixture: bool) -> Result<(), String> {
     let bytes = size_bytes(mib)?;
     if !valid_name(name) {
         return Err(
@@ -421,7 +435,11 @@ pub fn create(name: &str, mib: u64) -> Result<(), String> {
     let root = root(true)?;
     check_space(&root, bytes)?;
     let dir = root.join(name);
-    mkdir_plain(&dir)?;
+    if fixture {
+        fs::create_dir(&dir).map_err(|e| format!("Fixture requires a new VM directory: {e}"))?;
+    } else {
+        mkdir_plain(&dir)?;
+    }
     let _lock = VmLock::acquire(&dir)?;
     let path = dir.join(DISK_NAME);
     let mut file = fs::OpenOptions::new()
@@ -434,12 +452,18 @@ pub fn create(name: &str, mib: u64) -> Result<(), String> {
     let result = (|| {
         check_file(&file, true)?;
         // Explicit allocation, not a sparse file or a backing chain. No host data copied.
-        let zero = vec![0u8; MIB as usize];
+        let mut chunk = vec![0u8; MIB as usize];
         for i in 0..mib {
             if i % 64 == 0 {
                 check_space(&dir, (mib - i) * MIB)?;
             }
-            file.write_all(&zero).map_err(|e| e.to_string())?;
+            if fixture && i < 2 {
+                fixture::seed(&mut chunk, i);
+            }
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            if fixture && i < 2 {
+                chunk.fill(0);
+            }
         }
         file.sync_all().map_err(|e| e.to_string())?;
         check_file(&file, true)?;

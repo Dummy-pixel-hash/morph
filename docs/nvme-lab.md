@@ -1,0 +1,19 @@
+# Disposable NVMe write and cold-read test
+
+This checks a small private raw disk. It is not an installation profile or a host disk utility. WinPE boots from the read-only installer on both passes. Keep `-no-reboot`, the [pinned dual-VP lab configuration](native-timer-investigation.md#experimental-qemu-dual-vp-clock-gate), no network, and the paired SP804 pflash images. Run one bounded guest at a time. Check available RAM and disk space first.
+
+## Procedure
+
+1. Use `tools/launcher_smoke.py` with the normal pinned dual-gate boot arguments, local reference frames, `--cpus 2 --memory-mib 2048 --boot-seconds 210 --private-disk --verify-lock --trace-io --nvme-proof create`. Supply an **absent** `%LOCALAPPDATA%\MORPH\vms\nvme-lab-<id>` directory as `--vm` and an unused local capture directory. Use lowercase ASCII letters, digits and hyphens for the ID. Do not precreate the disk. Do not combine with DiskPart.
+2. The launcher invokes `morph disk-fixture` to create a new directory and 256 MiB fully allocated raw file. Its non-active MBR partition contains a fixed 255 MiB FAT16 volume with one marker, `MORPH.ID`. No host mount, physical disk or host format command is used. `disk-create` still makes a blank disk. A failed launch may leave a disposable fixture; use a new name for each create attempt.
+3. The controller verifies the QMP media and NVMe inventory, expected path, lock and gate. After matching Setup, prompt and version frames, it asks guest cmd.exe to copy the existing `C:\MORPH.ID` to `C:\PROOF.TXT`. A second fixed command requests `fsutil volume dismount c:` only if the proof exists, allowing WinPE to flush filesystem metadata before QMP quit. Review the actual copy and dismount frames. If the disk is not C:, do not assume a successful write.
+4. After launcher exit, the offline reader checks the same file identity, fixed layout, both FATs, distinct allocated clusters, lengths and exact marker bytes. It never mounts the image. This is a fixture-specific check, not a filesystem consistency checker. A `PASS` does not certify guest console output.
+5. For a second cold boot use the same VM path, a **new** capture directory and `--nvme-proof read`. The controller verifies the existing proof before launch and after shutdown. It sends `type C:\PROOF.TXT`, not another copy. Confirm `MORPH NVME PRIVATE WRITE TEST 01` appears as output in the new guest frame. Keep VM state, captures, ISO and logs local.
+
+## Observations
+
+One create attempt rejected before firmware because preflight found no narrow clock interval. A subsequent attempt admitted on calibration 64. WinPE reported one file copied. After a 12-second wait and QMP quit, two successful writes totaling 1024 bytes and marker data in a new cluster were **not** enough: neither FAT allocated the cluster and the root directory lacked the new entry. The offline validator correctly rejected it. This motivated the guest dismount step. QMP quit is not a guest OS shutdown.
+
+With the dismount step and a longer wait, a fresh write pass admitted on attempt 26. Setup matched at 76.7 s and `ver` at 88.2 s. Visual review showed one file copied and a return to the prompt after dismount. Eight writes totaling 7680 bytes were recorded, with no reported I/O errors. After clean QMP exit the offline check found both the original and the independent proof file.
+
+A separate launcher process cold-booted WinPE on the same private disk and variable flash. Preflight admitted on attempt 26, Setup matched at 46.0 s and `ver` at 57.4 s. At 65.6 s visual review showed `type c:\proof.txt` returning `MORPH NVME PRIVATE WRITE TEST 01`. The read pass recorded 13 reads totaling 169984 bytes, no writes and no I/O errors. Offline checks passed before and after; no VM or controller remained. This demonstrates one guest file surviving a clean process restart, not crash safety, a bootable installed disk or in-place WHPX reset.

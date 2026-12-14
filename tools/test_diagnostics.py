@@ -163,7 +163,12 @@ class WinpeTests(unittest.TestCase):
     def test_count_only_after_version_and_requires_visual_review(self):
         self.run_commands(True)
 
-    def run_commands(self, dual):
+    def test_nvme_proof_commands_only_after_version(self):
+        for mode in ('create', 'read'):
+            with self.subTest(mode=mode):
+                self.run_commands(True, mode)
+
+    def run_commands(self, dual, proof=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             vm = root / "vm"
@@ -179,7 +184,7 @@ class WinpeTests(unittest.TestCase):
             args = types.SimpleNamespace(vm=vm, capture_dir=captures, boot_seconds=100,
                 setup_reference=references["setup"], prompt_reference=references["prompt"],
                 version_reference=references["version"], diskpart=not dual, dual_gate=dual,
-                allow_reviewed_frames=True)
+                allow_reviewed_frames=True, nvme_proof=proof)
             import hashlib, json
             approved = hashlib.sha256(b'diskpart').hexdigest()
             (captures / 'approved-frames.json').write_text(json.dumps({'diskpart-start': [approved]}))
@@ -188,7 +193,10 @@ class WinpeTests(unittest.TestCase):
             typed = []
             commands = []
 
-            def execute(name, params):
+            def execute(name, params=None):
+                if name == 'query-blockstats':
+                    return [{'device': 'private-disk', 'stats': {'failed_wr_operations': 0,
+                            'failed_rd_operations': 0, 'wr_bytes': 512 if proof == 'create' else 0}}]
                 if name == "screendump":
                     pathlib.Path(params["filename"]).write_bytes(screen[0].encode())
                 elif name == "send-key":
@@ -204,17 +212,31 @@ class WinpeTests(unittest.TestCase):
                             command = "".join(typed)
                             typed.clear()
                             commands.append(command)
+                            if proof and command != 'ver':
+                                self.assertEqual(screen[0], 'version' if len(commands) == 2 else 'copy')
+                                screen[0] = 'copy' if proof == 'create' and len(commands) == 2 else 'nvme-result'
+                                return
                             if command == 'set number':
                                 self.assertEqual(screen[0], 'version')
                             screen[0] = {"ver": "version", "diskpart": "diskpart", 'set number': 'count',
                                          "list disk": "diskpart-result"}[command]
+                    elif keys == ['shift', 'semicolon']:
+                        typed.append(':')
                     else:
-                        typed.append(" " if keys[0] == "spc" else keys[0])
+                        typed.append({'spc': ' ', 'dot': '.', 'backslash': '\\'}.get(keys[0], keys[0]))
 
             with patch("launcher_smoke.time.monotonic", side_effect=lambda: clock[0]), \
                  patch("launcher_smoke.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = winpe_acceptance(args, execute, 0)
+            if proof:
+                expected = (r'if exist c:\morph.id copy c:\morph.id c:\proof.txt' if proof == 'create'
+                            else r'type c:\proof.txt')
+                flush = [r'if exist c:\proof.txt fsutil volume dismount c:'] if proof == 'create' else []
+                self.assertEqual(commands, ['ver', expected, *flush])
+                self.assertFalse(result['guest_output_verified'])
+                self.assertEqual(pathlib.Path(result['proof_frame']).read_bytes(), b'nvme-result')
+                return
             if dual:
                 self.assertEqual(commands, ['ver', 'set number'])
                 self.assertFalse(result['processor_count_verified'])

@@ -487,6 +487,9 @@ fn run() -> Result<(), String> {
             native_probe::run(true, false, false, false, "")
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
+        Some("disk-fixture") if args.len() == 2 => {
+            storage::create_fixture(args[1].to_str().ok_or("Invalid lab VM name")?)
+        }
         Some("disk-create") if args.len() == 3 => {
             let name = args[1].to_str().ok_or("Invalid VM name")?;
             let size = args[2]

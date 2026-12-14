@@ -20,7 +20,7 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 | --- | --- | --- |
 | CPU | Native ARM64 through WHPX | Bare-metal execution and interactive WinPE evidence; full installation unverified |
 | RAM | Dedicated guest memory with allocation bounds | Basic guest access verified |
-| Storage | Private virtual NVMe disk | Fixed-size raw image, live QMP inventory and [WinPE disk recognition](native-timer-investigation.md#windows-cold-boot-comparison) verified; guest write persistence and installation unverified |
+| Storage | Private virtual NVMe disk | Fixed-size raw image, live QMP inventory and [WinPE file persistence across a cold boot](nvme-lab.md) verified on a disposable 256 MiB disk; crash safety and installation unverified |
 | Graphics | Linear virtual framebuffer | TCG and experimental WHPX installer framebuffer observed |
 | Network | Off by default; explicit restricted virtual networking | Off in current launcher |
 | USB | Virtual keyboard and tablet; opt-in physical-device access later | Guest keyboard response observed; physical passthrough unverified |
