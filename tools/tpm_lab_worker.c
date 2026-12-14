@@ -21,6 +21,7 @@
 static unsigned char permanent[STATE_LIMIT];
 static uint32_t used;
 static int state_error;
+static int dirty;
 
 static uint32_t be32(const unsigned char *p)
 {
@@ -66,6 +67,7 @@ static TPM_RESULT store_state(const unsigned char *data, uint32_t len,
     }
     memcpy(permanent, data, len);
     used = len;
+    dirty = 1;
     return TPM_SUCCESS;
 }
 
@@ -82,7 +84,21 @@ static int valid_packet(const unsigned char *p, uint32_t n)
            (p[1] == 1 || p[1] == 2) && be32(p + 2) == n;
 }
 
-static int commands(void)
+/* In checkpoint mode only the trusted parent sees S frames. It must save
+ * changed permanent state and acknowledge it before forwarding a C reply.
+ * A missing/negative acknowledgement terminates this worker. */
+static int checkpoint(void)
+{
+    unsigned char ack[5];
+    if (!send_frame('S', permanent, dirty ? used : 0) ||
+        fread(ack, 1, sizeof(ack), stdin) != sizeof(ack) ||
+        ack[0] != 'A' || be32(ack + 1) != 0)
+        return 0;
+    dirty = 0;
+    return 1;
+}
+
+static int commands(int checkpoints)
 {
     unsigned char h[5], cmd[PACKET_LIMIT];
     unsigned char *resp = NULL, *snapshot = NULL;
@@ -105,7 +121,7 @@ static int commands(void)
             break;
         if (TPMLIB_Process(&resp, &size, &capacity, cmd, n) || state_error ||
             !resp || size > capacity || !valid_packet(resp, size) ||
-            !send_frame('C', resp, size))
+            (checkpoints && !checkpoint()) || !send_frame('C', resp, size))
             break;
     }
     if (snapshot) TPM_Free(snapshot);
@@ -121,7 +137,8 @@ int main(int argc, char **argv)
         .tpm_nvram_loaddata = load_state,
         .tpm_nvram_storedata = store_state,
     };
-    if (argc != 2 || strcmp(argv[1], "--private-lab") ||
+    int checkpoints = argc == 2 && !strcmp(argv[1], "--checkpoint-lab");
+    if (argc != 2 || (!checkpoints && strcmp(argv[1], "--private-lab")) ||
         _isatty(_fileno(stdin)) || _isatty(_fileno(stdout)) ||
         _setmode(_fileno(stdin), _O_BINARY) == -1 ||
         _setmode(_fileno(stdout), _O_BINARY) == -1 ||
@@ -140,7 +157,7 @@ int main(int argc, char **argv)
     int rc = 3;
     if (!state_error && (!!TPMLIB_WasManufactured() == (h[0] == 'F')) &&
         send_frame(h[0], NULL, 0))
-        rc = commands();
+        rc = commands(checkpoints);
     TPMLIB_Terminate();
     return rc;
 }

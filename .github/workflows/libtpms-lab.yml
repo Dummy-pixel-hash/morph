@@ -103,5 +103,6 @@ jobs:
             src/.libs/libtpms.a -lcrypto -lpcre2-posix -lpcre2-8 -lws2_32 -lwinpthread -o morph-tpm-lab.exe
           llvm-objdump -f morph-tpm-lab.exe | grep -iE 'aarch64|arm64'
           python3 ../tools/verify_tpm_worker.py ./morph-tpm-lab.exe
+          python3 ../tools/verify_tpm_checkpoint.py ./morph-tpm-lab.exe
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
