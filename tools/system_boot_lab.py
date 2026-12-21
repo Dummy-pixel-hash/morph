@@ -120,6 +120,11 @@ def tpm_transport_failed(log):
         return b'MORPH TPM relay failed' in f.read()
 
 
+def check_input_budget(index, *, installer):
+    # Operator stops are always allowed, including at the installer limit.
+    require(not installer or index <= 24, 'Reached installer input limit')
+
+
 def validate_action(value, digest, width, height):
     if not isinstance(value, dict) or value.get('hash') != digest:
         return False
@@ -371,6 +376,7 @@ def run_qmp(a, process, expected_start):
                 reason = 'operator-stop'
                 break
             else:
+                check_input_budget(action_index - 1, installer=bool(a.iso))
                 record = a.capture_dir/f'input-{action_index-1:04}.png'
                 require(not record.exists(), 'An input capture already exists')
                 shutil.copyfile(a.capture_dir/'latest.png',record)
@@ -379,9 +385,17 @@ def run_qmp(a, process, expected_start):
                 else:
                     send_pointer(execute, value, width, height)
                 print(f'accepted reviewed input {action_index-1:04}',flush=True)
-            require(action_index <= 25, 'Reached input limit')
             shown = None
-        time.sleep(1)
+        if a.iso or low_memory:
+            time.sleep(1)
+        elif shown is None:
+            time.sleep(.15)
+        else:
+            # Wake on a new action, then capture a fresh frame for validation.
+            for _ in range(20):
+                if control.exists():
+                    break
+                time.sleep(.05)
     if process.poll() is None:
         # Pause before disconnecting on a bounded stop; no host process is
         # terminated unless the enclosing launcher cannot close its own job.

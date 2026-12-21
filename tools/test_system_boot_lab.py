@@ -111,6 +111,13 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.validate_blocks(disks + [optical], args)
 
+    def test_disk_navigation_has_no_installer_action_cap(self):
+        for index in (24, 25, 26, 10000):
+            lab.check_input_budget(index, installer=False)
+        lab.check_input_budget(24, installer=True)
+        with self.assertRaisesRegex(RuntimeError, 'installer input limit'):
+            lab.check_input_budget(25, installer=True)
+
     def test_reviewed_scroll_is_bounded_and_never_clicks(self):
         click = dict(hash='current', x=799, y=0)
         for extra, button, count in (({}, 'left', 1), ({'wheel': 12}, 'wheel-down', 12),
