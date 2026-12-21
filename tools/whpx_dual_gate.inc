@@ -166,29 +166,69 @@ resume:
 
 static bool morph_gate(WHV_PARTITION_HANDLE p, uint64_t *box)
 {
-    ULONGLONG until = GetTickCount64() + 6000;
+    ULONGLONG start = GetTickCount64(), until = start + 6000, end;
     int64_t correction = 0;
+    int64_t last_vp0_lo = 0, last_vp0_hi = 0, paired_vp0_lo = 0;
+    int64_t paired_vp0_hi = 0, last_vp1_lo = 0, last_vp1_hi = 0;
+    unsigned attempts = 0, vp0_attempt = 0, vp1_attempt = 0, vp1_probes = 0;
+    const char *result = NULL;
+    bool accepted = false;
+
     for (unsigned attempt = 1; attempt <= 64 && GetTickCount64() < until; ++attempt) {
         int64_t lo, hi, other_lo, other_hi;
+
+        attempts = attempt;
         if (correction < -19200 || correction > 19200 ||
-            !morph_timed_origin(p, correction) ||
-            !morph_measure(p, 0, box, &lo, &hi, until)) {
-            return false;
+            !morph_timed_origin(p, correction)) {
+            result = "origin-failed";
+            break;
         }
+        if (!morph_measure(p, 0, box, &lo, &hi, until)) {
+            result = "vp0-probe-failed";
+            break;
+        }
+        vp0_attempt = attempt;
+        last_vp0_lo = lo;
+        last_vp0_hi = hi;
         if (lo <= 0 && hi >= 0 && hi - lo <= 1) {
+            ++vp1_probes;
             if (!morph_measure(p, 1, box, &other_lo, &other_hi, until)) {
-                return false;
+                result = "vp1-probe-failed";
+                break;
             }
+            vp1_attempt = attempt;
+            paired_vp0_lo = lo;
+            paired_vp0_hi = hi;
+            last_vp1_lo = other_lo;
+            last_vp1_hi = other_hi;
             if (other_lo <= 0 && other_hi >= 0 && other_hi - other_lo <= 1 &&
                 GetTickCount64() < until) {
-                fprintf(stderr, "MORPH: dual clock bounds accepted attempt=%u\n", attempt);
-                return true;
+                accepted = true;
+                result = "accepted";
+                break;
             }
         }
         correction += (lo + hi) / 2;
     }
-    error_report("MORPH: no narrow clock interval on both VPs");
-    return false;
+
+    /* Log only after the timing loop. An attempt number of zero means the
+     * corresponding interval was not measured successfully. */
+    end = GetTickCount64();
+    if (!result) {
+        result = attempts == 64 ? "attempt-limit" : "deadline";
+        error_report("MORPH: no narrow clock interval on both VPs");
+    }
+    fprintf(stderr, "MORPH: clock calibration summary result=%s attempts=%u elapsed-ms=%" PRIu64
+            " deadline-expired=%u vp0-attempt=%u vp0=[%" PRId64 ",%" PRId64
+            "] vp1-probes=%u pair-attempt=%u pair-vp0=[%" PRId64 ",%" PRId64
+            "] vp1=[%" PRId64 ",%" PRId64 "]\n",
+            result, attempts, (uint64_t)(end - start), (unsigned)(end >= until),
+            vp0_attempt, last_vp0_lo, last_vp0_hi, vp1_probes, vp1_attempt,
+            paired_vp0_lo, paired_vp0_hi, last_vp1_lo, last_vp1_hi);
+    if (accepted) {
+        fprintf(stderr, "MORPH: dual clock bounds accepted attempt=%u\n", attempts);
+    }
+    return accepted;
 }
 
 /* Before whpx_memory_init: no firmware, machine RAM or device mappings exist.

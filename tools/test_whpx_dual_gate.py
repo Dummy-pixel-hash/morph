@@ -51,5 +51,30 @@ class DualGatePatchTests(unittest.TestCase):
         self.assertIn('attempt <= 64', render())
 
 
+    def test_gate_summary_is_bounded_and_outside_attempt_loop(self):
+        gate = render().split('static bool morph_gate(', 1)[1]
+        gate = gate.split('/* Before whpx_memory_init:', 1)[0]
+        loop = gate.split('for (unsigned attempt', 1)[1].split('/* Log only after', 1)[0]
+        self.assertNotIn('fprintf', loop)
+        self.assertNotIn('error_report', loop)
+        self.assertIn('lo <= 0 && hi >= 0 && hi - lo <= 1', loop)
+        self.assertIn('other_lo <= 0 && other_hi >= 0 && other_hi - other_lo <= 1', loop)
+        self.assertIn('GetTickCount64() < until', loop)
+        self.assertIn('correction += (lo + hi) / 2', loop)
+        for field in ('attempt-limit', 'deadline', 'vp0-attempt=', 'vp1-probes=',
+                      'pair-attempt=', 'pair-vp0=[', 'vp1=['):
+            self.assertIn(field, gate)
+        self.assertEqual(gate.count('MORPH: clock calibration summary'), 1)
+
+    def test_summary_keeps_controller_gate_markers_compatible(self):
+        from launcher_smoke import check_dual_gate
+
+        summary = b'MORPH: clock calibration summary result=accepted attempts=17'
+        accepted = b'MORPH: dual clock bounds accepted attempt=17'
+        complete = b'MORPH: dual clock preflight complete'
+        self.assertEqual(check_dual_gate(b'\n'.join((summary, accepted, complete))), 17)
+        with self.assertRaises(RuntimeError):
+            check_dual_gate(b'\n'.join((summary, complete)))
+
 if __name__ == '__main__':
     unittest.main()
