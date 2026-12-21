@@ -60,24 +60,40 @@ jobs:
             sp804-profile) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_mmio.py qemu && python tools/patch_whpx_profile.py qemu ;;
             host-origin) python tools/patch_whpx_host_origin.py qemu ;;
             sp804-host-origin) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_host_origin.py qemu ;;
-            sp804-dual-gate) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_dual_gate.py qemu ;;
+            sp804-dual-gate|sp804-dual-tpm)
+              python tools/patch_sp804_qemu.py qemu
+              python tools/patch_whpx_dual_gate.py qemu
+              if [[ "$VARIANT" == sp804-dual-tpm ]]; then
+                python tools/patch_qemu_tpm.py qemu
+                python tools/patch_qemu_sparse.py qemu
+                git -C qemu add --intent-to-add backends/tpm/tpm_morph.c
+              fi ;;
             *) echo 'Unknown diagnostic variant'; exit 1 ;;
           esac
           git -C qemu diff --check
           git -C qemu diff
       - name: Build native ARM64 executable
         shell: msys2 {0}
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euxo pipefail
           cd qemu
           mkdir build
           cd build
-          ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --enable-tools --disable-sdl --disable-gtk --disable-werror
+          extra=()
+          if [[ "$VARIANT" == sp804-dual-tpm ]]; then extra+=(--enable-tpm); fi
+          ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --enable-tools --disable-sdl --disable-gtk --disable-werror "${extra[@]}"
           ninja -j 4 qemu-system-aarch64.exe qemu-img.exe qemu-io.exe
           ./qemu-img.exe --version
           ./qemu-io.exe --version
           ./qemu-system-aarch64.exe -accel help | tee accelerators.txt
           grep -x whpx accelerators.txt
+          if [[ "$VARIANT" == sp804-dual-tpm ]]; then
+            ./qemu-system-aarch64.exe -tpmdev help 2>&1 | tee tpm.txt
+            grep -Eq '^[[:space:]]*morph[[:space:]]' tpm.txt
+            if grep -Eq '^[[:space:]]*(passthrough|emulator)[[:space:]]' tpm.txt; then exit 1; fi
+          fi
       - name: Collect binaries and reproducibility information
         shell: msys2 {0}
         run: |
