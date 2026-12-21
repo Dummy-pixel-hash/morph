@@ -1,0 +1,483 @@
+"""Interactive, offline Windows ARM64 Setup/disk-only lab for a bound MORPH VM.
+
+Every guest input requires a fresh, exact screenshot hash and one bounded
+navigation action. No account, key, license, bypass or shell input is sent
+by this controller. Inspect the actual guest frame before requesting input.
+"""
+import argparse
+from collections import deque
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+from enroll_lab_keys import CODE, ENROLLED, verify_image
+from firmware_probe import available_mib
+from launcher_smoke import (SYSTEM_RESERVE, check_dual_gate, check_dynamic_disk,
+                            check_memory_inventory, local_path_key)
+from patch_arm64_iso import locate, NEW
+from tpm_relay_lab import SYSTEM_WINDOW_MAX
+from verify_qemu_tpm import arm64, boot_pipes, check_inventory, preflight, worker_digest
+
+
+GIB = 1024**3
+CAPACITY = 64 * GIB
+RESERVE = SYSTEM_RESERVE
+GUARD_FAILURE = b'MORPH sparse guard stopped writes'
+KEYS = {'ret', 'spc', 'tab', 'esc', 'up', 'down', 'left', 'right'}
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def required_free_bytes(allocated):
+    require(type(allocated) is int and 0 <= allocated <= CAPACITY, 'Unexpected allocation')
+    # Match src/storage/dynamic.rs. Setup gets a larger initial budget than
+    # an already populated disk. Neither threshold is a runtime kill switch.
+    return RESERVE + (32 * GIB if not allocated else GIB + min(CAPACITY - allocated, 2 * GIB))
+
+
+def storage_transition(free, allocated, paused):
+    """Keep room for the next 1 GiB grant and 256 MiB write buffer.
+
+    Leave hysteresis for normal host fluctuations, even near a full disk.
+    Only resume a pause that this controller issued itself.
+    """
+    if free < RESERVE:
+        return 'abort'
+    threshold = RESERVE + min(CAPACITY - allocated, GIB) + GIB // 2
+    if paused:
+        return 'resume' if free >= threshold + GIB // 2 else 'wait'
+    return 'pause' if free < threshold else 'run'
+
+
+def check_resources(volume, allocated=0):
+    """Read-only admission check; never provision a disk or start a guest."""
+    required = required_free_bytes(allocated)
+    free = shutil.disk_usage(volume).free
+    available = available_mib()
+    print(f'Host RAM {available} MiB (need 5120 MiB); disk {free/2**30:.2f} GiB free '
+          f'(need {required/2**30:.2f} GiB including 20 GiB reserve)', flush=True)
+    if free < required:
+        print(f'Additional free storage required: {(required-free+2**20-1)//2**20} MiB', flush=True)
+    return available >= 5120 and free >= required
+
+
+def disk_allocation(a):
+    status = subprocess.run([a.morph, 'disk-info', a.vm.name], text=True, capture_output=True,
+                            check=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    match = re.fullmatch(r'Dynamic NVMe: (\d+) logical bytes, (\d+) allocated bytes, '
+                         r'(\d+) bytes remaining growth\s*', status.stdout)
+    require(match and int(match[1]) == CAPACITY and int(match[2]) + int(match[3]) == CAPACITY,
+            'Unexpected sparse disk inventory')
+    return int(match[2])
+
+
+def guest_restart(record):
+    """With -no-reboot, only a guest-reset SHUTDOWN is a restart request."""
+    events = record.get('events', [])
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
+        return False
+    shutdowns = [e.get('data') for e in events if e.get('event') == 'SHUTDOWN']
+    return (record.get('reason') == 'guest-exited' and type(record.get('exit')) is int
+            and record['exit'] == 0 and len(shutdowns) == 1 and isinstance(shutdowns[0], dict)
+            and shutdowns[0].get('guest') is True and shutdowns[0].get('reason') == 'guest-reset')
+
+
+def check_handoff(record, identity):
+    """Operator evidence, not authentication or a claim the OS is installed."""
+    require(isinstance(record, dict), 'Invalid Setup result')
+    tpm = record.get('tpm_relay')
+    require(record.get('iso_attached') is True and guest_restart(record)
+            and record.get('vm_binding_sha256') == identity and record.get('gate_verified') is True
+            and type(record.get('initial_allocated')) is int and record['initial_allocated'] == 0
+            and type(record.get('final_allocated')) is int and 0 < record['final_allocated'] <= CAPACITY
+            and isinstance(tpm, dict) and tpm.get('restored') is True
+            and type(tpm.get('startup')) is int and tpm['startup'] == 1
+            and type(tpm.get('pcr_extend')) is int and tpm['pcr_extend'] > 0,
+            'Missing clean Setup restart evidence for this VM; do not boot a partial disk')
+
+
+def sha(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def tpm_transport_failed(log):
+    with log.open('rb') as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell()-16384))
+        return b'MORPH TPM relay failed' in f.read()
+
+
+def validate_action(value, digest, width, height):
+    if not isinstance(value, dict) or value.get('hash') != digest:
+        return False
+    if set(value) == {'hash', 'key'}:
+        return isinstance(value['key'], str) and value['key'] in KEYS
+    if set(value) == {'hash', 'x', 'y'}:
+        return (
+            type(value['x']) is int and type(value['y']) is int
+            and 0 <= value['x'] < width and 0 <= value['y'] < height
+        )
+    return set(value) == {'hash', 'stop'} and value['stop'] is True
+
+
+def publish_frame(image, directory):
+    """Keep the prior frame if Windows is lending it to a screenshot reader."""
+    pending = directory/'latest.next.png'
+    image.save(pending)
+    try:
+        os.replace(pending, directory/'latest.png')
+    except PermissionError:
+        return False
+    return True
+
+
+def binary_recipe(a, handles, binding):
+    command = [str(a.morph), 'install-boot' if a.iso else 'disk-boot', str(a.qemu)]
+    if a.iso:
+        command.append(str(a.iso))
+    command.extend([
+        str(a.vm), '--headless', '--cpus', '2', '--memory-mib', '4096',
+        '--experimental-firmware', str(a.firmware), '--dynamic-disk',
+        '--experimental-hashes', a.manifest, CODE,
+        '--experimental-vars-template', str(a.vars), ENROLLED,
+        '--experimental-tpm-pipes', *map(str, handles), *binding,
+    ])
+    return command
+
+
+def validate_blocks(blocks, a):
+    paths = {
+        'private-disk': (a.vm / 'disk.raw', False),
+        'pflash0': (a.firmware, True),
+        'pflash1': (a.vm / 'experimental-vars.fd', False),
+    }
+    if a.iso:
+        paths['install'] = (a.iso, True)
+    seen = set()
+    for block in blocks:
+        if 'inserted' not in block:
+            continue
+        key = block.get('device')
+        require(key in paths and key not in seen, 'Unexpected attached storage')
+        seen.add(key)
+        path, read_only = paths[key]
+        item = block['inserted']
+        require(item['drv'] == 'raw' and item['ro'] == read_only
+                and item.get('backing_file_depth') == 0 and not item.get('backing_file'),
+                'Unexpected block mode or backing chain')
+        if key == 'private-disk':
+            check_dynamic_disk(item, path, guarded=True)
+            allocated = item['image']['actual-size']
+            require(0 <= allocated <= CAPACITY, 'Unexpected allocation')
+        else:
+            require(local_path_key(item['file']) == local_path_key(path), 'Wrong attached path')
+    require(seen == set(paths), 'Missing expected attached storage')
+    return allocated
+
+
+
+def optical_prompt_image(im):
+    from PIL import ImageDraw
+    image=im.convert('RGB')
+    # Prompt progress dots are harmless animation, not different text.
+    ImageDraw.Draw(image).rectangle((374,0,445,23),fill=(30,30,30))
+    return image
+
+
+def run_qmp(a, process, expected_start):
+    messages = queue.Queue()
+    recent_events = deque(maxlen=32)
+    serial = 0
+
+    def read():
+        try:
+            for line in process.stdout:
+                try:
+                    messages.put(json.loads(line))
+                except ValueError:
+                    pass
+        finally:
+            messages.put(None)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+
+    def receive(deadline):
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            message = messages.get(timeout=remaining)
+            if message is None:
+                raise EOFError('QMP closed')
+            if 'event' not in message:
+                return message
+            recent_events.append({'event': message['event'], 'data': message.get('data', {})})
+
+    def execute(name, arguments=None):
+        nonlocal serial
+        serial += 1
+        request = {'execute': name, 'id': serial}
+        if arguments is not None:
+            request['arguments'] = arguments
+        process.stdin.write(json.dumps(request)+'\n')
+        process.stdin.flush()
+        until = time.monotonic()+12
+        while time.monotonic() < until:
+            reply = receive(until)
+            if reply.get('id') == serial:
+                require('error' not in reply, f'QMP failed: {name} {reply.get("error")}')
+                return reply['return']
+        raise TimeoutError(name)
+
+    require('QMP' in receive(time.monotonic()+20), 'Missing QMP greeting')
+    execute('qmp_capabilities')
+    check_inventory(execute)
+    allocated = validate_blocks(execute('query-block'), a)
+    # Disk-only Windows may already have issued writes by the first QMP query.
+    require(allocated == expected_start or (not a.iso and allocated > expected_start),
+            'Unexpected initial allocation')
+    check_memory_inventory(execute('query-memory-size-summary'), 4096)
+    cpus = execute('query-cpus-fast')
+    require(len(cpus) == 2 and all(x['target']=='aarch64' for x in cpus), 'Wrong CPU profile')
+    gate = check_dual_gate((a.capture_dir/'launcher-stderr.log').read_bytes())
+    print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
+
+    from PIL import Image, ImageChops
+    optical_ref = None
+    if a.optical_ref:
+        with Image.open(a.optical_ref) as im:
+            optical_ref = optical_prompt_image(im)
+    action_index = 1
+    shown = None
+    low_memory = 0
+    minimum = available_mib()
+    deadline = time.monotonic()+a.maximum_seconds
+    reason = 'deadline'
+    storage_paused = False
+    storage_pauses = 0
+    minimum_free = shutil.disk_usage(a.vm).free
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            reason = 'guest-exited'
+            break
+        free_ram = available_mib()
+        minimum = min(minimum, free_ram)
+        low_memory = low_memory+1 if free_ram < 1024 else 0
+        if tpm_transport_failed(a.capture_dir/'launcher-stderr.log'):
+            reason = 'tpm-transport-failed'
+            break
+        free = shutil.disk_usage(a.vm).free
+        minimum_free = min(free, minimum_free)
+        transition = storage_transition(free, allocated, storage_paused)
+        if low_memory >= 3 or transition == 'abort':
+            reason = 'resource-guard'
+            break
+        if GUARD_FAILURE in (a.capture_dir/'launcher-stderr.log').read_bytes():
+            reason = 'storage-write-blocked'
+            break
+        try:
+            if transition == 'pause':
+                require(execute('query-status')['running'], 'Guest already stopped')
+                execute('stop')
+                storage_paused = True
+                storage_pauses += 1
+                print('Storage low: guest paused. Free space on the VM volume; '
+                      'the original session deadline still applies.', flush=True)
+            if storage_paused:
+                status = execute('query-status')
+                require(status['status'] == 'paused' and not status['running'], 'Unexpected VM stop state')
+                if transition != 'resume':
+                    time.sleep(1)
+                    continue
+                execute('cont')
+                storage_paused = False
+                print('Storage recovered: resumed the same guest.', flush=True)
+            execute('screendump', {'filename': str(a.capture_dir/'live.ppm')})
+        except (EOFError, BrokenPipeError, queue.Empty):
+            if process.poll() is None:
+                process.wait(timeout=5)
+            reason = 'guest-exited'
+            break
+        tmp = a.capture_dir/'live.ppm'
+        raw_hash = sha(tmp)
+        with Image.open(tmp) as im:
+            width, height = im.size
+            if optical_ref and im.size == optical_ref.size and not ImageChops.difference(
+                    optical_ref, optical_prompt_image(im)).getbbox():
+                copy = a.capture_dir/'reviewed-optical-confirmation.png'
+                require(not copy.exists(), 'Reviewed optical prompt already used')
+                im.save(copy)
+                execute('send-key', {'keys':[{'type':'qcode','data':'spc'}],'hold-time':100})
+                optical_ref = None
+                print('Observed pre-approved installer boot prompt; sent one optical boot key', flush=True)
+            if raw_hash != shown:
+                if not publish_frame(im, a.capture_dir):
+                    time.sleep(.25)
+                    continue
+        control = a.capture_dir/f'action-{action_index:04}.json'
+        if raw_hash != shown:
+            print(f'frame {width}x{height} {raw_hash} next={control.name}', flush=True)
+            shown = raw_hash
+        if control.exists():
+            require(not control.is_symlink() and control.stat().st_size <= 256, 'Invalid action file')
+            try:
+                value = json.loads(control.read_bytes())
+            except (PermissionError, json.JSONDecodeError):
+                # The operator may still be completing this one small input.
+                time.sleep(.15)
+                continue
+            action_index += 1
+            if not validate_action(value, raw_hash, width, height):
+                print('Rejected stale or unsupported input', flush=True)
+            elif 'stop' in value:
+                reason = 'operator-stop'
+                break
+            else:
+                record = a.capture_dir/f'input-{action_index-1:04}.png'
+                require(not record.exists(), 'An input capture already exists')
+                shutil.copyfile(a.capture_dir/'latest.png',record)
+                if 'key' in value:
+                    execute('send-key', {'keys':[{'type':'qcode','data':value['key']}],'hold-time':100})
+                else:
+                    x, y = value['x'], value['y']
+                    events = [{'type':'abs','data':{'axis':axis,'value':round(v*32767/(d-1))}}
+                              for axis,v,d in (('x',x,width),('y',y,height))]
+                    events.extend({'type':'btn','data':{'button':'left','down':down}} for down in (True,False))
+                    execute('input-send-event',{'events':events})
+                print(f'accepted reviewed input {action_index-1:04}',flush=True)
+            require(action_index <= 25, 'Reached input limit')
+            shown = None
+        time.sleep(1)
+    if process.poll() is None:
+        # Pause before disconnecting on a bounded stop; no host process is
+        # terminated unless the enclosing launcher cannot close its own job.
+        try:
+            execute('stop')
+            execute('quit')
+        except (EOFError, BrokenPipeError):
+            pass
+    exit_code = process.wait(timeout=15)
+    # Wait for the reader to drain the last SHUTDOWN event before classifying
+    # the exit. A process exit alone says nothing about the guest's intent.
+    reader.join(timeout=5)
+    require(not reader.is_alive(), 'QMP stream did not close after launcher exit')
+    while not messages.empty():
+        data=messages.get_nowait()
+        if data and 'event' in data:
+            recent_events.append({'event':data['event'],'data':data.get('data',{})})
+    if GUARD_FAILURE in (a.capture_dir/'launcher-stderr.log').read_bytes():
+        reason = 'storage-write-blocked'
+    elif storage_paused and reason == 'deadline':
+        reason = 'storage-pause-timeout'
+    return {'reason':reason,'exit':exit_code,'gate_attempt':gate,
+            'minimum_available_mib':minimum,'events':list(recent_events),
+            'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
+            'storage_guard_verified':True}
+
+
+def run(a):
+    preflight()
+    for name in ('morph','qemu','worker','firmware','vars','vm','capture_dir'):
+        setattr(a,name,getattr(a,name).absolute())
+    require(a.vm.parent == Path(os.environ['LOCALAPPDATA'])/'MORPH'/'vms'
+            and re.fullmatch(r'win11-lab-[a-z0-9-]{1,32}',a.vm.name), 'Unexpected VM path')
+    require(a.capture_dir.parent.parent.name == 'target', 'Capture must be isolated under target')
+    require(a.capture_dir.parent.is_dir() and not a.capture_dir.exists(), 'Capture requires a new path')
+    require(sha(a.morph) == a.morph_pin, 'Launcher does not match the expected build')
+    arm64(a.morph);arm64(a.qemu);arm64(a.worker)
+    require(sha(a.qemu.parent/'SHA256SUMS') == a.manifest, 'Manifest does not match pin')
+    require(worker_digest(a.worker) == a.worker_pin, 'Worker does not match pin')
+    verify_image(a.firmware,CODE);verify_image(a.vars,ENROLLED)
+    require(not a.optical_ref or a.iso, 'Optical reference requires installer media')
+    if a.optical_ref:
+        require(sha(a.optical_ref) == a.optical_pin, 'Reviewed optical reference changed')
+    if a.iso:
+        a.iso = a.iso.absolute()
+        with a.iso.open('rb') as image:
+            require(locate(image)[1]==NEW, 'Unexpected read-only ARM64 ISO')
+    allocated = disk_allocation(a)
+    require((allocated == 0) == bool(a.iso), 'Install requires a blank disk; disk-only requires disk content')
+    binding_digest = sha(a.vm / 'tpm.identity')
+    if not a.iso:
+        require(a.handoff and a.handoff.name == 'result.json' and a.handoff.stat().st_size <= 65536,
+                'Disk-only boot requires the reviewed Setup result.json')
+        check_handoff(json.loads(a.handoff.read_bytes()), binding_digest)
+    require(check_resources(a.vm, allocated), 'Insufficient RAM or storage')
+    a.capture_dir.mkdir()
+    profile=SimpleNamespace(
+        dual_gate=True,diskpart=False,experimental_hashes=(a.manifest,CODE),
+        experimental_vars_template=(a.vars,ENROLLED),boot_seconds=210,system_disk='restore',
+        nvme_proof=None,boot_security=None,disk_inventory=True,dynamic_disk=True,
+        private_disk=True,verify_lock=True,trace_io=True,memory_mib=4096,
+        tpm_lab_worker=(a.worker,a.worker_pin),vm=a.vm,capture_dir=a.capture_dir,
+        system_window=a.maximum_seconds
+    )
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith('MORPH_EXPERIMENTAL_')}
+    env['MORPH_EXPERIMENTAL_DUAL_GATE']='1'
+    with boot_pipes(profile) as ((handles,startup,ends),summary,binding,_):
+        with (a.capture_dir/'launcher-stderr.log').open('wb') as err:
+            proc = subprocess.Popen(binary_recipe(a,handles,binding),env=env,startupinfo=startup,
+                                    close_fds=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                    stderr=err,text=True,encoding='utf-8',errors='replace',
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            ends.close()
+            try:
+                record=run_qmp(a,proc,allocated)
+                record.update(iso_attached=bool(a.iso), initial_allocated=allocated,
+                              vm_binding_sha256=binding_digest, launcher_sha256=a.morph_pin)
+                (a.capture_dir/'result-before-tpm.json').write_text(json.dumps(record,indent=2))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=8)
+    record['tpm_relay'] = summary
+    record['final_allocated'] = disk_allocation(a)
+    record['guest_restart'] = guest_restart(record)
+    try:
+        record['gate_verified'] = (check_dual_gate((a.capture_dir/'launcher-stderr.log').read_bytes())
+                                   == record['gate_attempt'])
+    except RuntimeError:
+        record['gate_verified'] = False
+    (a.capture_dir/'result.json').write_text(json.dumps(record, indent=2))
+    print(json.dumps(record), flush=True)
+    require(record['exit'] == 0, 'Launcher failed; the captured result is not a successful boot')
+    require(record['gate_verified'], 'Clock gate changed during boot')
+    if a.iso:
+        check_handoff(record, binding_digest)
+    else:
+        require(record['guest_restart'] or record['reason'] == 'operator-stop',
+                'Disk boot ended without a guest restart or reviewed stop')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--check-resources']:
+        sys.exit(0 if check_resources(Path(os.environ['LOCALAPPDATA'])) else 1)
+    p=argparse.ArgumentParser(description=__doc__, epilog='Use --check-resources alone for a read-only blank-VM capacity check.')
+    for flag in ('morph','qemu','worker','firmware','vars','vm','capture-dir'):
+        p.add_argument('--'+flag,type=Path,required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--iso', type=Path, help='Read-only Setup ISO; requires a blank bound disk')
+    mode.add_argument('--handoff', type=Path, help='Disk-only boot: reviewed Setup result.json for this VM')
+    p.add_argument('--morph-pin', required=True, help='SHA256 of the trusted system-reserve launcher')
+    p.add_argument('--optical-ref',type=Path)
+    p.add_argument('--optical-pin')
+    p.add_argument('--manifest',required=True)
+    p.add_argument('--worker-pin',required=True)
+    p.add_argument('--maximum-seconds',type=int,default=900)
+    a=p.parse_args()
+    require(60<=a.maximum_seconds<=SYSTEM_WINDOW_MAX,'Unsupported time budget')
+    run(a)

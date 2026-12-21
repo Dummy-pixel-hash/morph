@@ -1,0 +1,119 @@
+"""Offline regression tests for the Windows Setup -> cold boot checkpoint."""
+import contextlib
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import system_boot_lab as lab
+
+
+class ResourceTests(unittest.TestCase):
+    def test_incremental_system_admission(self):
+        gib = 1024**3
+        self.assertEqual(lab.required_free_bytes(0), 52 * gib)
+        self.assertEqual(lab.required_free_bytes(1303445504), 23 * gib)
+        self.assertEqual(lab.required_free_bytes(63 * gib), 22 * gib)
+        self.assertEqual(lab.required_free_bytes(64 * gib), 21 * gib)
+        for allocated in (-1, lab.CAPACITY + 1, True, 0.5):
+            with self.assertRaises(RuntimeError):
+                lab.required_free_bytes(allocated)
+
+    def test_low_space_pause_hysteresis_and_previous_watchdog_failure(self):
+        gib = 1024**3
+        self.assertEqual(lab.storage_transition(84380 << 20, 1525481472, False), 'run')
+        self.assertEqual(lab.storage_transition(21 * gib, 0, False), 'pause')
+        self.assertEqual(lab.storage_transition(22 * gib - 1, 0, True), 'wait')
+        self.assertEqual(lab.storage_transition(22 * gib, 0, True), 'resume')
+        self.assertEqual(lab.storage_transition(21 * gib, 64 * gib, False), 'run')
+        for paused in (True, False):
+            self.assertEqual(lab.storage_transition(20 * gib - 1, 0, paused), 'abort')
+
+    def test_admission_boundary_and_deficit_round_up(self):
+        with patch.object(lab, 'available_mib', return_value=5120) as memory, \
+                patch.object(lab.shutil, 'disk_usage') as disk, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            disk.return_value.free = lab.required_free_bytes(0)
+            self.assertTrue(lab.check_resources('volume'))
+            disk.return_value.free -= 1
+            self.assertFalse(lab.check_resources('volume'))
+            self.assertIn('required: 1 MiB', output.getvalue())
+            memory.return_value = 5119
+            disk.return_value.free += 1
+            self.assertFalse(lab.check_resources('volume'))
+
+
+class HandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = 'c' * 64
+        self.restart = {'event': 'SHUTDOWN', 'data': {'guest': True, 'reason': 'guest-reset'}}
+        self.record = dict(reason='guest-exited', exit=0, iso_attached=True, gate_verified=True,
+                           events=[{'event': 'STOP'}, self.restart], initial_allocated=0,
+                           final_allocated=2**34, vm_binding_sha256=self.identity,
+                           tpm_relay=dict(restored=True, startup=1, pcr_extend=84))
+
+    def test_clean_guest_restart_is_not_a_generic_exit(self):
+        lab.check_handoff(self.record, self.identity)
+        # The interrupted December 17 run had exit 1, no shutdown and a populated disk.
+        for change in (dict(exit=1, events=[], final_allocated=1303445504), dict(exit=1),
+                       dict(exit=False), dict(reason='operator-stop'), dict(reason='deadline'),
+                       dict(reason='resource-guard'), dict(reason='tpm-transport-failed'),
+                       dict(events=[]), dict(events=[self.restart] * 2),
+                       dict(events=[dict(event='RESET', data=self.restart['data'])]),
+                       dict(events=[dict(event='SHUTDOWN', data=dict(guest=False, reason='guest-reset'))]),
+                       dict(events=[dict(event='SHUTDOWN', data=dict(guest=True, reason='guest-shutdown'))]),
+                       dict(events=[dict(event='SHUTDOWN', data=dict(guest=False, reason='host-qmp-quit'))])):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                lab.check_handoff(self.record | change, self.identity)
+
+    def test_missing_or_mismatched_vm_evidence_is_rejected(self):
+        for change in (dict(iso_attached=False), dict(vm_binding_sha256='d' * 64),
+                       dict(initial_allocated=65536), dict(final_allocated=0), dict(final_allocated=True),
+                       dict(gate_verified=False), dict(tpm_relay=None),
+                       dict(tpm_relay=dict(restored=False, startup=1, pcr_extend=84)),
+                       dict(tpm_relay=dict(restored=True, startup=1, pcr_extend=0))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                lab.check_handoff(self.record | change, self.identity)
+
+    def test_optical_media_is_required_only_for_the_installer(self):
+        args = SimpleNamespace(morph='morph.exe', qemu='qemu.exe', vm=Path('win11-lab-test'),
+                               firmware=Path('code.fd'), vars='template.fd', manifest='a' * 64,
+                               iso=Path('windows.iso'))
+        recipe = lab.binary_recipe(args, (10, 11), [])
+        self.assertEqual(recipe[1:5], ['install-boot', 'qemu.exe', 'windows.iso', 'win11-lab-test'])
+        file = str(args.vm / 'disk.raw')
+        spec = 'json:' + json.dumps(dict(driver='raw', size=str(lab.CAPACITY), offset='0',
+                                         file={'driver':'file', 'filename':file, 'morph-reserve':str(lab.RESERVE)}))
+
+        def block(name, path, read_only):
+            return dict(device=name, inserted=dict(drv='raw', ro=read_only, file=str(path),
+                        backing_file_depth=0, image={'filename': str(path), 'virtual-size': lab.CAPACITY,
+                                                     'actual-size': 0}))
+
+        disks = [block('private-disk', spec, False), block('pflash0', args.firmware, True),
+                 block('pflash1', args.vm / 'experimental-vars.fd', False)]
+        optical = block('install', args.iso, True)
+        self.assertEqual(lab.validate_blocks(disks + [optical], args), 0)
+        for reserve in [None, '0', str(lab.RESERVE - 1)]:
+            graph = json.loads(spec[5:])
+            graph['file']['morph-reserve'] = reserve
+            wrong = block('private-disk', 'json:' + json.dumps(graph), False)
+            with self.assertRaises(RuntimeError):
+                lab.validate_blocks([wrong, *disks[1:], optical], args)
+        with self.assertRaises(RuntimeError):
+            lab.validate_blocks(disks, args)
+        args.iso = None
+        self.assertEqual(lab.binary_recipe(args, (10, 11), [])[1:4],
+                         ['disk-boot', 'qemu.exe', 'win11-lab-test'])
+        self.assertEqual(lab.validate_blocks(disks, args), 0)
+        with self.assertRaises(RuntimeError):
+            lab.validate_blocks(disks + [optical], args)
+
+    def test_only_current_bounded_navigation_actions(self):
+        self.assertTrue(lab.validate_action({'hash': 'current', 'key': 'ret'}, 'current', 800, 600))
+        for action in (dict(hash='old', key='ret'), dict(hash='current', key='a'),
+                       dict(hash='current', x=True, y=0), dict(hash='current', x=800, y=0),
+                       dict(hash='current', stop=True, key='ret')):
+            self.assertFalse(lab.validate_action(action, 'current', 800, 600))
