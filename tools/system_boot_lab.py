@@ -125,12 +125,25 @@ def validate_action(value, digest, width, height):
         return False
     if set(value) == {'hash', 'key'}:
         return isinstance(value['key'], str) and value['key'] in KEYS
-    if set(value) == {'hash', 'x', 'y'}:
+    if set(value) in ({'hash', 'x', 'y'}, {'hash', 'x', 'y', 'wheel'}):
+        if 'wheel' in value and not (type(value['wheel']) is int and 1 <= abs(value['wheel']) <= 12):
+            return False
         return (
             type(value['x']) is int and type(value['y']) is int
             and 0 <= value['x'] < width and 0 <= value['y'] < height
         )
     return set(value) == {'hash', 'stop'} and value['stop'] is True
+
+
+def pointer_events(value, width, height):
+    """One validated pointer gesture. A scroll never presses the left button."""
+    events = [{'type':'abs', 'data':{'axis':axis, 'value':round(value[axis]*32767/(size-1))}}
+              for axis, size in (('x', width), ('y', height))]
+    ticks = value.get('wheel', 0)
+    button = 'left' if not ticks else ('wheel-down' if ticks > 0 else 'wheel-up')
+    for _ in range(abs(ticks) or 1):
+        events.extend({'type':'btn', 'data':{'button':button, 'down':down}} for down in (True, False))
+    return events
 
 
 def publish_frame(image, directory):
@@ -353,11 +366,7 @@ def run_qmp(a, process, expected_start):
                 if 'key' in value:
                     execute('send-key', {'keys':[{'type':'qcode','data':value['key']}],'hold-time':100})
                 else:
-                    x, y = value['x'], value['y']
-                    events = [{'type':'abs','data':{'axis':axis,'value':round(v*32767/(d-1))}}
-                              for axis,v,d in (('x',x,width),('y',y,height))]
-                    events.extend({'type':'btn','data':{'button':'left','down':down}} for down in (True,False))
-                    execute('input-send-event',{'events':events})
+                    execute('input-send-event', {'events':pointer_events(value, width, height)})
                 print(f'accepted reviewed input {action_index-1:04}',flush=True)
             require(action_index <= 25, 'Reached input limit')
             shown = None

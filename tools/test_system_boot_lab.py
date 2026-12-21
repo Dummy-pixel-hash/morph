@@ -111,6 +111,21 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.validate_blocks(disks + [optical], args)
 
+    def test_reviewed_scroll_is_bounded_and_never_clicks(self):
+        click = dict(hash='current', x=799, y=0)
+        for extra, button, count in (({}, 'left', 1), ({'wheel': 12}, 'wheel-down', 12),
+                                     ({'wheel': -1}, 'wheel-up', 1)):
+            action = click | extra
+            self.assertTrue(lab.validate_action(action, 'current', 800, 600))
+            events = lab.pointer_events(action, 800, 600)
+            self.assertEqual([e['data']['value'] for e in events[:2]], [32767, 0])
+            self.assertEqual(events[2:], [{'type': 'btn', 'data': {'button': button, 'down': down}}
+                                          for down in (True, False)] * count)
+        for wheel in (0, 13, -13, True, 1.5, '1', None):
+            self.assertFalse(lab.validate_action(dict(click, wheel=wheel), 'current', 800, 600))
+        for change in (dict(hash='old'), dict(x=-1), dict(y=600), dict(key='ret'), dict(stop=True)):
+            self.assertFalse(lab.validate_action(dict(click, wheel=1) | change, 'current', 800, 600))
+
     def test_only_current_bounded_navigation_actions(self):
         self.assertTrue(lab.validate_action({'hash': 'current', 'key': 'ret'}, 'current', 800, 600))
         for action in (dict(hash='old', key='ret'), dict(hash='current', key='a'),
