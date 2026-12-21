@@ -20,4 +20,10 @@ Use a bounded `--maximum-seconds` (60–3600, default 900); only restored system
 
 The December 21 full-growth retry stopped at 12%, with 84,380 MiB free versus the former 84,561 MiB threshold. It had no guest restart. Neither interrupted disk is a valid handoff. The guarded retry used a new VM. A new inventory verified one 64 GB online disk, 64 GB free and zero host data allocation before and after boot. TPM restore succeeded even after a rejected clock admission.
 
-Pending live tests: completed first Setup stage, first guest-requested restart, ISO-free OOBE and desktop.
+## First ISO-free boot
+
+On December 21 a guarded run stopped at 37% under host RAM pressure. That run ended with `host-qmp-quit`, not a guest restart, so its disk was not used for the handoff.
+
+A separate fresh Windows 11 Home ARM64 VM on Snapdragon X completed the initial Setup stage with two WHPX VPs and 4096 MiB RAM. The launcher exited successfully after one QMP `SHUTDOWN` event with `guest: true` and `reason: guest-reset`. The storage guard reported zero pauses. Allocation grew from zero to 12,001,673,216 bytes. The TPM relay confirmed restore, one successful Startup and 84 PCR extensions.
+
+The controller validated that record against the same VM binding and launched `disk-boot` in a new process. Clock admission passed on attempt 21. QMP confirmed the same guarded NVMe disk, both flash devices and the TPM with no optical drive. Firmware started `Windows Boot Manager` from `\EFI\Microsoft\Boot\bootmgfw.efi` on the GPT disk. The guest displayed the Windows installation screen and advanced from 0% to 33% without the ISO. These percentages refer to the new stage, not a repeat of the optical installer. This verifies the cold-boot handoff, not an in-process reset or a completed installation.
