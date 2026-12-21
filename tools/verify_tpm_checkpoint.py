@@ -29,12 +29,12 @@ def receive(child, op, limit):
 
 
 @contextmanager
-def worker(exe, folder, saved=None):
+def worker(exe, folder, saved=None, *, timeout=20):
     with subprocess.Popen([str(exe), '--checkpoint-lab'], cwd=folder,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL,
                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as child:
-        timer = threading.Timer(20, child.kill)
+        timer = threading.Timer(timeout, child.kill)
         timer.start()
         try:
             op = b'F' if saved is None else b'R'
@@ -49,8 +49,12 @@ def worker(exe, folder, saved=None):
             timer.join()
 
 
-def execute(child, request, saved, must_commit=False, *, commit=None):
-    send(child, b'C', request)
+def transact(child, request, saved, must_commit=False, *, commit=None, locality=None):
+    if locality is None:
+        send(child, b'C', request)
+    else:
+        require(type(locality) is int and 0 <= locality <= 4, 'Invalid TIS locality')
+        send(child, b'L', bytes([locality]) + request)
     state = receive(child, b'S', MAX_STATE)
     if must_commit:
         require(state and state != saved, 'Missing changed permanent state')
@@ -63,7 +67,42 @@ def execute(child, request, saved, must_commit=False, *, commit=None):
                 raise
         saved = state
     send(child, b'A')
-    return response(receive(child, b'C', MAX_PACKET), request), saved
+    return receive(child, b'C', MAX_PACKET), saved
+
+
+def execute(child, request, saved, must_commit=False, *, commit=None, locality=None):
+    packet, saved = transact(child, request, saved, must_commit, commit=commit, locality=locality)
+    return response(packet, request), saved
+
+
+def check_locality(exe, folder):
+    startup = command(0x144, b'\0\0')
+    clock = command(0x181)
+    # The pinned platform permits PCR 19 extend only at localities 2 and 3.
+    extend = command(0x182, u32(1) + b'\0\x0b' + bytes(32), u32(19))
+    with worker(exe, folder) as child:
+        _, saved = execute(child, startup, None, True, locality=0)
+        for locality in (0, 1, 2, None, 3, 4):
+            packet, saved = transact(child, extend, saved, locality=locality)
+            if locality in (2, 3):
+                require(not response(packet, extend), 'Unexpected PCR extend output')
+            else:
+                require(packet == struct.pack('>HII', 0x8001, 10, 0x907), 'Expected TPM_RC_LOCALITY')
+        for _ in range(256):
+            ticks, saved = execute(child, clock, saved, locality=0)
+            require(len(ticks) == 25, 'Unexpected clock response')
+        send(child, b'L', b'\0' + clock)
+        receive(child, b'S', MAX_STATE)
+        send(child, b'N')
+        require(child.wait(timeout=5) == 2 and not child.stdout.read(1), 'Reply after denied locality checkpoint')
+    for invalid in (frame(b'L', b'\x05' + startup), frame(b'L', b'\xff' + startup),
+                    frame(b'L', b'\0' + startup[:9]), b'L' + u32(MAX_PACKET + 2)):
+        with worker(exe, folder, saved) as child:
+            child.stdin.write(invalid)
+            child.stdin.flush()
+            require(child.wait(timeout=5) == 2 and not child.stdout.read(1), 'Invalid locality frame accepted')
+    require(not any(folder.iterdir()), 'Unexpected worker file')
+    print('PASS: per-command locality, 256 clock reads, denied checkpoint and invalid locality frames')
 
 
 def exercise(exe, folder):
@@ -110,4 +149,6 @@ def exercise(exe, folder):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='morph-tpm-checkpoint-') as tmp:
-        exercise(pathlib.Path(sys.argv[1]).resolve(strict=True), pathlib.Path(tmp))
+        exe = pathlib.Path(sys.argv[1]).resolve(strict=True)
+        exercise(exe, pathlib.Path(tmp))
+        check_locality(exe, pathlib.Path(tmp))

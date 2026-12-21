@@ -47,10 +47,19 @@ def test_store(root):
     for bad in (b'', sealed[:16], sealed[:-1] + bytes([sealed[-1] ^ 1]), bytes(MAX_SEALED+1)):
         other.path.write_bytes(bad)
         reject(other.load)
+    with store.exclusive():
+        with Checkpoint(root, uuid.uuid4(), fresh=True).exclusive():
+            try:
+                with Checkpoint(root, key).exclusive():
+                    raise RuntimeError('Second writer admitted')
+            except OSError as exc:
+                require(exc.winerror == 32, 'Expected sharing violation')
+    with store.exclusive():
+        require(store.load() == second, 'Lock changed checkpoint')
     store.path.unlink()
     reject(lambda: Checkpoint(root, key))
     reject(lambda: store.save(first))
-    print('PASS: DPAPI round trip, VM binding, failed flush, invalid states and missing state')
+    print('PASS: DPAPI round trip, VM binding, exclusive writer, failed flush, invalid and missing state')
 
 
 def nv_commands():
@@ -64,7 +73,11 @@ def nv_commands():
 
 
 def run_parent(exe, root, key, fresh):
-    store = Checkpoint(root, key, fresh=fresh)
+    with Checkpoint(root, key, fresh=fresh).exclusive() as store:
+        run_locked(exe, root, store, fresh)
+
+
+def run_locked(exe, root, store, fresh):
     saved = None if fresh else store.load()
     define, write, read, marker = nv_commands()
     with tempfile.TemporaryDirectory(dir=root) as cwd, worker(exe, cwd, saved) as child:

@@ -2,6 +2,8 @@
  * The trusted test parent owns all state. This is not a guest-facing protocol.
  * Wire format: one operation byte, big-endian uint32 length, then payload.
  * Fresh/restore must come first. Export ends the session. No state on disk.
+ * Checkpoint mode also accepts L: one TIS locality byte plus a TPM request.
+ * The trusted parent supplies locality; the TPM command cannot select it.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -17,11 +19,23 @@
 #define STATE_LIMIT (512u * 1024u)
 #define PACKET_LIMIT 4096u
 #define MAX_COMMANDS 128u
+#define MAX_CHECKPOINT_COMMANDS 4096u
 
 static unsigned char permanent[STATE_LIMIT];
 static uint32_t used;
 static int state_error;
 static int dirty;
+static TPM_MODIFIER_INDICATOR command_locality;
+
+static TPM_RESULT get_locality(TPM_MODIFIER_INDICATOR *out, uint32_t number)
+{
+    *out = command_locality;
+    if (number) {
+        state_error = 1;
+        return TPM_FAIL;
+    }
+    return TPM_SUCCESS;
+}
 
 static uint32_t be32(const unsigned char *p)
 {
@@ -104,7 +118,8 @@ static int commands(int checkpoints)
     unsigned char *resp = NULL, *snapshot = NULL;
     uint32_t size = 0, capacity = 0, state_size = 0;
     int result = 2;
-    for (unsigned i = 0; i <= MAX_COMMANDS; ++i) {
+    const unsigned limit = checkpoints ? MAX_CHECKPOINT_COMMANDS : MAX_COMMANDS;
+    for (unsigned i = 0; i <= limit; ++i) {
         if (fread(h, 1, sizeof(h), stdin) != sizeof(h))
             break;
         uint32_t n = be32(h + 1);
@@ -116,8 +131,21 @@ static int commands(int checkpoints)
             result = 0;
             break;
         }
-        if (i == MAX_COMMANDS || h[0] != 'C' || n < 10 || n > sizeof(cmd) ||
-            fread(cmd, 1, n, stdin) != n || !valid_packet(cmd, n))
+        if (i == limit)
+            break;
+        command_locality = 0; /* no carry-over into legacy C commands */
+        if (checkpoints && h[0] == 'L') {
+            if (n < 11 || n > sizeof(cmd) + 1)
+                break;
+            int locality = fgetc(stdin);
+            if (locality < 0 || locality > 4)
+                break;
+            command_locality = (TPM_MODIFIER_INDICATOR)locality;
+            --n;
+        } else if (h[0] != 'C') {
+            break;
+        }
+        if (n < 10 || n > sizeof(cmd) || fread(cmd, 1, n, stdin) != n || !valid_packet(cmd, n))
             break;
         if (TPMLIB_Process(&resp, &size, &capacity, cmd, n) || state_error ||
             !resp || size > capacity || !valid_packet(resp, size) ||
@@ -136,6 +164,7 @@ int main(int argc, char **argv)
         .sizeOfStruct = sizeof(callbacks),
         .tpm_nvram_loaddata = load_state,
         .tpm_nvram_storedata = store_state,
+        .tpm_io_getlocality = get_locality,
     };
     int checkpoints = argc == 2 && !strcmp(argv[1], "--checkpoint-lab");
     if (argc != 2 || (!checkpoints && strcmp(argv[1], "--private-lab")) ||

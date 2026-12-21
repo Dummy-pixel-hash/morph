@@ -3,6 +3,7 @@
 One trusted writer per VM. User-scoped DPAPI plus VM-specific entropy, not
 hardware attestation, rollback protection or isolation from the same user.
 """
+from contextlib import contextmanager
 import ctypes as ct
 from ctypes import wintypes as w
 import os
@@ -90,6 +91,28 @@ class Checkpoint:
         self.initial = fresh
         if not fresh:
             plain(self.path, False)  # never manufacture if existing state is missing
+
+    @contextmanager
+    def exclusive(self):
+        """Hold the lab writer lease across load, worker lifetime and all commits."""
+        plain(self.directory, True)
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        create = api(kernel, 'CreateFileW', [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID,
+                                            w.DWORD, w.DWORD, w.HANDLE], w.HANDLE)
+        close = api(kernel, 'CloseHandle', [w.HANDLE])
+        # OPEN_ALWAYS, share mode zero, non-inheritable, no reparse traversal.
+        # Never unlink the lock name: an abandoned handle closes on process exit.
+        path = self.directory / 'writer.lock'
+        handle = create(str(path), 0xc0000000, 0, None, 4, 0x00200000, None)
+        check(handle != w.HANDLE(-1).value)
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size or
+                    info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('Unexpected TPM lock file')
+            yield self
+        finally:
+            check(close(handle))
 
     def load(self):
         plain(self.directory, True)

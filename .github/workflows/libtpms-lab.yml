@@ -114,5 +114,7 @@ jobs:
         run: |
           $env:PATH = "$env:MORPH_LAB_DLL_DIR;$env:PATH"
           & "$env:pythonLocation\python.exe" tools/verify_tpm_state.py libtpms/morph-tpm-lab.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:pythonLocation\python.exe" tools/verify_tpm_relay.py libtpms/morph-tpm-lab.exe
       # Feasibility experiment only. No guest, host TPM, network service,
       # production security claim or binary publication.
