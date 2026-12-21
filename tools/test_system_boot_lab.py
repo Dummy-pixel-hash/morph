@@ -126,6 +126,20 @@ class HandoffTests(unittest.TestCase):
         for change in (dict(hash='old'), dict(x=-1), dict(y=600), dict(key='ret'), dict(stop=True)):
             self.assertFalse(lab.validate_action(dict(click, wheel=1) | change, 'current', 800, 600))
 
+    def test_tablet_click_uses_separate_reports_but_scroll_stays_one_gesture(self):
+        reports = []
+        def execute(command, args):
+            self.assertEqual(command, 'input-send-event')
+            reports.append(args['events'])
+        click = dict(hash='current', x=320, y=200)
+        lab.send_pointer(execute, click, 800, 600)
+        self.assertEqual([len(events) for events in reports], [3, 1])
+        self.assertEqual(reports[0] + reports[1], lab.pointer_events(click, 800, 600))
+        reports.clear()
+        scroll = dict(click, wheel=3)
+        lab.send_pointer(execute, scroll, 800, 600)
+        self.assertEqual(reports, [lab.pointer_events(scroll, 800, 600)])
+
     def test_only_current_bounded_navigation_actions(self):
         self.assertTrue(lab.validate_action({'hash': 'current', 'key': 'ret'}, 'current', 800, 600))
         for action in (dict(hash='old', key='ret'), dict(hash='current', key='a'),

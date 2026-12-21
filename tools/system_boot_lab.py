@@ -146,6 +146,17 @@ def pointer_events(value, width, height):
     return events
 
 
+def send_pointer(execute, value, width, height):
+    events = pointer_events(value, width, height)
+    if 'wheel' in value:
+        execute('input-send-event', {'events': events})
+        return
+    # QEMU syncs the USB tablet once per QMP command. A press and release
+    # in the same report leave the guest seeing only a pointer move.
+    execute('input-send-event', {'events': events[:-1]})
+    execute('input-send-event', {'events': events[-1:]})
+
+
 def publish_frame(image, directory):
     """Keep the prior frame if Windows is lending it to a screenshot reader."""
     pending = directory/'latest.next.png'
@@ -366,7 +377,7 @@ def run_qmp(a, process, expected_start):
                 if 'key' in value:
                     execute('send-key', {'keys':[{'type':'qcode','data':value['key']}],'hold-time':100})
                 else:
-                    execute('input-send-event', {'events':pointer_events(value, width, height)})
+                    send_pointer(execute, value, width, height)
                 print(f'accepted reviewed input {action_index-1:04}',flush=True)
             require(action_index <= 25, 'Reached input limit')
             shown = None
