@@ -70,6 +70,9 @@ unsafe extern "system" {
     fn DeleteProcThreadAttributeList(list: *mut c_void);
     fn GetCurrentProcess() -> Handle;
     fn GetStdHandle(kind: u32) -> Handle;
+    fn GetFileType(handle: Handle) -> u32;
+    fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+    fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
     fn DuplicateHandle(
         source_process: Handle,
         source: Handle,
@@ -111,6 +114,46 @@ impl Drop for OwnedHandle {
         unsafe {
             CloseHandle(self.0);
         }
+    }
+}
+
+/// Dedicated inherited anonymous pipes from the trusted lab controller. Keep
+/// them out of qemu-check and all other subprocesses except the final VM.
+pub struct TpmPipes([OwnedHandle; 2]);
+
+impl TpmPipes {
+    pub fn take(request: usize, reply: usize) -> io::Result<Self> {
+        let pair = [request as Handle, reply as Handle];
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected two distinct inherited TPM pipes",
+            )
+        };
+        if request == reply || request == 0 || reply == 0 {
+            return Err(invalid());
+        }
+        for handle in pair {
+            let mut flags = 0;
+            unsafe {
+                if [-10, -11, -12]
+                    .iter()
+                    .any(|&id| GetStdHandle(id as u32) == handle)
+                    || GetHandleInformation(handle, &mut flags) == 0
+                    || flags & 1 == 0
+                    || GetFileType(handle) != 3
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        let pipes = Self(pair.map(OwnedHandle));
+        for handle in pair {
+            if unsafe { SetHandleInformation(handle, 1, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(pipes)
     }
 }
 
@@ -310,7 +353,7 @@ impl Process {
 
 /// Only for MORPH's internally built command: absolute application path,
 /// explicit argument list, inherited environment and standard streams.
-pub fn spawn(command: &Command, job: Handle) -> io::Result<Process> {
+pub fn spawn(command: &mut Command, job: Handle, tpm: Option<TpmPipes>) -> io::Result<Process> {
     if !std::path::Path::new(command.get_program()).is_absolute()
         || command.get_envs().next().is_some()
     {
@@ -321,6 +364,17 @@ pub fn spawn(command: &Command, job: Handle) -> io::Result<Process> {
     }
     let application_path = dos_path(command.get_program())?;
     let application = wide(&application_path)?;
+    if let Some(TpmPipes([request, reply])) = &tpm {
+        command
+            .arg("-tpmdev")
+            .arg(format!(
+                "morph,id=lab,request={},reply={}",
+                request.0 as usize, reply.0 as usize
+            ))
+            // No guest physical-presence interface. Its optional 1 KiB RAM
+            // window is not page-aligned for WHPX. Keep the full TIS FIFO.
+            .args(["-device", "tpm-tis-device,tpmdev=lab,ppi=off"]);
+    }
     let mut line = command_line(command, &application_path)?;
     let directory = command
         .get_current_dir()
@@ -329,7 +383,15 @@ pub fn spawn(command: &Command, job: Handle) -> io::Result<Process> {
     let stdin = duplicate_stdio(-10i32 as u32)?;
     let stdout = duplicate_stdio(-11i32 as u32)?;
     let stderr = duplicate_stdio(-12i32 as u32)?;
-    let mut handles = [stdin.0, stdout.0, stderr.0];
+    let mut handles = vec![stdin.0, stdout.0, stderr.0];
+    if let Some(pipes) = &tpm {
+        for pipe in &pipes.0 {
+            if unsafe { SetHandleInformation(pipe.0, 1, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            handles.push(pipe.0);
+        }
+    }
     let mut jobs = [job];
     let mut attrs = Attributes::new()?;
     attrs.set(HANDLE_LIST, &mut handles)?;
@@ -380,6 +442,20 @@ pub fn spawn(command: &Command, job: Handle) -> io::Result<Process> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tpm_rejects_missing_shared_or_stdio_handles() {
+        assert!(TpmPipes::take(0, 1).is_err());
+        assert!(TpmPipes::take(4, 4).is_err());
+        unsafe {
+            assert!(
+                TpmPipes::take(
+                    GetStdHandle(-10i32 as u32) as usize,
+                    GetStdHandle(-11i32 as u32) as usize
+                )
+                .is_err()
+            );
+        }
+    }
     #[test]
     fn abi_and_quoting() {
         assert_eq!(std::mem::size_of::<StartupInfo>(), 104);

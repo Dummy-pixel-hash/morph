@@ -168,20 +168,122 @@ fn pe_machine(reader: &mut (impl Read + Seek)) -> Option<u16> {
     Some(u16::from_le_bytes(signature[4..6].try_into().ok()?))
 }
 
-// A read-only installer-media smoke test, not an installed Windows VM.
+fn boot_machine(tcg: bool, experimental: bool, memory_mib: u64) -> &'static str {
+    if tcg && !experimental {
+        "virt,gic-version=3,msi=gicv2m,acpi=on"
+    } else if memory_mib <= 3072 {
+        "virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off"
+    } else {
+        // virt RAM starts at 1 GiB. Allow RAM above 4 GiB without moving PCI or GIC.
+        "virt,gic-version=3,msi=gicv2m,acpi=on,highmem=on,highmem-redists=off,highmem-ecam=off,highmem-mmio=off"
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BootMedia<'a> {
+    Smoke(&'a Path),
+    Install(&'a Path),
+    InstalledDisk,
+}
+
+impl<'a> BootMedia<'a> {
+    fn iso(self) -> Option<&'a Path> {
+        match self {
+            Self::Smoke(path) | Self::Install(path) => Some(path),
+            Self::InstalledDisk => None,
+        }
+    }
+
+    fn system(self) -> bool {
+        !matches!(self, Self::Smoke(_))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Smoke(_) => "installer smoke test",
+            Self::Install(_) => "installation stage (stop at first reboot)",
+            Self::InstalledDisk => "installed disk only (no installer media)",
+        }
+    }
+
+    fn configure_optical(self, cmd: &mut Command, iso: Option<&Path>) {
+        if let Some(path) = iso {
+            let path = path.to_string_lossy().replace(',', ",,");
+            cmd.arg("-drive")
+                .arg(format!(
+                    "if=none,media=cdrom,format=raw,readonly=on,id=install,file={path}"
+                ))
+                .args(["-device", "usb-storage,drive=install,bootindex=1"]);
+        }
+    }
+}
+
+fn nvme_drive(path: &Path, dynamic: bool, system_reserve: Option<u64>) -> String {
+    let path = path.to_string_lossy().replace(',', ",,");
+    let mut drive =
+        String::from("if=none,format=raw,id=private-disk,discard=ignore,detect-zeroes=off,");
+    if dynamic {
+        drive.push_str(&format!("offset=0,size={},", storage::dynamic::CAPACITY));
+    }
+    if let Some(reserve) = system_reserve {
+        // Older QEMU packages reject this file backend option instead of
+        // silently opening the disk without a write-time growth guard.
+        drive.push_str(&format!(
+            "file.driver=file,file.morph-reserve={reserve},file.filename={path}"
+        ));
+    } else {
+        drive.push_str(&format!("file={path}"));
+    }
+    drive
+}
+
 fn boot_test(
     qemu: &Path,
-    iso: &Path,
+    media: BootMedia<'_>,
     dir: &Path,
     tcg: bool,
     headless: bool,
     resources: &BootResources,
     experimental_firmware: Option<&Path>,
     private_disk: bool,
+    dynamic: bool,
     experimental_hashes: Option<(&str, &str)>,
     experimental_vars: Option<(&Path, &str)>,
+    tpm: Option<process::TpmPipes>,
+    binding: Option<storage::TpmBinding<'_>>,
 ) -> Result<(), String> {
+    // Installing or booting a populated disk is reserved for an already
+    // bound, direct managed system-lab VM on the checked WHPX profile.
+    if media.system()
+        && (!storage::is_system_lab(dir)
+            || !dynamic
+            || !private_disk
+            || !binding.as_ref().is_some_and(|b| !b.fresh)
+            || tpm.is_none()
+            || !headless
+            || tcg
+            || resources.cpus != 2
+            || resources.memory_mib != 4096
+            || experimental_vars.is_none()
+            || experimental_hashes.is_none())
+    {
+        return Err("System boot requires an existing bound win11-lab VM, sparse NVMe, TPM restore, pinned flash and the headless 4096 MiB dual-WHPX profile".into());
+    }
     resources.admit()?;
+    if binding.is_some() != (tpm.is_some() && private_disk)
+        || (binding.is_some() && resources.memory_mib != 4096)
+    {
+        return Err("Combined TPM fixture requires private NVMe, TPM pipes and 4096 MiB".into());
+    }
+    if tpm.is_some()
+        && (tcg
+            || !headless
+            || resources.cpus != 2
+            || experimental_vars.is_none()
+            || env::var("MORPH_EXPERIMENTAL_DUAL_GATE").as_deref() != Ok("1"))
+    {
+        return Err("TPM lab requires a headless dual-gate WHPX boot with pinned flash".into());
+    }
     if experimental_vars.is_some()
         && (experimental_firmware.is_none() || experimental_hashes.is_none())
     {
@@ -191,10 +293,19 @@ fn boot_test(
         );
     }
     let qemu = fs::canonicalize(qemu).map_err(|e| format!("QEMU: {e}"))?;
-    let iso = fs::canonicalize(iso).map_err(|e| format!("ISO: {e}"))?;
-    if !iso.is_file() {
-        return Err("ISO must be a file".into());
-    }
+    let iso = media
+        .iso()
+        .map(|path| {
+            let path = fs::canonicalize(path).map_err(|e| format!("ISO: {e}"))?;
+            if !path.is_file() {
+                return Err("ISO must be a file".into());
+            }
+            if media.system() {
+                storage::check_existing(&path)?;
+            }
+            Ok::<_, String>(path)
+        })
+        .transpose()?;
     let share = qemu
         .parent()
         .ok_or("QEMU path has no parent")?
@@ -240,7 +351,22 @@ fn boot_test(
         fs::canonicalize(dir).map_err(|e| e.to_string())?
     };
     let _vm_lock = storage::VmLock::acquire(&dir)?;
-    let disk = if private_disk {
+    storage::check_tpm_profile(&dir, binding.as_ref())?;
+    // System inventory is an ISO boot, too. It must not reopen a partial
+    // installation under the less restrictive general smoke-test policy.
+    let system_reserve = storage::system_reserve(&dir);
+    let dynamic_disk = dynamic
+        .then(|| storage::dynamic::Disk::open(&dir))
+        .transpose()?;
+    let disk = if let Some(sparse) = &dynamic_disk {
+        sparse.admit(&dir)?;
+        if matches!(media, BootMedia::InstalledDisk) {
+            sparse.require_content()?;
+        } else if system_reserve.is_some() {
+            sparse.require_blank()?;
+        }
+        Some(dir.join("disk.raw"))
+    } else if private_disk {
         Some(storage::private_disk(&dir)?)
     } else {
         None
@@ -268,6 +394,13 @@ fn boot_test(
                 .ok_or("Missing UEFI variables template")?,
         };
         storage::initialize_flash(&dir, &vars, &template)?;
+        if let Some(binding) = binding {
+            binding.bind(
+                &dir,
+                experimental_hashes.ok_or("Missing TPM lab manifest")?.0,
+                &vars,
+            )?;
+        }
     }
     let drive_path = |p: &Path| p.to_string_lossy().replace(',', ",,");
     let mut cmd = Command::new(&qemu);
@@ -279,11 +412,7 @@ fn boot_test(
             "-accel",
             if tcg { "tcg,thread=multi" } else { "whpx" },
             "-machine",
-            if tcg && experimental_firmware.is_none() {
-                "virt,gic-version=3,msi=gicv2m,acpi=on"
-            } else {
-                "virt,gic-version=3,msi=gicv2m,acpi=on,highmem=off"
-            },
+            boot_machine(tcg, experimental_firmware.is_some(), resources.memory_mib),
             "-cpu",
             "max",
         ])
@@ -293,7 +422,7 @@ fn boot_test(
         .arg(resources.memory_mib.to_string());
     if experimental_firmware.is_some() {
         eprintln!(
-            "WARNING: experimental paired SP804 firmware/QEMU required; Secure Boot and TPM not validated; Windows boot may take over ten minutes."
+            "WARNING: experimental paired SP804 firmware/QEMU required; launch does not verify guest Secure Boot or TPM status."
         );
     }
     if !persistent_flash {
@@ -320,48 +449,40 @@ fn boot_test(
         "usb-kbd",
         "-device",
         "usb-tablet",
-    ])
-    .arg("-drive")
-    .arg(format!(
-        "if=none,media=cdrom,format=raw,readonly=on,id=install,file={}",
-        drive_path(&iso)
-    ))
-    .args([
-        "-device",
-        "usb-storage,drive=install,bootindex=1",
-        "-nic",
-        "none",
-        "-no-reboot",
-        "-monitor",
-        "none",
-    ])
-    .arg("-serial")
-    .arg(format!("file:{}", dir.join("serial.log").display()))
-    .args(["-display", if headless { "none" } else { "sdl" }]);
+    ]);
+    media.configure_optical(&mut cmd, iso.as_deref());
+    // The guest must exit on its first reboot instead of resetting WHPX in
+    // place. The next process rechecks the dual-vCPU clock and bound identity.
+    cmd.args(["-nic", "none", "-no-reboot", "-monitor", "none"])
+        .arg("-serial")
+        .arg(format!("file:{}", dir.join("serial.log").display()))
+        .args(["-display", if headless { "none" } else { "sdl" }]);
     if headless {
         cmd.args(["-qmp", "stdio"]);
     }
     if let Some(disk) = &disk {
+        let nvme = if matches!(media, BootMedia::InstalledDisk) {
+            "nvme,id=morph-nvme,drive=private-disk,serial=MORPH-PRIVATE,bootindex=1"
+        } else {
+            "nvme,id=morph-nvme,drive=private-disk,serial=MORPH-PRIVATE"
+        };
         cmd.arg("-drive")
-            .arg(format!(
-                "if=none,format=raw,id=private-disk,discard=ignore,detect-zeroes=off,file={}",
-                drive_path(disk)
-            ))
-            .args([
-                "-device",
-                "nvme,id=morph-nvme,drive=private-disk,serial=MORPH-PRIVATE",
-            ]);
+            .arg(nvme_drive(disk, dynamic, system_reserve))
+            .args(["-device", nvme]);
     }
     eprintln!(
-        "MORPH: {} MiB, {} vCPU(s), installer smoke test, {} ({}, no network); press a key at the ISO boot prompt.",
+        "MORPH: {} MiB, {} vCPU(s), {}, {} ({}, no network).",
         resources.memory_mib,
         resources.cpus,
+        media.label(),
         if tcg {
             "TCG diagnostic"
         } else {
             "WHPX, no fallback"
         },
-        if private_disk {
+        if dynamic {
+            "dynamic 64 GiB NVMe disk"
+        } else if private_disk {
             "private NVMe disk"
         } else {
             "no disk"
@@ -369,7 +490,7 @@ fn boot_test(
     );
     let job_memory_mib = resources.memory_mib + 1024;
     eprintln!("MORPH: process-tree committed-memory cap {job_memory_mib} MiB");
-    let status = job::run(&mut cmd, job_memory_mib, &dir)
+    let status = job::run(&mut cmd, job_memory_mib, &dir, tpm, dynamic_disk.as_ref())
         .map_err(|e| format!("QEMU launch or resource enforcement: {e}"))?;
     if !status.success() {
         return Err(format!("QEMU exited: {status}"));
@@ -487,6 +608,13 @@ fn run() -> Result<(), String> {
             native_probe::run(true, false, false, false, "")
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
+        Some("disk-info") if args.len() == 2 => {
+            storage::dynamic::inspect(args[1].to_str().ok_or("Invalid VM name")?)
+        }
+        Some("disk-fixture" | "disk-create") if args.len() == 3 && args[2] == "--dynamic" => {
+            let name = args[1].to_str().ok_or("Invalid VM name")?;
+            storage::dynamic::create(name, args[0] == "disk-fixture")
+        }
         Some("disk-fixture") if args.len() == 2 => {
             storage::create_fixture(args[1].to_str().ok_or("Invalid lab VM name")?)
         }
@@ -498,21 +626,65 @@ fn run() -> Result<(), String> {
                 .ok_or("Invalid disk size in MiB")?;
             storage::create(name, size)
         }
-        Some("boot-test") if args.len() >= 4 => {
+        Some(mode @ ("boot-test" | "install-boot" | "disk-boot")) => {
+            let (media, vm_index) = match mode {
+                "disk-boot" if args.len() >= 3 => (BootMedia::InstalledDisk, 2),
+                "boot-test" if args.len() >= 4 => (BootMedia::Smoke(Path::new(&args[2])), 3),
+                "install-boot" if args.len() >= 4 => (BootMedia::Install(Path::new(&args[2])), 3),
+                _ => return Err("Missing boot arguments; see morph --help".into()),
+            };
             let mut tcg = false;
             let mut headless = false;
             let mut cpus = None;
             let mut memory = None;
             let mut experimental_firmware = None;
             let mut private_disk = false;
+            let mut dynamic = false;
             let mut experimental_hashes = None;
             let mut experimental_vars = None;
-            let mut flags = args[4..].iter();
+            let mut tpm = None;
+            let mut binding = None;
+            let mut flags = args[vm_index + 1..].iter();
             while let Some(flag) = flags.next() {
                 match flag.to_str() {
                     Some("--diagnostic-tcg") if !tcg => tcg = true,
                     Some("--headless") if !headless => headless = true,
                     Some("--private-disk") if !private_disk => private_disk = true,
+                    Some("--dynamic-disk") if !private_disk => {
+                        dynamic = true;
+                        private_disk = true;
+                    }
+                    Some("--experimental-tpm-fixture") if binding.is_none() => {
+                        let mut next = || {
+                            flags
+                                .next()
+                                .and_then(|s| s.to_str())
+                                .ok_or("Incomplete TPM fixture arguments")
+                        };
+                        let fresh = match next()? {
+                            "create" => true,
+                            "restore" => false,
+                            _ => return Err("Expected TPM fixture create or restore".into()),
+                        };
+                        binding = Some(storage::TpmBinding {
+                            fresh,
+                            dynamic: false,
+                            id: next()?,
+                            worker: next()?,
+                        });
+                    }
+                    Some("--experimental-tpm-pipes") if tpm.is_none() => {
+                        let mut next = || {
+                            flags
+                                .next()
+                                .and_then(|s| s.to_str())
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .ok_or("Invalid TPM pipe handle")
+                        };
+                        tpm = Some(
+                            process::TpmPipes::take(next()?, next()?).map_err(|e| e.to_string())?,
+                        );
+                    }
                     Some("--experimental-hashes") if experimental_hashes.is_none() => {
                         let manifest = flags
                             .next()
@@ -570,6 +742,9 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
+            if let Some(b) = &mut binding {
+                b.dynamic = dynamic;
+            }
             let resources = BootResources {
                 cpus: cpus.unwrap_or(if tcg || experimental_firmware.is_some() {
                     2
@@ -580,20 +755,26 @@ fn run() -> Result<(), String> {
             };
             boot_test(
                 Path::new(&args[1]),
-                Path::new(&args[2]),
-                Path::new(&args[3]),
+                media,
+                Path::new(&args[vm_index]),
                 tcg,
                 headless,
                 &resources,
                 experimental_firmware,
                 private_disk,
+                dynamic,
                 experimental_hashes,
                 experimental_vars,
+                tpm,
+                binding,
             )
         }
         None | Some("--help") => {
             println!(
-                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--experimental-vars-template VARS.fd SHA256] [--private-disk]"
+                "Experimental bound system lab: install-boot <qemu.exe> <windows.iso> <vm-directory> or disk-boot <qemu.exe> <vm-directory>; use the lab TPM controller and pinned profiles."
+            );
+            println!(
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB | --dynamic>\nmorph disk-info <dynamic-vm-name>\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--experimental-vars-template VARS.fd SHA256] [--private-disk | --dynamic-disk]"
             );
             Ok(())
         }
@@ -614,6 +795,57 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn virt_ram_can_cross_4g_without_high_devices() {
+        for (tcg, experimental) in [(false, false), (false, true), (true, true)] {
+            for mib in [2048, 3072] {
+                assert!(boot_machine(tcg, experimental, mib).ends_with(",highmem=off"));
+            }
+            for mib in [3328, 4096, 8192] {
+                assert!(boot_machine(tcg, experimental, mib).ends_with(
+                    ",highmem=on,highmem-redists=off,highmem-ecam=off,highmem-mmio=off"
+                ));
+            }
+        }
+        assert_eq!(
+            boot_machine(true, false, 4096),
+            "virt,gic-version=3,msi=gicv2m,acpi=on"
+        );
+    }
+    #[test]
+    fn guarded_drive_requires_a_file_backend_and_escapes_paths() {
+        let path = Path::new("vm,copy/disk.raw");
+        let guarded = nvme_drive(path, true, Some(storage::SYSTEM_RESERVE_BYTES));
+        assert!(guarded.ends_with("offset=0,size=68719476736,file.driver=file,file.morph-reserve=21474836480,file.filename=vm,,copy/disk.raw"));
+        assert!(
+            nvme_drive(path, true, None)
+                .ends_with("offset=0,size=68719476736,file=vm,,copy/disk.raw")
+        );
+        assert!(!nvme_drive(path, false, None).contains("size="));
+    }
+
+    #[test]
+    fn disk_boot_omits_optical_devices() {
+        let mut cmd = Command::new("qemu");
+        let disk = BootMedia::InstalledDisk;
+        assert!(disk.iso().is_none() && disk.system());
+        disk.configure_optical(&mut cmd, disk.iso());
+        assert_eq!(cmd.get_args().count(), 0);
+
+        let iso = Path::new("sample,copy.iso");
+        let install = BootMedia::Install(iso);
+        assert!(install.system());
+        install.configure_optical(&mut cmd, install.iso());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], "-drive");
+        assert_eq!(
+            args[1],
+            "if=none,media=cdrom,format=raw,readonly=on,id=install,file=sample,,copy.iso"
+        );
+        assert_eq!(args[3], "usb-storage,drive=install,bootindex=1");
+        assert!(!BootMedia::Smoke(iso).system());
+    }
+
     #[test]
     fn pe_parser_validates_architecture() {
         let mut bytes = vec![0u8; 128];

@@ -90,10 +90,23 @@ pub fn run(
     command: &mut Command,
     memory_mib: u64,
     storage_dir: &std::path::Path,
+    tpm: Option<crate::process::TpmPipes>,
+    dynamic: Option<&crate::storage::dynamic::Disk>,
 ) -> std::io::Result<ExitStatus> {
-    crate::storage::check_space(storage_dir, 0).map_err(std::io::Error::other)?;
+    match dynamic {
+        Some(disk) => disk.admit(storage_dir),
+        None if crate::storage::is_system_lab(storage_dir) => {
+            Err("System reserve requires a guarded sparse disk".into())
+        }
+        None => crate::storage::check_space(storage_dir, 0),
+    }
+    .map_err(std::io::Error::other)?;
+    let check_storage = || match dynamic {
+        Some(disk) => disk.check_running(storage_dir),
+        None => crate::storage::check_space(storage_dir, 0),
+    };
     let job = Job::create(memory_mib)?;
-    let child = crate::process::spawn(command, job.0)?;
+    let child = crate::process::spawn(command, job.0, tpm)?;
     // A low-frequency host reserve watchdog complements the commit limit.
     // Under sustained critical pressure terminate this VM only, not other apps.
     let mut low_samples = 0;
@@ -119,7 +132,7 @@ pub fn run(
                 "VM stopped after three consecutive critical host RAM samples (<512 MiB)",
             ));
         }
-        if let Err(error) = crate::storage::check_space(storage_dir, 0) {
+        if let Err(error) = check_storage() {
             drop(job);
             let _ = child.wait();
             return Err(std::io::Error::other(format!(
@@ -153,7 +166,7 @@ mod tests {
             "-Command",
             "Start-Sleep -Seconds 30",
         ]);
-        let child = crate::process::spawn(&command, job.0).unwrap();
+        let child = crate::process::spawn(&mut command, job.0, None).unwrap();
         drop(job);
         for _ in 0..100 {
             if child.try_wait().unwrap().is_some() {
