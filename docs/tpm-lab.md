@@ -1,6 +1,6 @@
 # Native ARM64 software TPM investigation
 
-The pinned QEMU build disables TPM emulation on Windows in `meson.build`. Its existing emulator backend requires Unix socket descriptor passing, so enabling its build flag alone is insufficient. The host's physical TPM must never be attached to a guest.
+The unmodified pinned QEMU build disables TPM emulation on Windows in `meson.build`. Its existing emulator backend requires Unix socket descriptor passing, so enabling its build flag alone is insufficient. The host's physical TPM must never be attached to a guest.
 
 The Microsoft/TCG TPM 2.0 reference implementation is a candidate for a native software core. Its simulator uses a TCP protocol, and its CMake build is experimental. The repository describes it as reference/test code, not a production security boundary.
 
@@ -42,11 +42,82 @@ The native worker recovered an acknowledged NV value from the parent after force
 
 Limitations: single trusted writer, no rollback prevention, no host power-cut test, and no protection against hostile code running as the same user. Python may retain plaintext in memory. A real integration must use the VM lock, secure the VM identity and parent directories, and plan for Windows profile loss or migration. The test parent does not expose storage controls to QEMU.
 
+### Command-only relay and locality
+
+`tools/tpm_relay_lab.py` is the disposable test supervisor for the opt-in QEMU backend. A trusted harness selects the worker, state directory, UUID and fresh/restore policy. The supervisor holds an exclusive Windows file handle from before loading the checkpoint until after worker exit. Cooperating parents cannot run two writers for one UUID. This lab lock does not replace the managed VM lock or protect against arbitrary same-user processes.
+
+The frontend pipe accepts only one locality byte (0–4), big-endian 32-bit packet length and a TPM 2.0 packet (10–4096 bytes). Replies are a big-endian length and one TPM packet, including genuine TPM errors. The supervisor validates framing and forwards a separate `L` message to the worker. The worker obtains the command locality through the libtpms callback. Legacy `C` commands always use locality 0. Only the supervisor sees the checkpoint and acknowledges it after a successful commit. The lab exits on invalid framing, worker or storage failure. The private mode still caps commands at 128; checkpoint mode caps them at 4096. The standalone worker watchdog is 20 seconds. The diskless boot experiment uses a 300-second worker watchdog and a maximum 240-second guest test, not a long-running VM service.
+
+Run the following with a trusted native build of the current worker in a private directory on Windows ARM64. The manual `libtpms-lab.yml` workflow also runs these checks. No simulator port, physical TPM, VM files or guest are needed.
+
+```powershell
+py -3.14 -B tools/verify_tpm_worker.py $worker
+py -3.14 -B tools/verify_tpm_checkpoint.py $worker
+py -3.14 -B tools/verify_tpm_state.py $worker
+py -3.14 -B tools/verify_tpm_relay.py $worker
+```
+
+Local Snapdragon X testing used the pinned libtpms revision, Visual Studio LLVM 22.1.3 targeting native AArch64 Windows GNU, MSYS2 ARM64 dependencies and the lab portability changes. This was a separate direct compilation (including skipping the unused `<endian.h>` include in `Volatile.c` on Windows), not a new CI result. PCR 19 extension succeeded at localities 2 and 3 and returned `TPM_RC_LOCALITY` elsewhere, including a legacy command immediately after locality 2. The worker completed 256 consecutive clock reads. A second supervisor was denied while the first held the state; after terminating the first supervisor without export, a new process recovered its acknowledged NV value. Invalid frontend framing and worker control messages returned no response and left the encrypted file unchanged.
+
+**Guest baseline:** the tested ARM64 WinPE `10.0.26100.9457` image lacks `tpmtool`. Use `tools/launcher_smoke.py --boot-security tpm-acpi` with the [pinned dual-gate boot](secure-boot-lab.md#four-gib-cold-boots) for an independent enumeration check. The no-TPM build reported the `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\MSFT0101` key missing. An ACPI key alone indicates enumeration, not functional TPM commands, measured boot or attestation.
+
+## Windows QEMU backend
+
+The `sp804-dual-tpm` variant in `.github/workflows/qemu-lab.yml` adds `tools/patch_qemu_tpm.py` after the SP804 and dual-VP patches and explicitly enables TPM. This Windows-only experiment builds `tools/qemu_tpm_morph.inc` as the sole TPM backend. The launcher supplies two dedicated pipe handles; QEMU uses the normal `tpm-tis-device` and ARM `virt` ACPI tables. The physical host TPM is never attached. QMP exposes neither pipe handles nor checkpoint controls. A broken transport latches failure rather than retrying commands whose commit status is unknown. Migration and a second startup in the same process are unsupported.
+
+Local build: pinned QEMU `20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746`, MSYS2 CLANGARM64 23.1.7, native Windows ARM64. The local tools-only environment used the matching source archive with its earlier host-origin change reversed, Python's Windows `Scripts` directory and no optional install-tree symlinks. The local executable SHA-256 was `dfdf7c516013e974538a1e46bbe89229962b4bc843e2235845f277bf473f1d80`. This is not an Actions build or a pin for other packages.
+
+### Reproduce with trusted lab binaries
+
+1. Use Windows ARM64 Python 3.13+ with no other MORPH or QEMU process running. First run `py -3.14 -B tools/verify_qemu_tpm.py $qemu $worker` on **trusted local binaries**. This directly executes both paths. The stopped 128 MiB TCG machines have no guest code running, media, network or installer. QMP must report exactly the `morph` backend and a single `tpm-tis` device. Separate qtest processes exercise the FIFO at `0x0c000000`. On Snapdragon X, startup, family 2.0, SHA-256 PCR 10 extend/read, PCR 19 locality rejection/acceptance and a persistent NV write passed. A new QEMU, relay and worker recovered the NV value and had a clear PCR 10. This is a **cold process** test, not a guest reset.
+2. For the [enrolled diskless WinPE profile](secure-boot-lab.md#enrolled-winpe-cold-boot), substitute this variant's QEMU and independent `SHA256SUMS` pin. Use `--dual-gate --cpus 2 --memory-mib 2048 --boot-seconds 210 --trace-io --tpm-lab-worker $worker $workerDigest --boot-security tpm-driver` and the usual explicit local references. Use an **absent** `%LOCALAPPDATA%\MORPH\vms\tpm-lab-<id>` directory and a new private capture directory for each attempt. The controller creates a new identity; never use this path to recover an existing VM. Run the controller with Python 3.13+ as well. The worker fingerprint is SHA-256 over the lowercase ASCII filename, NUL and raw SHA-256 digest for every adjacent EXE/DLL, sorted by lowercase name. Obtain the expected fingerprint independently from the trusted build, e.g. from the project root:
+
+   ```powershell
+   py -3.14 -B -c "import sys; from pathlib import Path; sys.path.insert(0,'tools'); from verify_qemu_tpm import worker_digest; print(worker_digest(Path(sys.argv[1])))" $worker
+   ```
+
+3. The controller checks backend and device inventory before input and requires a successful startup and PCR extension before recording acceptance. Review the console manually. `--boot-security tpm-acpi` and `--boot-security secureboot` are separate fixed queries. The supervisor records aggregate counts only, not TPM packets, secrets or raw state. Keep all VM directories, logs and frames private.
+
+### WHPX evidence and limitations
+
+An initial WHPX test with the default physical-presence interface failed during device realization (`failed to unmap GPA range`). Its optional RAM window is 1024 bytes, below WHPX page granularity. Using `ppi=off` omits that auxiliary interface, not the TPM FIFO or Secure Boot. This variant does not support guest physical-presence operations. Two other launches were rejected by the clock gate; the gate was not relaxed.
+
+Three subsequent cold boots used the 2023 optical copy, secure SP804 firmware, fresh enrolled flash, 2048 MiB and two WHPX VPs. No private disk or network was attached. Each reported 162 TPM transactions, one successful Startup and 84 successful PCR extensions, then clean QMP shutdown. On the two runs with return-code grouping, five non-success responses were `0x18b` (first handle not valid for the use): one NV_Read, two ReadPublic and two NV_ReadPublic. These were TPM responses, not pipe failures. No inference about the missing objects is made.
+
+| WinPE query | Gate attempt | Setup observed | Visually reviewed result |
+|---|---:|---:|---|
+| `tpm-acpi` | 9 | 46.0 s | `ACPI\MSFT0101\1` present |
+| `secureboot` | 11 | 45.8 s | `UEFISecureBootEnabled REG_DWORD 0x1` |
+| `tpm-driver` | 39 | 45.8 s | `pnputil` identified Trusted Platform Module 2.0, `Status: Started`, `Driver Name: tpm.inf` |
+
+This establishes driver startup in WinPE and real TPM activity during boot. It does not attribute all commands to Windows, validate an event log against PCRs, prove Setup eligibility or demonstrate persistent Windows installation.
+
+## Combined 4 GiB cold boots
+
+One disposable VM on Snapdragon X ran the secure firmware, read-only updated ARM64 ISO, two WHPX VPs, **4096 MiB**, a private 256 MiB raw NVMe fixture and the software TPM together. The first run created the identity. Three subsequent, independent launcher/QEMU/worker processes reopened the same disk, private variable flash and DPAPI-protected permanent TPM state. Each boot matched Setup, prompt and `ver`, passed the VM lock contention test and offline file check, and quit via QMP. No networking, physical TPM or host disk was attached.
+
+| Diagnostic | Clock attempt | Setup observed | TPM commands | Reviewed WinPE result |
+|---|---:|---:|---:|---|
+| `--nvme-proof create` | 3 | 45.93 s | 162 | One file copied, prompt returned after dismount |
+| `--nvme-proof read` | 6 | 45.88 s | 150 | `MORPH NVME PRIVATE WRITE TEST 01` read back |
+| `--boot-security secureboot` | 32 | 45.78 s | 150 | `UEFISecureBootEnabled REG_DWORD 0x1` |
+| `--boot-security tpm-driver` | 26 | 45.79 s | 150 | Trusted Platform Module 2.0, `Started`, `tpm.inf` |
+
+Each session recorded one successful Startup and 84 successful PCR extensions. The initial run had five `0x18b` responses as above; each restored session retained one `NV_Read` (`0x14e`) returning `0x18b`. These are TPM status codes, not transport failures. The copy recorded 8 writes (7680 bytes); the read recorded 13 reads (169984 bytes) with zero writes. Neither reported a disk I/O error. The minimum sampled available host RAM across all four runs was 1700 MiB. Console verification was manual, not inferred from QMP or an exit code.
+
+### Repeat this test
+
+Use the trusted binaries, artifact pins, enrolled firmware, reference frames and `--tpm-lab-worker` from [the diskless procedure](#reproduce-with-trusted-lab-binaries). Use an **absent** `%LOCALAPPDATA%\MORPH\vms\nvme-lab-tpm-<id>` path, not a preexisting disk or diskless VM. Use 1–31 lowercase letters, digits or hyphens for the ID. Require at least 5120 MiB available host RAM. For all four passes set `--dual-gate --cpus 2 --memory-mib 4096 --boot-seconds 210 --private-disk --verify-lock --trace-io` and exactly one of the diagnostic options in the table, in order. Keep the same VM path but use a new private capture directory each time. Follow the [NVMe verification steps](nvme-lab.md#procedure). A failed initial pass may leave an incomplete fixture; use a new name rather than reinitializing it.
+
+The first pass writes a create-only `tpm.identity` binding the TPM UUID, worker fingerprint, QEMU manifest pin and disk/flash file IDs and lengths. The firmware pair has its own binding. The launcher checks these under the VM lock, refuses to silently omit the TPM, and requires existing flash on restore. The relay locks the checkpoint before QEMU can inherit the pipes. On first boot it now exports the newly manufactured permanent state, commits it with user-scoped DPAPI and reloads it into the command worker before signalling readiness. Thus even a clock rejection before the first TPM command can leave a restorable identity. The standalone relay test proves this zero-command case. A fresh boot report describes the provisioning decision, not whether the command worker started from bytes. Each boot has a distinct summary file. Missing or damaged state must not produce a ready signal or a replacement TPM. The identity record detects accidental substitutions, not in-place modifications, rollback or hostile same-user changes. This is a cold boot from the **ISO**, not a guest reset, a system disk boot or a test of Windows installation eligibility.
+
+For the [dynamic NVMe fixture](nvme-lab.md#dynamic-ntfs-storage) use `--dynamic-disk` instead of `--private-disk` and a new `nvme-lab-tpm-dyn-<id>` name. The combined test still requires 4096 MiB. After a rejected first launch, `--nvme-proof retry` requests the same copy on the existing fixture only if the proof is absent, the original marker is intact, and all TPM, flash and disk bindings validate. Use a new capture directory. Never use `create` on an existing VM or regenerate a lost TPM. Older incomplete runs without a saved checkpoint cannot be recovered this way.
+
 ## Required subsequent gates
 
 1. Verify entropy failure handling and durable recovery across host failures. Do not substitute mock TPM responses for a guest's TPM.
 2. Restrict and authenticate local IPC ownership, separate state management from guest commands, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
-3. Integrate the Windows-compatible backend with QEMU's TPM frontend and ARM64 ACPI/device model. Test real TPM startup, capabilities, PCR extend/read, NV state and reboot persistence.
+3. Add a separate installation profile with sufficient real storage, safe guest shutdown/restart handling and a disk-only path. Verify Windows boots without the ISO and retains the same TPM and firmware state.
 4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.
 5. Independently verify signed UEFI boot, key enrollment, measured boot and Windows guest TPM recognition. Secure Boot and measured boot are separate checks. No installation requirement bypass is part of this plan.
 

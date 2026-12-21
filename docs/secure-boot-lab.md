@@ -44,6 +44,40 @@ python tools/patch_arm64_iso.py C:\Media\Windows11.iso --create # new Windows11.
 
 No admin rights or mounts are needed. The tool streams a sibling copy, verifies its SHA-256 and boot-image digest and refuses overwrite. Keep space for one extra ISO plus an 8 GiB reserve. A local copy passed read-back verification; this is not a Windows boot test. Keep all images private.
 
-## Next gate
+## Enrolled WinPE cold boot
 
-Use current Windows ARM64 media with a Windows UEFI CA 2023 boot path or prepare a **separate** updated ISO via [Microsoft KB5053484](https://support.microsoft.com/help/5053484). Validate it against this policy before a full WHPX WinPE run. Do not remove revocations, disable Secure Boot, or change host firmware to make older media pass. The TPM backend and operating system installation are separate gates.
+On Snapdragon X, `verify_boot_enforcement.py` with `--iso` pointing to the separate 2023 optical copy repeated both unsigned controls (executed with empty variables, rejected with enrollment). Enrolled firmware accepted the updated ISO's EFI load and attempted start. This TCG test did not send keys.
+
+A separate WHPX cold boot used the [pinned dual-gate package](native-timer-investigation.md#experimental-qemu-dual-vp-clock-gate), secure SP804 code, a fresh private copy of the enrolled template, and the updated ISO read-only. Use `tools/launcher_smoke.py` with these pins, local reference frames and `--dual-gate --cpus 2 --memory-mib 1536 --boot-seconds 210 --boot-security secureboot --trace-io`. No guest disk, network or TPM was attached. The clock check passed on attempt 22. QMP reported 1536 MiB. Setup, prompt and version matched at 61.0, 67.8 and 72.3 seconds respectively.
+
+Visual review at 98.5 seconds confirmed WinPE `10.0.26100.9457` reported **`UEFISecureBootEnabled REG_DWORD 0x1`** under `HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State`. The harness only captures the result; it does not interpret the text. QMP shutdown completed cleanly. Offline PK/KEK/db/dbx lengths still matched the enrolled inventory. This is evidence for this boot only, not measured boot, firmware write protection or a Windows installation.
+
+Do not remove revocations, disable Secure Boot, or change host firmware to make older media pass.
+
+### Four GiB cold boots
+
+Six subsequent two-VP WHPX cold boots on the same host used the same pinned artifacts, enrolled template and updated ISO, `--memory-mib 4096 --boot-seconds 240` and a 5120 MiB job cap. Each required at least 5120 MiB available before launch. QMP reported 4096 MiB base RAM and no hotplugged memory on all six. Each reached Setup, matched the prompt and `ver`, then exited cleanly through QMP. Use a new capture directory for every pass.
+
+| Diagnostic | Clock attempt | Setup (s) | `ver` (s) | Reviewed result |
+|---|---:|---:|---:|---|
+| `--boot-security secureboot` | 31 | 46.0 | 57.3 | Same private variables as the 1536 MiB boot; `UEFISecureBootEnabled = 0x1` |
+| `--memory-map` | 30 | 45.8 | 57.2 | WinPE reported physical RAM above the 32-bit boundary |
+| `--nvme-proof create` | 10 | 61.0 | 72.4 | Fresh disposable fixture, one file copied |
+| `--nvme-proof read` | 18 | 45.8 | 57.2 | Same disk and flash, exact marker read back |
+| `--boot-security tpm` | 32 | 60.9 | 72.5 | `tpmtool` unavailable; inconclusive |
+| `--boot-security tpm-acpi` | 9 | 61.4 | 72.8 | No `ACPI\MSFT0101` registry entry, as expected without a TPM backend |
+
+The diskless runs reused the original private flash. The [two NVMe runs](nvme-lab.md#four-gib-retest) used their own enrolled private flash. These are separate observations, not automatic assertions about each console or an in-place reset test.
+
+`--memory-map` issues a fixed guest `reg query` for `.Translated` under `HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory`. The captured ARM64 `REG_RESOURCE_LIST` contained one full descriptor and six 20-byte partial descriptors, each type 3 with flags 0. Reading their little-endian 64-bit starts and 32-bit lengths gave the following byte ranges (start, length):
+
+```text
+0x040000000  0xfe918000
+0x13e91a000  0x000d4000
+0x13e9ef000  0x00131000
+0x13eba0000  0x00060000
+0x13f170000  0x00a90000
+0x13ffe0000  0x00020000
+```
+
+The non-overlapping ranges total 4086.17578125 MiB and end at `0x140000000` exclusive, consistent with 4096 MiB starting at 1 GiB minus reserved holes. This measures the guest's physical resource map, not free RAM or Windows Setup eligibility. No guest TPM, installed system or sustained clock guarantee is implied.

@@ -1,0 +1,33 @@
+# MORPH: Windows 11 Home ARM64 clean-install checkpoint
+
+**2026-12-17, 23:27 IST. Paused for host disk headroom; no VM running.** Windows Setup reached **11% installing**. There was **no first guest restart and no ISO-free installed Windows/OOBE/desktop boot**. Do not mistake the controller's successful evidence collection for guest success: its result records launcher exit 1.
+
+## Bound run
+- Checkout: `C:\DEV\morph`, main at `07e7aff42745` with existing local changes. Nothing staged, committed, or pushed.
+- Disposable guest: `%LOCALAPPDATA%\MORPH\vms\win11-lab-install-20261217-225320`; native two-vCPU WHPX, 4 GiB guest RAM, private sparse 64 GiB disk, virtual TPM and persistent firmware retained; network and physical disk attachment disabled. Do not delete/reinitialize this guest, its TPM, its firmware, or previous trial guests.
+- Pinned launcher: `target/system-handoff-20261217/release/morph.exe`, SHA-256 `d36a223566356758bdd35d02eb9cee08c4dd3a04961519a5fa1e0bbcc3226acc`. QEMU package under `target/gate-summary-20261217-220426/qemu-package`, manifest `de154c41cc61f4255ab8ab82cdcf59c2c5c56916785f8607483f320dd176912e`; TPM package under `target/gate-summary-20261217-220034/tpm-package`, fingerprint `de2882b79387a00c67fb78e134a0ae1bea947c091e98dabcb535ae1f2e9013c7`.
+- Normal interactive route: official no-product-key choice, Windows 11 Home, Apr 2024 Microsoft Windows license terms explicitly authorized by operator/user, then verified sole destination Disk 0, 64.0 GB total and unallocated. No product key, activation, login, identity bypass, or network.
+- Live timeline: 23:13:09 cold launch; dual-vCPU clock gate accepted on attempt 31. 23:15:48 terms accepted (visible document pixels matched the reviewed April 2024 screen; only cursor differed). 23:16:11 sole destination confirmed. 23:17:01 actual Install. 23:27:06 final capture/result. The program recorded healthy TPM restore, one startup, 84 PCR extensions, 152 commands, and 2,599 MiB minimum host RAM. TPM was *not* the final failure.
+
+## Why it stopped
+The native **full remaining sparse growth plus 25 GiB** watchdog stopped this VM. Its exact log says 89,914 MiB available vs 89,923 MiB needed. That is a 9 MiB shortfall against the conservative runway, not a full host disk. Post-shutdown snapshot: ~87.81 GiB free, ~1.214 GiB allocated to the 64 GiB guest file. Guard stayed enabled throughout. Never reduce it to force a run.
+
+A preceding setup attempt used a hard-coded five-minute virtual TPM worker under a longer controller. Only the restored managed system-guest path now takes a validated 60–3,600s session with a bounded 90s worker startup/exit allowance. Other TPM smoke windows remain 300s/20s. Immediate transport-failure monitoring was added. All 10 targeted TPM/profile tests passed, and the worker was verified alive past eight minutes on this run. No new native binary or host security changes were needed for that fix.
+
+## Partial disk, read only
+Verified both GPT header and table CRCs without mounting the guest. Protective MBR and three GPT entries: 200 MiB EFI, 16 MiB Microsoft reserved, ~65,318 MiB basic data. The EFI volume is formatted FAT32, but there is **no EFI directory, Windows Boot Manager (bootmgfw.efi), EFI/Microsoft/Boot/BCD, or ARM64 fallback bootaa64.efi**. There is no evidence of a completed first Setup stage. Never use this partially written disk as a blank installer target; do not try to manufacture boot files, rewrite partitions, weaken identity checks, or assume the percentage resumes.
+
+Microsoft's [Windows Setup process](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-setup-installation-process) puts copying the image before preparing boot information and entering online configuration. Its [/Finalize reference](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-setup-command-line-options#finalize) applies to downlevel updates, explicitly not Setup started from WinPE. No documented in-place continuation for this interrupted clean-image copy was identified. A fresh blank retry is the supported course for this lab. A genuine complete guest-requested restart is the point to try the same VM disk-only with the ISO removed; validate a real OOBE or sign-in frame, distinguishing either from a logged-in desktop.
+
+## Resume only with headroom
+
+**Historical settings below.** The current [system boot procedure](system-boot-lab.md) supersedes the launcher path, headroom threshold and disk-only invocation in this checkpoint. The current guarded system profile retains a 20 GiB reserve and requires at least 52 GiB free after preparation, instead of the later full-growth retry's 84 GiB threshold. The preservation and fresh-target requirements still apply.
+1. Keep this disk and all older scratch guests intact. The two older signature-only disks are not blank either. Confirm no MORPH/QEMU job is running and no overlapping heavy build. Never boot a physical disk.
+2. Fresh blank system target requires **at least 89 GiB** available **after** preparation, plus **at least 5,120 MiB RAM** immediately before launching. Aim for 91 GiB or more in practice; at the post-stop reading, reclaiming roughly 3–4 GiB would permit that cushion. Never auto-delete files. Relocating a bound guest by copying its raw disk invalidates its identity.
+3. Follow `docs/system-boot-lab.md`: provision an entirely new `win11-lab-*` target, inventory its single 64 GB free disk, verify zero allocated bytes before and after, bind fresh guest TPM/firmware, and back up only required small metadata. Use the pinned executable/package paths and the corrected bounded system controller; no unsecured alternate accelerator or unreviewed image. Confirm current capacity before every phase.
+4. If space remains below the threshold, wait. Once a fresh run really reaches guest reset, use a separate `disk-boot` with the **same** disk, TPM and firmware, no ISO, and validate QMP inventory and what the screen actually shows. Stop before sign-in or optional agreements.
+
+## Evidence
+- Initial blank inventory: `target/gate-summary-20261217-220426/inventory-20261217-225320/acceptance.json`.
+- Main run folder: `target/system-handoff-20261217/install-max-watchdog-225320/`. `input-0010.png` (license), `input-0011.png` (single blank destination), `input-0013.png` (Install confirmation), `latest.png` (last observed 11%), `launcher-stderr.log` (reserve failure) and `result.json` (exit/TPM evidence).
+- SHA-256: `latest.png` = `c6411364b99f0b98aee430dc6c0e8374ef6a8131da0bd8b02fee44ff0893533c`; `result.json` = `6bf745146b1cee6d0c44ba8428293f11ef879d656bb3460bfc50e84c59db274e`; `launcher-stderr.log` = `14d756da36decf76fde0f4d9d777e1bd8e071dfdd761d7f1295275c2c6eb3644`.

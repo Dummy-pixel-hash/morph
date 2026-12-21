@@ -1,6 +1,6 @@
 # Bounded QCOW2 storage experiment
 
-**Lab only.** The normal launcher still accepts only managed, fully allocated raw disks. The lab creates its own temporary image, never an existing VM or physical drive. It does not attempt to install Windows.
+**QCOW2 lab only.** The launcher uses managed raw disks, either fully allocated or [explicitly sparse on NTFS](nvme-lab.md#dynamic-ntfs-storage). It does not attach QCOW2. The lab creates its own temporary image, never an existing VM or physical drive. It does not attempt to install Windows.
 
 ```powershell
 python tools/bounded_disk_lab.py target/dual-ci-49135284492 --paused-inventory
