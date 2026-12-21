@@ -7,7 +7,8 @@ import types
 import unittest
 from unittest.mock import patch
 
-from launcher_smoke import (block_progress, check_storage_inventory, local_path_key,
+from launcher_smoke import (block_progress, check_memory_inventory, check_storage_inventory, local_path_key,
+                            validate_dynamic_probe,
                             origin_environment, check_origin_marker, check_dual_gate, reviewed_frame_matches,
                             winpe_acceptance)
 from summarize_whpx_profile import parse, summarize
@@ -68,6 +69,53 @@ class BootProgressTests(unittest.TestCase):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_storage_only_dynamic_probe_is_separate(self):
+        from enroll_lab_keys import CODE, ENROLLED
+        options = dict(dual_gate=True, memory_mib=1536, verify_lock=True, trace_io=True,
+                       nvme_proof='create', diskpart=False, vm=pathlib.Path('nvme-lab-dyn-01'),
+                       experimental_hashes=['a' * 64, CODE], experimental_vars_template=['a', ENROLLED])
+        validate_dynamic_probe(types.SimpleNamespace(**options))
+        for change in [dict(vm=pathlib.Path('nvme-lab-tpm-dyn-01')), dict(nvme_proof='retry'),
+                       dict(verify_lock=False), dict(experimental_vars_template=None), dict(trace_io=False)]:
+            with self.assertRaises(ValueError):
+                validate_dynamic_probe(types.SimpleNamespace(**(options | change)))
+
+    def test_fixed_guest_ram(self):
+        ram = {'base-memory': 4 * 1024**3}
+        check_memory_inventory(ram, 4096)
+        check_memory_inventory({**ram, 'plugged-memory': 0}, 4096)
+        for bad in ({}, {'base-memory': 3 * 1024**3}, {**ram, 'plugged-memory': 1024**2}):
+            with self.assertRaises(RuntimeError):
+                check_memory_inventory(bad, 4096)
+
+    def test_sparse_exception_is_specific_to_a_capped_private_disk(self):
+        import json
+        from nvme_fixture import DYNAMIC_SIZE
+        path = r'C:\lab\disk.raw'
+        graph = {'driver': 'raw', 'size': str(DYNAMIC_SIZE), 'offset': '0',
+                 'file': {'driver': 'file', 'filename': path}}
+        disk = {'drv': 'raw', 'ro': False, 'backing_file_depth': 0,
+                'image': {'actual-size': 65536, 'virtual-size': DYNAMIC_SIZE}}
+        blocks = [{'device': 'install', 'inserted': {'drv': 'raw', 'ro': True, 'backing_file_depth': 0}},
+                  {'device': 'private-disk', 'inserted': disk}]
+        def configure(spec):
+            disk['file'] = disk['image']['filename'] = 'json:' + json.dumps(spec)
+        configure(graph)
+        check_storage_inventory(blocks, True, False, path)
+        with self.assertRaises(RuntimeError):
+            check_storage_inventory(blocks, True, False)
+        for wrong in [dict(offset='1'), dict(size='512'), dict(driver='qcow2'), dict(backing='other'),
+                      dict(file={'driver': 'host_device', 'filename': path}),
+                      dict(file={'driver': 'file', 'filename': path + '.other'})]:
+            configure(graph | wrong)
+            with self.assertRaises(RuntimeError):
+                check_storage_inventory(blocks, True, False, path)
+        configure(graph)
+        for size in [-1, DYNAMIC_SIZE + 1, None]:
+            disk['image']['actual-size'] = size
+            with self.assertRaises(RuntimeError):
+                check_storage_inventory(blocks, True, False, path)
+
     def test_reject_unexpected_media_and_backing_files(self):
         def block(name, read_only):
             return {"device": name, "inserted": {"ro": read_only, "drv": "raw",
@@ -164,16 +212,22 @@ class WinpeTests(unittest.TestCase):
         self.run_commands(True)
 
     def test_nvme_proof_commands_only_after_version(self):
-        for mode in ('create', 'read'):
+        for mode in ('create', 'retry', 'read'):
             with self.subTest(mode=mode):
                 self.run_commands(True, mode)
 
     def test_security_queries_after_version_require_review(self):
-        for query in ('secureboot', 'tpm'):
+        for query in ('secureboot', 'tpm', 'tpm-acpi', 'tpm-driver'):
             with self.subTest(query=query):
                 self.run_commands(True, security=query)
 
-    def run_commands(self, dual, proof=None, security=None):
+    def test_memory_map_only_after_version_requires_review(self):
+        self.run_commands(True, memory_map=True)
+
+    def test_system_inventory_only_lists_disks_after_version(self):
+        self.run_commands(True, disk_inventory=True)
+
+    def run_commands(self, dual, proof=None, security=None, memory_map=False, disk_inventory=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             vm = root / "vm"
@@ -189,7 +243,8 @@ class WinpeTests(unittest.TestCase):
             args = types.SimpleNamespace(vm=vm, capture_dir=captures, boot_seconds=100,
                 setup_reference=references["setup"], prompt_reference=references["prompt"],
                 version_reference=references["version"], diskpart=not dual, dual_gate=dual,
-                allow_reviewed_frames=True, nvme_proof=proof, boot_security=security)
+                allow_reviewed_frames=True, nvme_proof=proof, boot_security=security, memory_map=memory_map,
+                disk_inventory=disk_inventory)
             import hashlib, json
             approved = hashlib.sha256(b'diskpart').hexdigest()
             (captures / 'approved-frames.json').write_text(json.dumps({'diskpart-start': [approved]}))
@@ -201,7 +256,7 @@ class WinpeTests(unittest.TestCase):
             def execute(name, params=None):
                 if name == 'query-blockstats':
                     return [{'device': 'private-disk', 'stats': {'failed_wr_operations': 0,
-                            'failed_rd_operations': 0, 'wr_bytes': 512 if proof == 'create' else 0}}]
+                            'failed_rd_operations': 0, 'wr_bytes': 512 if proof in ('create', 'retry') else 0}}]
                 if name == "screendump":
                     pathlib.Path(params["filename"]).write_bytes(screen[0].encode())
                 elif name == "send-key":
@@ -217,39 +272,65 @@ class WinpeTests(unittest.TestCase):
                             command = "".join(typed)
                             typed.clear()
                             commands.append(command)
+                            if disk_inventory and command != 'ver':
+                                self.assertEqual(screen[0], 'version')
+                                screen[0] = 'disk-output'
+                                return
+                            if memory_map and command != 'ver':
+                                self.assertEqual(screen[0], 'version')
+                                screen[0] = 'memory-output'
+                                return
                             if security and command != 'ver':
                                 self.assertEqual(screen[0], 'version')
                                 screen[0] = 'security-output'
                                 return
                             if proof and command != 'ver':
                                 self.assertEqual(screen[0], 'version' if len(commands) == 2 else 'copy')
-                                screen[0] = 'copy' if proof == 'create' and len(commands) == 2 else 'nvme-result'
+                                screen[0] = 'copy' if proof in ('create', 'retry') and len(commands) == 2 else 'nvme-result'
                                 return
                             if command == 'set number':
                                 self.assertEqual(screen[0], 'version')
                             screen[0] = {"ver": "version", "diskpart": "diskpart", 'set number': 'count',
                                          "list disk": "diskpart-result"}[command]
+                    elif keys == ['shift', 'backslash']:
+                        typed.append('|')
+                    elif keys == ['shift', 'apostrophe']:
+                        typed.append('"')
                     elif keys == ['shift', 'semicolon']:
                         typed.append(':')
                     else:
-                        typed.append({'spc': ' ', 'dot': '.', 'backslash': '\\', 'slash': '/'}.get(keys[0], keys[0]))
+                        typed.append({'spc': ' ', 'dot': '.', 'backslash': '\\', 'slash': '/', 'minus': '-'}.get(keys[0], keys[0]))
 
             with patch("launcher_smoke.time.monotonic", side_effect=lambda: clock[0]), \
                  patch("launcher_smoke.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = winpe_acceptance(args, execute, 0)
+            if disk_inventory:
+                self.assertEqual(commands, ['ver', 'echo list disk | diskpart'])
+                self.assertFalse(result['guest_output_verified'])
+                self.assertEqual(pathlib.Path(result['inventory_frame']).read_bytes(), b'disk-output')
+                return
+            if memory_map:
+                self.assertEqual(commands, ['ver', r'reg query "hklm\hardware\resourcemap\system resources\physical memory" /v .translated'])
+                self.assertFalse(result['guest_output_verified'])
+                self.assertEqual(pathlib.Path(result['memory_frame']).read_bytes(), b'memory-output')
+                return
             if security:
-                expected = (r'reg query hklm\system\currentcontrolset\control\secureboot\state /v uefisecurebootenabled'
-                            if security == 'secureboot' else 'tpmtool getdeviceinformation')
+                expected = {
+                    'secureboot': r'reg query hklm\system\currentcontrolset\control\secureboot\state /v uefisecurebootenabled',
+                    'tpm': 'tpmtool getdeviceinformation',
+                    'tpm-acpi': r'reg query hklm\system\currentcontrolset\enum\acpi\msft0101',
+                    'tpm-driver': r'pnputil /enum-devices /instanceid "acpi\msft0101\1"',
+                }[security]
                 self.assertEqual(commands, ['ver', expected])
                 self.assertFalse(result['guest_output_verified'])
                 self.assertEqual(result['security_query'], security)
                 self.assertEqual(pathlib.Path(result['security_frame']).read_bytes(), b'security-output')
                 return
             if proof:
-                expected = (r'if exist c:\morph.id copy c:\morph.id c:\proof.txt' if proof == 'create'
+                expected = (r'if exist c:\morph.id copy c:\morph.id c:\proof.txt' if proof in ('create', 'retry')
                             else r'type c:\proof.txt')
-                flush = [r'if exist c:\proof.txt fsutil volume dismount c:'] if proof == 'create' else []
+                flush = [r'if exist c:\proof.txt fsutil volume dismount c:'] if proof in ('create', 'retry') else []
                 self.assertEqual(commands, ['ver', expected, *flush])
                 self.assertFalse(result['guest_output_verified'])
                 self.assertEqual(pathlib.Path(result['proof_frame']).read_bytes(), b'nvme-result')

@@ -1,4 +1,4 @@
-"""Bounded launcher/QMP acceptance. Only --nvme-proof create requests a guest file write."""
+"""Bounded launcher/QMP acceptance. Only --nvme-proof create/retry request a guest file write."""
 import argparse
 import ctypes
 import hashlib
@@ -78,7 +78,33 @@ def block_progress(blocks):
     return result
 
 
-def check_storage_inventory(blocks, private_disk, persistent_flash):
+def check_memory_inventory(summary, memory_mib):
+    if (summary.get('base-memory') != memory_mib * 1024**2 or
+            summary.get('plugged-memory', 0) != 0):
+        raise RuntimeError(f'Unexpected RAM inventory for {memory_mib} MiB: {summary}')
+
+SYSTEM_RESERVE = 20 * 1024**3
+
+
+def check_dynamic_disk(image, expected_path, *, guarded=False):
+    from nvme_fixture import DYNAMIC_SIZE
+    spec = image.get('file', '')
+    if not spec.startswith('json:') or image['image'].get('filename') != spec:
+        raise RuntimeError('Dynamic disk must use an explicit raw ceiling')
+    graph = json.loads(spec[5:])
+    file = graph.pop('file', {})
+    if guarded and file.pop('morph-reserve', None) != str(SYSTEM_RESERVE):
+        raise RuntimeError('Missing or incorrect QEMU sparse write guard')
+    allocated = image['image'].get('actual-size')
+    if (graph != {'driver': 'raw', 'offset': '0', 'size': str(DYNAMIC_SIZE)} or
+            set(file) != {'driver', 'filename'} or file['driver'] != 'file' or
+            local_path_key(file['filename']) != local_path_key(expected_path) or
+            image['image'].get('virtual-size') != DYNAMIC_SIZE or
+            type(allocated) is not int or not 0 <= allocated <= DYNAMIC_SIZE):
+        raise RuntimeError('Unexpected dynamic disk graph, allocation or capacity')
+
+
+def check_storage_inventory(blocks, private_disk, persistent_flash, dynamic_path=None, *, guarded=False):
     """Reject unexpected attached media or backing chains in this lab profile."""
     expected = {"install": True}
     if private_disk:
@@ -95,7 +121,9 @@ def check_storage_inventory(blocks, private_disk, persistent_flash):
                 or image.get("drv") != "raw" or image.get("backing_file_depth") != 0
                 or image.get("backing_file")):
             raise RuntimeError(f"Unexpected block device or backing chain: {name}")
-        if name != "install" and image["image"].get("actual-size") != image["image"].get("virtual-size"):
+        if name == 'private-disk' and dynamic_path is not None:
+            check_dynamic_disk(image, dynamic_path, guarded=guarded)
+        elif name != "install" and image["image"].get("actual-size") != image["image"].get("virtual-size"):
             raise RuntimeError(f"Non-preallocated storage device: {name}")
         actual[name] = image
     if set(actual) != set(expected):
@@ -158,28 +186,41 @@ def winpe_acceptance(args, execute, start):
                              "hold-time": 100})
 
     security = getattr(args, 'boot_security', None)
-    security_command = {
+    memory_map = getattr(args, 'memory_map', False)
+    diagnostic_command = {
         'secureboot': r'reg query hklm\system\currentcontrolset\control\secureboot\state /v uefisecurebootenabled',
         'tpm': 'tpmtool getdeviceinformation',
+        'tpm-acpi': r'reg query hklm\system\currentcontrolset\enum\acpi\msft0101',
+        'tpm-driver': r'pnputil /enum-devices /instanceid "acpi\msft0101\1"',
     }.get(security)
+    if memory_map:
+        diagnostic_command = r'reg query "hklm\hardware\resourcemap\system resources\physical memory" /v .translated'
+    disk_inventory = getattr(args, 'disk_inventory', False)
+    if disk_inventory:
+        diagnostic_command = 'echo list disk | diskpart'
     proof = getattr(args, 'nvme_proof', None)
-    proof_command = {'create': r'if exist c:\morph.id copy c:\morph.id c:\proof.txt',
-                     'read': r'type c:\proof.txt'}.get(proof)
+    copy_proof = proof in ('create', 'retry')
+    proof_command = (r'if exist c:\morph.id copy c:\morph.id c:\proof.txt' if copy_proof else
+                     r'type c:\proof.txt' if proof == 'read' else None)
 
     flush_command = r'if exist c:\proof.txt fsutil volume dismount c:'
 
     def type_command(command):
         # Fixed diagnostic commands only, no caller-provided text.
         if command not in ('ver', 'diskpart', 'list disk', 'set number') and not (
-                (security_command and command == security_command and phase == 'version') or
+                (diagnostic_command and command == diagnostic_command and phase == 'version') or
                 (proof_command and command == proof_command and phase == 'version') or
-                (proof == 'create' and command == flush_command and phase == 'nvme-copy')):
+                (copy_proof and command == flush_command and phase == 'nvme-copy')):
             raise ValueError('Unexpected guest diagnostic')
         for char in command:
-            if char == ':':
+            if char == '|':
+                send('shift', 'backslash')
+            elif char == '"':
+                send('shift', 'apostrophe')
+            elif char == ':':
                 send('shift', 'semicolon')
             else:
-                send({' ': 'spc', '.': 'dot', '\\': 'backslash', '/': 'slash'}.get(char, char))
+                send({' ': 'spc', '.': 'dot', '\\': 'backslash', '/': 'slash', '-': 'minus'}.get(char, char))
             time.sleep(0.18)
         send("ret")
 
@@ -231,13 +272,14 @@ def winpe_acceptance(args, execute, start):
                 matched_s[phase] = round(elapsed, 3)
                 version_frame = frame
                 print(f"{elapsed:.1f}s: version reference matched", flush=True)
-                if security_command:
-                    type_command(security_command)
-                    phase, phase_start = 'security-result', time.monotonic()
+                if diagnostic_command:
+                    type_command(diagnostic_command)
+                    phase = 'disk-inventory' if disk_inventory else ('memory-result' if memory_map else 'security-result')
+                    phase_start = time.monotonic()
                     next_capture = phase_start + 10
                 elif proof_command:
                     type_command(proof_command)
-                    phase = 'nvme-copy' if proof == 'create' else 'nvme-result'
+                    phase = 'nvme-copy' if copy_proof else 'nvme-result'
                     phase_start = time.monotonic()
                     next_capture = phase_start + 5
                 elif getattr(args, 'dual_gate', False):
@@ -252,6 +294,13 @@ def winpe_acceptance(args, execute, start):
                 else:
                     return {"version_frame": str(frame), "version_reference_matched": True,
                             "matched_s": matched_s}
+            elif phase == 'disk-inventory' and now - phase_start >= 10:
+                return {'version_frame': str(version_frame), 'version_reference_matched': True,
+                        'inventory_frame': str(frame), 'guest_output_verified': False, 'matched_s': matched_s}
+            elif phase == 'memory-result' and now - phase_start >= 10:
+                print('Captured WinPE physical memory map; operator review required', flush=True)
+                return {'version_frame': str(version_frame), 'version_reference_matched': True,
+                        'memory_frame': str(frame), 'guest_output_verified': False, 'matched_s': matched_s}
             elif phase == 'security-result' and now - phase_start >= 10:
                 print('Captured WinPE security query; operator review required', flush=True)
                 return {'version_frame': str(version_frame), 'version_reference_matched': True,
@@ -265,7 +314,7 @@ def winpe_acceptance(args, execute, start):
             elif phase == 'nvme-result' and now - phase_start >= 5:
                 stats = block_progress(execute('query-blockstats'))['private-disk']
                 if (stats['failed_wr_operations'] or stats['failed_rd_operations'] or
-                        (proof == 'create' and not stats['wr_bytes'])):
+                        (copy_proof and not stats['wr_bytes'])):
                     raise RuntimeError('NVMe proof failed I/O checks')
                 return {'version_frame': str(version_frame), 'version_reference_matched': True,
                         'proof_frame': str(frame), 'guest_output_verified': False,
@@ -333,7 +382,35 @@ def verify_interruption(proc, cpu):
         kernel.CloseHandle(thread)
 
 
+def validate_dynamic_probe(args):
+    # This diagnostic is distinct from the 4 GiB TPM profile. Never use it
+    # to open a combined VM or to claim Windows installation eligibility.
+    from enroll_lab_keys import CODE, ENROLLED
+    if not (args.dual_gate and args.memory_mib in (1536, 2048, 4096) and args.verify_lock
+            and args.trace_io and args.nvme_proof in ('create', 'read') and not args.diskpart
+            and args.experimental_hashes and args.experimental_hashes[1] == CODE
+            and args.experimental_vars_template and args.experimental_vars_template[1] == ENROLLED
+            and re.fullmatch(r'nvme-lab-dyn-[a-z0-9-]{1,31}', args.vm.name)):
+        raise ValueError('Storage-only probe requires a separate enrolled nvme-lab-dyn- fixture, lock and trace')
+
+
 def run(args):
+    if args.system_disk:
+        if not args.tpm_lab_worker or args.nvme_proof or args.diskpart:
+            raise ValueError('System disk requires TPM and cannot use fixture commands')
+        args.dynamic_disk = True
+    if args.disk_inventory and not args.system_disk:
+        raise ValueError('Disk inventory is reserved for a system disk')
+    if args.nvme_proof == 'retry' and not (args.dynamic_disk and args.tpm_lab_worker):
+        raise ValueError('Retry requires a bound dynamic TPM fixture without a proof file')
+    if args.dynamic_disk:
+        if not args.tpm_lab_worker:
+            validate_dynamic_probe(args)
+            from verify_qemu_tpm import preflight, available_mib
+            preflight()
+            if available_mib() < args.memory_mib + 1024:
+                raise ValueError('Insufficient RAM for dynamic storage probe')
+        args.private_disk = True
     long_boot = args.boot_seconds is not None
     if long_boot:
         if not (60 <= args.boot_seconds <= 1200 and args.capture_dir and
@@ -350,12 +427,28 @@ def run(args):
         raise ValueError("Forced termination and timed firmware/WinPE boots are separate tests")
     if args.firmware_seconds and (long_boot or not 5 <= args.firmware_seconds <= 60 or not args.capture_dir):
         raise ValueError("Firmware capture requires 5–60 seconds, a new capture directory and no long boot")
-    if args.boot_security and not (args.dual_gate and args.experimental_vars_template
-                                   and not args.nvme_proof and not args.diskpart):
-        raise ValueError('Security query requires paired flash and a standalone gated dual boot')
-    if args.nvme_proof:
+    if (args.boot_security or args.memory_map) and not (
+            args.dual_gate and args.experimental_vars_template and not args.nvme_proof and not args.diskpart):
+        raise ValueError('Guest query requires paired flash and a standalone gated dual boot')
+    if args.tpm_lab_worker:
+        from verify_qemu_tpm import boot_pipes
+        with boot_pipes(args) as (pipes, summary, binding, fixture_id):
+            result = launch(args, env, long_boot, pipes, binding, fixture_id)
+        result['tpm_relay'] = summary
+    else:
+        result = launch(args, env, long_boot)
+    if long_boot:
+        (args.capture_dir / 'acceptance.json').write_text(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2), flush=True)
+    if not args.terminate_launcher:
+        print('PASS: hardware inventory, read-only installer, clean QMP shutdown.', flush=True)
+
+
+def launch(args, env, long_boot, pipes=None, binding=None, fixture_id=None):
+    if args.nvme_proof or fixture_id is not None:
         import nvme_fixture
-        fixture_id = nvme_fixture.prepare(args)
+        if fixture_id is None:
+            fixture_id = nvme_fixture.prepare(args)
     command = [
         str(args.morph), "boot-test", str(args.qemu), str(args.iso),
         str(args.vm), "--headless", "--experimental-firmware",
@@ -363,13 +456,18 @@ def run(args):
         "--memory-mib", str(args.memory_mib),
     ]
     if args.private_disk:
-        command.append("--private-disk")
+        command.append('--dynamic-disk' if args.dynamic_disk else '--private-disk')
     if args.tcg:
         command.append("--diagnostic-tcg")
     if args.experimental_hashes:
         command.extend(["--experimental-hashes", *args.experimental_hashes])
     if args.experimental_vars_template:
         command.extend(["--experimental-vars-template", *args.experimental_vars_template])
+    startup = None
+    if pipes:
+        handles, startup, ends = pipes
+        command.extend(['--experimental-tpm-pipes', *map(str, handles)])
+        command.extend(binding)
     messages = queue.Queue()
     stderr = None
     if args.capture_dir:
@@ -378,6 +476,7 @@ def run(args):
     start = time.monotonic()
     try:
         proc = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                startupinfo=startup, close_fds=True,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                 stderr=stderr, text=True, encoding="utf-8", errors="replace", bufsize=1)
     except Exception:
@@ -438,22 +537,32 @@ def run(args):
                 yield from pci_devices([bridge])
 
     try:
+        if pipes:
+            ends.close()
         greeting = receive(time.monotonic() + 20)
         if "QMP" not in greeting:
             raise RuntimeError(f"Unexpected QMP greeting: {greeting}")
         execute("qmp_capabilities")
+        if pipes:
+            from verify_qemu_tpm import check_inventory
+            check_inventory(execute)
+            print('PASS: one MORPH TIS TPM, no passthrough backend', flush=True)
         status = execute("query-status")
         if not status["running"]:
             raise RuntimeError(f"Guest not running: {status}")
         cpus = execute("query-cpus-fast")
         if len(cpus) != args.cpus or any(cpu["target"] != "aarch64" for cpu in cpus):
             raise RuntimeError(f"Unexpected CPU inventory: {cpus}")
+        memory = execute("query-memory-size-summary")
+        check_memory_inventory(memory, args.memory_mib)
         blocks = execute("query-block")
         devices = list(pci_devices(execute("query-pci")))
-        check_storage_inventory(blocks, args.private_disk, bool(args.experimental_vars_template))
+        dynamic_path = args.vm / 'disk.raw' if args.dynamic_disk else None
+        check_storage_inventory(blocks, args.private_disk, bool(args.experimental_vars_template), dynamic_path,
+                                guarded=bool(args.system_disk))
         if any((d.get("class_info", {}).get("class", 0) >> 8) == 2 for d in devices):
             raise RuntimeError("Unexpected PCI network adapter in isolated test")
-        print(json.dumps({"status": status, "cpus": cpus, "blocks": blocks,
+        print(json.dumps({"status": status, "cpus": cpus, "memory": memory, "blocks": blocks,
                           "pci": [{"id": d.get("qdev_id"), "class": d.get("class_info")}
                                   for d in devices]}, indent=2), flush=True)
         media = [b["inserted"] for b in blocks if b.get("device") == "install"]
@@ -469,16 +578,17 @@ def run(args):
             if (disk["drv"] != "raw" or disk["ro"] or disk.get("backing_file")
                     or disk["image"]["virtual-size"] != (args.vm / "disk.raw").stat().st_size):
                 raise RuntimeError(f"Unexpected private disk configuration: {disk}")
-            if args.nvme_proof and (disk['image']['virtual-size'] != nvme_fixture.SIZE or
+            if fixture_id is not None and not args.dynamic_disk and (disk['image']['virtual-size'] != nvme_fixture.SIZE or
                     local_path_key(disk['file']) != local_path_key(args.vm / 'disk.raw')):
                 raise RuntimeError('NVMe lab image is not the requested fixture')
             if args.verify_lock:
-                result = subprocess.run([str(args.morph), "disk-create", args.vm.name, "256"],
+                probe = ['disk-info', args.vm.name] if args.dynamic_disk else ['disk-create', args.vm.name, '256']
+                result = subprocess.run([str(args.morph), *probe],
                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                         capture_output=True, text=True, timeout=10)
                 if result.returncode == 0 or "VM lock unavailable" not in result.stderr:
-                    raise RuntimeError(f"Concurrent disk create was not rejected by VM lock: {result}")
-                print("Concurrent disk create rejected by exclusive VM lock.", flush=True)
+                    raise RuntimeError(f"Concurrent disk operation was not rejected by VM lock: {result}")
+                print("Concurrent disk operation rejected by exclusive VM lock.", flush=True)
         elif disks or nvme:
             raise RuntimeError("Unexpected disk attached")
         if args.experimental_vars_template:
@@ -502,6 +612,17 @@ def run(args):
             print(f'Dual-clock preflight accepted at attempt {gate_attempts}', flush=True)
         if long_boot:
             result = winpe_acceptance(args, execute, start)
+            result['qmp_memory_mib'] = memory['base-memory'] // 1024**2
+            if args.dynamic_disk:
+                final = check_storage_inventory(execute('query-block'), True, True, dynamic_path,
+                                                guarded=bool(args.system_disk))['private-disk']
+                initial_bytes = disk['image']['actual-size']
+                final_bytes = final['image']['actual-size']
+                if args.nvme_proof in ('create', 'retry') and final_bytes <= initial_bytes:
+                    raise RuntimeError('Sparse marker write did not demonstrate new allocation')
+                result['dynamic_disk'] = {'capacity_bytes': disk['image']['virtual-size'],
+                                          'initial_allocated': initial_bytes,
+                                          'final_allocated': final_bytes}
         if args.firmware_seconds:
             time.sleep(args.firmware_seconds)
             execute("screendump", {"filename": str((args.capture_dir / "firmware.ppm").resolve())})
@@ -512,19 +633,19 @@ def run(args):
             raise RuntimeError(f"Launcher exited {code}")
         if long_boot:
             if args.dual_gate:
+                if args.system_disk and b'MORPH sparse guard stopped writes' in gate_log.read_bytes():
+                    raise RuntimeError('System disk write guard tripped during inventory')
                 if check_dual_gate(gate_log.read_bytes()) != gate_attempts:
                     raise RuntimeError('Clock preflight changed during boot')
                 result['dual_gate_attempts'] = gate_attempts
             if args.host_origin is not None:
                 check_origin_marker(args.host_origin, (args.capture_dir / 'launcher-stderr.log').read_bytes())
                 result['host_origin'] = args.host_origin
-            if args.nvme_proof:
-                if nvme_fixture.check_fixture(args.vm, True) != fixture_id:
+            if fixture_id is not None:
+                if nvme_fixture.check_fixture(args.vm, True, args.dynamic_disk) != fixture_id:
                     raise RuntimeError('NVMe fixture identity changed')
                 result['offline_proof_verified'] = True
-            (args.capture_dir / 'acceptance.json').write_text(json.dumps(result, indent=2))
-            print(json.dumps(result, indent=2), flush=True)
-        print("PASS: hardware inventory, read-only installer, clean QMP shutdown.", flush=True)
+            return result
     finally:
         if proc.poll() is None:
             # Closing the launcher releases the job handle, terminating its QEMU child.
@@ -544,19 +665,31 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, required=True, type=pathlib.Path)
     parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--memory-mib", type=int, default=1024)
-    parser.add_argument("--private-disk", action="store_true")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument('--private-disk', action='store_true')
+    storage.add_argument('--dynamic-disk', action='store_true',
+                         help='Opt-in 64 GiB sparse NTFS fixture, storage-only or combined TPM profile')
+    storage.add_argument('--system-disk', choices=('create', 'restore'),
+                         help='Create or reopen a separate blank-layout 64 GiB dynamic Windows lab VM')
     parser.add_argument("--verify-lock", action="store_true")
     parser.add_argument("--terminate-launcher", action="store_true",
                         help="Force-close the launcher after inventory; disposable VM tests only")
     parser.add_argument("--tcg", action="store_true")
     parser.add_argument("--experimental-hashes", nargs=2, metavar=("MANIFEST_SHA256", "FIRMWARE_SHA256"))
     parser.add_argument("--experimental-vars-template", nargs=2, metavar=("VARS_IMAGE", "SHA256"))
+    parser.add_argument('--tpm-lab-worker', nargs=2, metavar=('EXE', 'PACKAGE_SHA256'),
+                        help='Private-pipe QEMU only: fresh diskless lab or bound 4096 MiB nvme-lab-tpm- fixture')
     parser.add_argument("--capture-dir", type=pathlib.Path)
     parser.add_argument("--boot-seconds", type=int)
-    parser.add_argument('--boot-security', choices=('secureboot', 'tpm'),
-                        help='Capture a fixed read-only WinPE security query for manual review')
-    parser.add_argument('--nvme-proof', choices=('create', 'read'),
-                        help='Create new disposable FAT16 VM for a fixed guest copy, or read its proof after cold boot')
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument('--boot-security', choices=('secureboot', 'tpm', 'tpm-acpi', 'tpm-driver'),
+                       help='Capture a fixed read-only WinPE security query for manual review')
+    query.add_argument('--disk-inventory', action='store_true',
+                       help='Capture a fixed read-only guest DiskPart list disk query on a Windows lab VM')
+    query.add_argument('--memory-map', action='store_true',
+                       help='Capture the WinPE physical memory resource list for manual review')
+    parser.add_argument('--nvme-proof', choices=('create', 'retry', 'read'),
+                        help='Create a disposable FAT16 fixture, retry the copy on a bound unused dynamic fixture, or read the proof')
     parser.add_argument('--dual-gate', action='store_true',
                         help='Require two-VP preflight; default diagnostic captures WinPE processor count')
     parser.add_argument('--host-origin', choices=('on', 'off'),
