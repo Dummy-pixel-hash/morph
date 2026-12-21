@@ -58,6 +58,29 @@ class NvmeFixtureTests(unittest.TestCase):
             with self.subTest(pos=pos), self.assertRaises(ValueError):
                 nv.inspect_disk(Image(buf), True)
 
+    def test_sparse_layout_and_proof_must_match(self):
+        class SparseImage(Image):
+            def seek(self, offset, whence=0):
+                if (offset, whence) == (0, 2):
+                    return nv.DYNAMIC_SIZE
+                return super().seek(offset, whence)
+
+        buf = fixture()
+        with self.assertRaises(ValueError):
+            nv.inspect_disk(SparseImage(buf), True, dynamic=True)
+        # Relocate both FATs, the directory and data by 87 sectors.
+        start = nv.MIB + 512
+        delta = 87 * 512
+        buf[start + delta:] = buf[start:-delta]
+        buf[start:start + delta] = bytes(delta)
+        struct.pack_into('<H', buf, nv.MIB + 14, 88)
+        nv.inspect_disk(SparseImage(buf), True, dynamic=True)
+        with self.assertRaises(ValueError):
+            nv.inspect_disk(SparseImage(buf), False, dynamic=True)
+        buf[nv.DATA + delta + 4096] ^= 1
+        with self.assertRaises(ValueError):
+            nv.inspect_disk(SparseImage(buf), True, dynamic=True)
+
     def test_never_create_outside_lab(self):
         args = types.SimpleNamespace(dual_gate=True, private_disk=True, verify_lock=True,
             trace_io=True, experimental_vars_template=['a', 'b'], nvme_proof='create')

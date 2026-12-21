@@ -1,4 +1,4 @@
-//! Conservative, local, fixed-size virtual disks for early device validation.
+//! Local raw NVMe disks: fully allocated by default, opt-in sparse NTFS.
 //! This is not protection against a malicious process running as the same user.
 use std::{
     env,
@@ -13,9 +13,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod dynamic;
+
 const MIB: u64 = 1024 * 1024;
 const MAX_DISK_MIB: u64 = 128 * 1024;
 const RESERVE_BYTES: u64 = 8 * 1024 * MIB;
+pub const SYSTEM_RESERVE_BYTES: u64 = 20 * 1024 * MIB;
 const DISK_NAME: &str = "disk.raw";
 const REPARSE: u32 = 0x400;
 const SPARSE: u32 = 0x200;
@@ -183,7 +186,7 @@ fn check_file(file: &fs::File, reject_allocation_flags: bool) -> Result<(), Stri
     Ok(())
 }
 
-fn check_full_allocation(file: &fs::File, expected: u64) -> Result<(), String> {
+fn standard_info(file: &fs::File) -> Result<FileStandardInfo, String> {
     let mut info: FileStandardInfo = unsafe { std::mem::zeroed() };
     if unsafe {
         GetFileInformationByHandleEx(
@@ -196,6 +199,11 @@ fn check_full_allocation(file: &fs::File, expected: u64) -> Result<(), String> {
     {
         return Err(io::Error::last_os_error().to_string());
     }
+    Ok(info)
+}
+
+fn check_full_allocation(file: &fs::File, expected: u64) -> Result<(), String> {
+    let info = standard_info(file)?;
     if info.end_of_file != expected as i64
         || info.allocation_size < info.end_of_file
         || info.number_of_links != 1
@@ -246,6 +254,14 @@ impl VmLock {
 }
 
 pub fn check_space(dir: &Path, requested: u64) -> Result<(), String> {
+    check_space_with_reserve(dir, requested, RESERVE_BYTES)
+}
+
+pub fn system_reserve(dir: &Path) -> Option<u64> {
+    is_system_lab(dir).then_some(SYSTEM_RESERVE_BYTES)
+}
+
+fn check_space_with_reserve(dir: &Path, requested: u64, reserve: u64) -> Result<(), String> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut available = 0u64;
     if unsafe {
@@ -259,11 +275,17 @@ pub fn check_space(dir: &Path, requested: u64) -> Result<(), String> {
     {
         return Err(io::Error::last_os_error().to_string());
     }
-    if available < requested.saturating_add(RESERVE_BYTES) {
+    check_available_space(available, requested, reserve)
+}
+
+fn check_available_space(available: u64, requested: u64, reserve: u64) -> Result<(), String> {
+    let required = requested.saturating_add(reserve);
+    if available < required {
         return Err(format!(
-            "Insufficient storage: {} MiB free; {} MiB required including 8 GiB reserve",
+            "Insufficient storage: {} MiB free; {} MiB required including {} GiB reserve",
             available / MIB,
-            (requested.saturating_add(RESERVE_BYTES)) / MIB
+            required / MIB,
+            reserve / (1024 * MIB)
         ));
     }
     Ok(())
@@ -300,6 +322,144 @@ pub fn private_disk(dir: &Path) -> Result<PathBuf, String> {
     }
     check_full_allocation(&file, len)?;
     Ok(path)
+}
+
+/// Bind a disposable TPM lab to the same host files across cold boots. Check
+/// under VmLock; file IDs detect replacement, not rollback or in-place edits.
+pub struct TpmBinding<'a> {
+    pub fresh: bool,
+    pub dynamic: bool,
+    pub id: &'a str,
+    pub worker: &'a str,
+}
+
+impl TpmBinding<'_> {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.len() != 32
+            || self.id.as_bytes()[12] != b'4'
+            || !matches!(self.id.as_bytes()[16], b'8' | b'9' | b'a' | b'b')
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !crate::artifacts::valid_digest(self.worker)
+            || self.worker.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err("Invalid TPM lab identity".into());
+        }
+        Ok(())
+    }
+
+    pub fn bind(&self, dir: &Path, manifest: &str, vars: &Path) -> Result<(), String> {
+        self.validate()?;
+        if !crate::artifacts::valid_digest(manifest)
+            || manifest.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err("Expected lowercase TPM lab manifest digest".into());
+        }
+        let file_id = |path: &Path| -> Result<String, String> {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            // The sparse disk has already passed dynamic::Disk::open under
+            // VmLock; retain strict allocation checks on the flash itself.
+            check_file(&file, !(self.dynamic && path == dir.join(DISK_NAME)))?;
+            let info = handle_info(&file)?;
+            Ok(format!(
+                "{:08x}:{:08x}{:08x}:{}",
+                info.volume,
+                info.index_high,
+                info.index_low,
+                file.metadata().map_err(|e| e.to_string())?.len()
+            ))
+        };
+        let expected = format!(
+            "MORPH-TPM-1\nid={}\nworker={}\nmanifest={}\ndisk={}\nflash={}\n",
+            self.id,
+            self.worker,
+            manifest,
+            file_id(&dir.join(DISK_NAME))?,
+            file_id(vars)?
+        );
+        let path = dir.join("tpm.identity");
+        if self.fresh {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(expected.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())
+        } else {
+            check_existing(&path)?;
+            if fs::metadata(&path).map_err(|e| e.to_string())?.len() != expected.len() as u64
+                || fs::read(path).map_err(|e| e.to_string())? != expected.as_bytes()
+            {
+                return Err("TPM, disk, flash or package identity mismatch".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn is_system_lab(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("win11-lab-"))
+}
+
+/// A combined lab must never silently launch without its original devices.
+pub fn check_tpm_profile(dir: &Path, binding: Option<&TpmBinding<'_>>) -> Result<(), String> {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let system = is_system_lab(dir);
+    let reserved = system || name.starts_with("nvme-lab-tpm-");
+    let identity = dir.join("tpm.identity");
+    let Some(binding) = binding else {
+        if reserved || identity.try_exists().map_err(|e| e.to_string())? {
+            return Err("Combined TPM lab requires its bound private devices".into());
+        }
+        return Ok(());
+    };
+    binding.validate()?;
+    let dynamic_name = system || name.starts_with("nvme-lab-tpm-dyn-");
+    let expected = if binding.dynamic {
+        dynamic::CAPACITY
+    } else {
+        256 * MIB
+    };
+    if !reserved
+        || dynamic_name != binding.dynamic
+        || fs::metadata(dir.join(DISK_NAME))
+            .map_err(|e| e.to_string())?
+            .len()
+            != expected
+    {
+        return Err("TPM fixture name or disk capacity does not match storage mode".into());
+    }
+    for path in [
+        identity,
+        dir.join("experimental-vars.fd"),
+        dir.join("experimental-vars.identity"),
+    ] {
+        if binding.fresh {
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err("Refusing to provision TPM over existing VM state".into()),
+            }
+        } else {
+            check_existing(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Bind new experimental NVRAM to its verified code and template hashes.
@@ -427,6 +587,12 @@ pub fn create_fixture(name: &str) -> Result<(), String> {
 
 fn create_raw(name: &str, mib: u64, fixture: bool) -> Result<(), String> {
     let bytes = size_bytes(mib)?;
+    if is_system_lab(Path::new(name))
+        || name.to_ascii_lowercase().starts_with("nvme-lab-tpm-dyn-")
+        || name.to_ascii_lowercase().starts_with("nvme-lab-dyn-")
+    {
+        return Err("Dynamic lab disks require --dynamic".into());
+    }
     if !valid_name(name) {
         return Err(
             "Invalid VM name; use 1–48 ASCII letters, digits, hyphens or underscores".into(),
@@ -483,6 +649,30 @@ fn create_raw(name: &str, mib: u64, fixture: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn system_admission_and_emergency_floor_are_separate() {
+        let gib = 1024 * MIB;
+        assert_eq!(RESERVE_BYTES, 8 * gib);
+        assert_eq!(SYSTEM_RESERVE_BYTES, 20 * gib);
+        assert_eq!(system_reserve(Path::new("WIN11-LAB-new")), Some(20 * gib));
+        assert_eq!(system_reserve(Path::new("nvme-lab-tpm-dyn-01")), None);
+        for (allocated, threshold) in [(0, 52), (3, 23), (63, 22), (64, 21)] {
+            let requested = dynamic::admission(allocated * gib, true);
+            assert!(
+                check_available_space(threshold * gib, requested, SYSTEM_RESERVE_BYTES).is_ok()
+            );
+            assert!(
+                check_available_space(threshold * gib - 1, requested, SYSTEM_RESERVE_BYTES)
+                    .is_err()
+            );
+            assert_eq!(
+                dynamic::admission(allocated * gib, false),
+                (64 - allocated) * gib
+            );
+        }
+        assert!(check_available_space(84380 * MIB, 0, SYSTEM_RESERVE_BYTES).is_ok());
+        assert!(check_available_space(20 * gib - 1, 0, SYSTEM_RESERVE_BYTES).is_err());
+    }
+    #[test]
     fn names_and_sizes() {
         for n in ["", "..", "a/b", "a\\b", "CON", "lpt9", "C:", "a.", "a b"] {
             assert!(!valid_name(n), "{n}");
@@ -495,6 +685,85 @@ mod tests {
         assert_eq!(size_bytes(65536).unwrap(), 65536 * MIB);
         assert_eq!(size_bytes(MAX_DISK_MIB).unwrap(), MAX_DISK_MIB * MIB);
         assert_eq!(std::mem::size_of::<FileStandardInfo>(), 24);
+    }
+    #[test]
+    fn reserved_dynamic_profiles_never_fall_back_to_fixed_disks() {
+        for name in [
+            "win11-lab-test",
+            "WIN11-LAB-test",
+            "nvme-lab-tpm-dyn-test",
+            "nvme-lab-dyn-test",
+        ] {
+            assert_eq!(
+                create_raw(name, 256, false).unwrap_err(),
+                "Dynamic lab disks require --dynamic"
+            );
+        }
+        assert!(check_tpm_profile(Path::new("Win11-Lab-test"), None).is_err());
+    }
+
+    #[test]
+    fn tpm_fixture_requires_the_same_devices_and_worker() {
+        let dir = env::temp_dir().join(format!(
+            "nvme-lab-tpm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let lock = VmLock::acquire(&dir).unwrap();
+        let disk = dir.join(DISK_NAME);
+        let vars = dir.join("experimental-vars.fd");
+        let create_disk = || fs::File::create(&disk).unwrap().set_len(256 * MIB).unwrap();
+        create_disk();
+        let mut binding = TpmBinding {
+            fresh: true,
+            dynamic: false,
+            id: "aaaaaaaaaaaa4aaaaaaaaaaaaaaaaaaa",
+            worker: &"b".repeat(64),
+        };
+        let manifest = "c".repeat(64);
+        assert!(check_tpm_profile(&dir, None).is_err());
+        check_tpm_profile(&dir, Some(&binding)).unwrap();
+        fs::write(&vars, b"flash").unwrap();
+        fs::write(dir.join("experimental-vars.identity"), b"identity").unwrap();
+        binding.bind(&dir, &manifest, &vars).unwrap();
+        assert!(check_tpm_profile(&dir, Some(&binding)).is_err());
+        binding.fresh = false;
+        check_tpm_profile(&dir, Some(&binding)).unwrap();
+        binding.bind(&dir, &manifest, &vars).unwrap();
+        assert!(binding.bind(&dir, &"d".repeat(64), &vars).is_err());
+        assert!(
+            TpmBinding {
+                worker: &"e".repeat(64),
+                ..binding
+            }
+            .bind(&dir, &manifest, &vars)
+            .is_err()
+        );
+        assert!(
+            TpmBinding {
+                id: "ffffffffffff4fff8fffffffffffffff",
+                ..binding
+            }
+            .bind(&dir, &manifest, &vars)
+            .is_err()
+        );
+        let saved_vars = dir.join("original.fd");
+        fs::rename(&vars, &saved_vars).unwrap();
+        fs::write(&vars, b"flash").unwrap();
+        assert!(binding.bind(&dir, &manifest, &vars).is_err());
+        fs::remove_file(&vars).unwrap();
+        fs::rename(&saved_vars, &vars).unwrap();
+        fs::rename(&disk, dir.join("original.raw")).unwrap();
+        create_disk();
+        assert!(binding.bind(&dir, &manifest, &vars).is_err());
+        fs::remove_file(&vars).unwrap();
+        assert!(check_tpm_profile(&dir, Some(&binding)).is_err());
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn full_allocation_checks_expected_length() {
