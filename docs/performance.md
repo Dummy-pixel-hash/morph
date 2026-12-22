@@ -27,6 +27,14 @@ Physical device assignment is later research, not a prerequisite for display or 
 
 For later comparisons, keep the build, firmware, vCPU/RAM, backing disk, power mode and screen workload constant. Separate boot, idle and interaction windows. Record stop reason and guard activity alongside the measurements. Never treat a resource stop as a completed benchmark.
 
+## B1: display baseline
+
+The system controller still uses QMP `screendump`. It hashes each fresh capture but reuses the last published PNG and its dimensions if the pixels and header are identical. A new input number is announced independently of image publication, including after a rejected action. This cuts redundant work on unchanged screens; it is not a real-time display backend.
+
+For the next transport prototype, keep the current guest `ramfb` device. In the pinned QEMU source, `hw/display/ramfb.c` calls `qemu_console_update_full`, so a refresh notification does not prove pixels changed. Evaluate a local display listener with bounded, latest-frame delivery rather than queueing screenshots. Keep display traffic off the QMP control stream and avoid network listeners. Test surface switches, stride, stale input and slow readers with synthetic frames before a live trial.
+
+Host GPU presentation of this framebuffer and guest 3D acceleration are different projects. The pinned tree's `hw/display/meson.build` checks for both virglrenderer and OpenGL for the virgl backend. A successful host build alone does not establish a signed Windows ARM64 graphics driver or accelerated guest rendering.
+
 ## Offline checks
 
 ```powershell

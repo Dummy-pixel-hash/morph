@@ -291,7 +291,8 @@ def run_qmp(a, process, expected_start, performance=None):
         with Image.open(a.optical_ref) as im:
             optical_ref = optical_prompt_image(im)
     action_index = 1
-    shown = None
+    published = None
+    announced = None
     low_memory = 0
     minimum = available_mib()
     deadline = time.monotonic()+a.maximum_seconds
@@ -350,27 +351,33 @@ def run_qmp(a, process, expected_start, performance=None):
             break
         tmp = a.capture_dir/'live.ppm'
         raw_hash = sha(tmp)
-        with Image.open(tmp) as im:
-            width, height = im.size
-            if optical_ref and im.size == optical_ref.size and not ImageChops.difference(
-                    optical_ref, optical_prompt_image(im)).getbbox():
-                copy = a.capture_dir/'reviewed-optical-confirmation.png'
-                require(not copy.exists(), 'Reviewed optical prompt already used')
-                im.save(copy)
-                execute('send-key', {'keys':[{'type':'qcode','data':'spc'}],'hold-time':100})
-                optical_ref = None
-                print('Observed pre-approved installer boot prompt; sent one optical boot key', flush=True)
-            if raw_hash != shown:
-                if not publish_frame(im, a.capture_dir):
-                    time.sleep(.25)
-                    continue
+        # A new action number needs a new announcement, not a new PNG.
+        # Still hash every fresh QMP capture before accepting any input.
+        changed = published is None or raw_hash != published[0]
+        if changed or optical_ref is not None:
+            with Image.open(tmp) as im:
+                if optical_ref and im.size == optical_ref.size and not ImageChops.difference(
+                        optical_ref, optical_prompt_image(im)).getbbox():
+                    copy = a.capture_dir/'reviewed-optical-confirmation.png'
+                    require(not copy.exists(), 'Reviewed optical prompt already used')
+                    im.save(copy)
+                    execute('send-key', {'keys':[{'type':'qcode','data':'spc'}],'hold-time':100})
+                    optical_ref = None
+                    print('Observed pre-approved installer boot prompt; sent one optical boot key', flush=True)
+                if changed:
+                    if not publish_frame(im, a.capture_dir):
+                        time.sleep(.25)
+                        continue
+                    published = (raw_hash, im.size)
+        width, height = published[1]
         if performance is not None:
             performance.frame(frame_started, dumped)
         control = a.capture_dir/f'action-{action_index:04}.json'
-        if raw_hash != shown:
+        if announced != (raw_hash, action_index):
             print(f'frame {width}x{height} {raw_hash} next={control.name}', flush=True)
-            shown = raw_hash
-        if control.exists():
+            announced = (raw_hash, action_index)
+        has_input = control.exists()
+        if has_input:
             require(not control.is_symlink() and control.stat().st_size <= 256, 'Invalid action file')
             try:
                 value = json.loads(control.read_bytes())
@@ -400,10 +407,9 @@ def run_qmp(a, process, expected_start, performance=None):
                 if performance is not None:
                     performance.dispatch.append(time.monotonic_ns() - dispatch_started)
                 print(f'accepted reviewed input {action_index-1:04}',flush=True)
-            shown = None
         if a.iso or low_memory:
             time.sleep(1)
-        elif shown is None:
+        elif has_input:
             time.sleep(.15)
         else:
             # Wake on a new action, then capture a fresh frame for validation.

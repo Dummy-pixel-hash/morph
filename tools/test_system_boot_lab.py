@@ -1,11 +1,13 @@
 """Offline regression tests for the Windows Setup -> cold boot checkpoint."""
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import system_boot_lab as lab
 
@@ -43,6 +45,63 @@ class ResourceTests(unittest.TestCase):
             memory.return_value = 5119
             disk.return_value.free += 1
             self.assertFalse(lab.check_resources('volume'))
+
+
+class FrameTests(unittest.TestCase):
+    def test_duplicate_frames_acknowledge_input_without_reencoding(self):
+        # Feed only in-memory QMP replies. No subprocess, guest or Pillow needed.
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            directory = Path(tmp)
+            args = SimpleNamespace(capture_dir=directory, vm=directory, iso=None,
+                                   optical_ref=None, maximum_seconds=60)
+            (directory/'launcher-stderr.log').write_bytes(
+                b'MORPH: dual clock bounds accepted attempt=1\nMORPH: dual clock preflight complete\n')
+            def action(index, frame, **fields):
+                (directory/f'action-{index:04}.json').write_text(json.dumps(
+                    dict(hash=hashlib.sha256(frame).hexdigest(), **fields)))
+            action(1, b'first', key='tab')
+            action(2, b'stale', key='ret')
+            action(3, b'changed', stop=True)
+            captures = iter((b'first', b'first', b'changed'))
+            process = MagicMock()
+            process.poll.return_value = None
+            process.wait.return_value = 0
+            commands = []
+            def request(line):
+                name = json.loads(line)['execute']
+                commands.append(name)
+                if name == 'screendump':
+                    (directory/'live.ppm').write_bytes(next(captures))
+            process.stdin.write.side_effect = request
+            replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2,
+                       {}, {}, {}, {}, {}, {}]
+            process.stdout = [json.dumps({'QMP': {}})] + [
+                json.dumps({'id': i, 'return': value}) for i, value in enumerate(replies, 1)]
+            image = MagicMock()
+            image.open.return_value.__enter__.return_value.size = (800, 600)
+            stack.enter_context(patch.dict('sys.modules', {'PIL': SimpleNamespace(Image=image, ImageChops=None)}))
+            stack.enter_context(patch.object(lab, 'check_inventory'))
+            stack.enter_context(patch.object(lab, 'validate_blocks', return_value=1))
+            stack.enter_context(patch.object(lab, 'available_mib', return_value=4096))
+            stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
+            stack.enter_context(patch.object(lab.time, 'sleep'))
+            def publish(im, path):
+                (path/'latest.png').write_bytes((path/'live.ppm').read_bytes())
+                return True
+            publish_mock = stack.enter_context(patch.object(lab, 'publish_frame', side_effect=publish))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            result = lab.run_qmp(args, process, 1)
+            self.assertEqual(result['reason'], 'operator-stop')
+            self.assertEqual(commands.count('screendump'), 3)
+            self.assertEqual(commands.count('send-key'), 1)
+            self.assertNotIn('query-blockstats', commands)
+            self.assertEqual(image.open.call_count, 2)
+            self.assertEqual(publish_mock.call_count, 2)
+            self.assertEqual((directory/'input-0001.png').read_bytes(), b'first')
+            self.assertEqual((directory/'latest.png').read_bytes(), b'changed')
+            self.assertIn('Rejected stale', output.getvalue())
+            for index in range(1, 4):
+                self.assertIn(f'next=action-{index:04}.json', output.getvalue())
 
 
 class HandoffTests(unittest.TestCase):
