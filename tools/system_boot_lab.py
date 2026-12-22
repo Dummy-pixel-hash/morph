@@ -226,7 +226,7 @@ def optical_prompt_image(im):
     return image
 
 
-def run_qmp(a, process, expected_start):
+def run_qmp(a, process, expected_start, performance=None):
     messages = queue.Queue()
     recent_events = deque(maxlen=32)
     serial = 0
@@ -256,7 +256,7 @@ def run_qmp(a, process, expected_start):
                 return message
             recent_events.append({'event': message['event'], 'data': message.get('data', {})})
 
-    def execute(name, arguments=None):
+    def execute(name, arguments=None, *, timeout=12):
         nonlocal serial
         serial += 1
         request = {'execute': name, 'id': serial}
@@ -264,7 +264,7 @@ def run_qmp(a, process, expected_start):
             request['arguments'] = arguments
         process.stdin.write(json.dumps(request)+'\n')
         process.stdin.flush()
-        until = time.monotonic()+12
+        until = time.monotonic()+timeout
         while time.monotonic() < until:
             reply = receive(until)
             if reply.get('id') == serial:
@@ -335,7 +335,14 @@ def run_qmp(a, process, expected_start):
                 execute('cont')
                 storage_paused = False
                 print('Storage recovered: resumed the same guest.', flush=True)
+            if performance is not None:
+                # Do not put the first counter query on the first-frame critical path.
+                if not low_memory and performance.first_frame_ms is not None:
+                    performance.sample(cpus, a.qemu, free_ram, execute)
+                frame_started = time.monotonic_ns()
             execute('screendump', {'filename': str(a.capture_dir/'live.ppm')})
+            if performance is not None:
+                dumped = time.monotonic_ns()
         except (EOFError, BrokenPipeError, queue.Empty):
             if process.poll() is None:
                 process.wait(timeout=5)
@@ -357,6 +364,8 @@ def run_qmp(a, process, expected_start):
                 if not publish_frame(im, a.capture_dir):
                     time.sleep(.25)
                     continue
+        if performance is not None:
+            performance.frame(frame_started, dumped)
         control = a.capture_dir/f'action-{action_index:04}.json'
         if raw_hash != shown:
             print(f'frame {width}x{height} {raw_hash} next={control.name}', flush=True)
@@ -371,6 +380,8 @@ def run_qmp(a, process, expected_start):
                 continue
             action_index += 1
             if not validate_action(value, raw_hash, width, height):
+                if performance is not None:
+                    performance.rejected += 1
                 print('Rejected stale or unsupported input', flush=True)
             elif 'stop' in value:
                 reason = 'operator-stop'
@@ -380,10 +391,14 @@ def run_qmp(a, process, expected_start):
                 record = a.capture_dir/f'input-{action_index-1:04}.png'
                 require(not record.exists(), 'An input capture already exists')
                 shutil.copyfile(a.capture_dir/'latest.png',record)
+                if performance is not None:
+                    dispatch_started = time.monotonic_ns()
                 if 'key' in value:
                     execute('send-key', {'keys':[{'type':'qcode','data':value['key']}],'hold-time':100})
                 else:
                     send_pointer(execute, value, width, height)
+                if performance is not None:
+                    performance.dispatch.append(time.monotonic_ns() - dispatch_started)
                 print(f'accepted reviewed input {action_index-1:04}',flush=True)
             shown = None
         if a.iso or low_memory:
@@ -464,13 +479,17 @@ def run(a):
     env['MORPH_EXPERIMENTAL_DUAL_GATE']='1'
     with boot_pipes(profile) as ((handles,startup,ends),summary,binding,_):
         with (a.capture_dir/'launcher-stderr.log').open('wb') as err:
+            performance = None
+            if a.profile:
+                from system_profile import SystemProfile
+                performance = SystemProfile()
             proc = subprocess.Popen(binary_recipe(a,handles,binding),env=env,startupinfo=startup,
                                     close_fds=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                     stderr=err,text=True,encoding='utf-8',errors='replace',
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             ends.close()
             try:
-                record=run_qmp(a,proc,allocated)
+                record=run_qmp(a,proc,allocated,performance)
                 record.update(iso_attached=bool(a.iso), initial_allocated=allocated,
                               vm_binding_sha256=binding_digest, launcher_sha256=a.morph_pin)
                 (a.capture_dir/'result-before-tpm.json').write_text(json.dumps(record,indent=2))
@@ -487,6 +506,11 @@ def run(a):
     except RuntimeError:
         record['gate_verified'] = False
     (a.capture_dir/'result.json').write_text(json.dumps(record, indent=2))
+    if performance is not None:
+        try:
+            performance.save(a.capture_dir)
+        except OSError:
+            print('Performance report could not be written', file=sys.stderr)
     print(json.dumps(record), flush=True)
     require(record['exit'] == 0, 'Launcher failed; the captured result is not a successful boot')
     require(record['gate_verified'], 'Clock gate changed during boot')
@@ -512,6 +536,7 @@ if __name__ == '__main__':
     p.add_argument('--manifest',required=True)
     p.add_argument('--worker-pin',required=True)
     p.add_argument('--maximum-seconds',type=int,default=900)
+    p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
     a=p.parse_args()
     require(60<=a.maximum_seconds<=SYSTEM_WINDOW_MAX,'Unsupported time budget')
     run(a)

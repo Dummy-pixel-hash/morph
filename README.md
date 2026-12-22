@@ -22,7 +22,7 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 - Hardware acceleration only for ARM64 guests; no silent fallback to CPU emulation.
 - User-provided Windows media and license; preserve host security settings.
 - First boot target: 2 vCPUs, 4 GiB guest RAM, sparse virtual disk, simple framebuffer. Validate Windows 11 TPM and UEFI requirements before installation.
-- Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims.
+- Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims. See the [optimization priorities and opt-in system profiler](docs/performance.md).
 - Keep VM storage out of the source repository and cloud-sync folders.
 
 ## Windows ARM64 installer

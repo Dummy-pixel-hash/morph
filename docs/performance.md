@@ -1,0 +1,36 @@
+# Performance work on Windows ARM64
+
+The installed disk reached Windows first-run setup and the network prompt. That is not a desktop benchmark. Do not boot a guest, run a hypervisor probe, attach devices or change the pinned VM to collect numbers without a specific request. The offline checks below need neither QEMU nor a VM.
+
+## Order of work
+
+| Priority | Work | Evidence needed before changing the default |
+| --- | --- | --- |
+| 1 · A1 | Separate host CPU, memory, NVMe, display and input costs | Repeatable baseline on the pinned profile; compare with profiling off |
+| 2–4 · B1, B2, B3 | Direct display, keyboard, then pointer | Frame pacing, interaction latency, correct key/button releases on focus loss |
+| 5 · A3 | Investigate clock and interrupt stalls | Correlate slow intervals with the [timer diagnostics](native-timer-investigation.md); keep clock admission intact |
+| 6–7 · C2, C1 | Signed ARM64 virtual Ethernet driver, then opt-in NAT | Driver loads under Secure Boot; no listener or network in the default profile |
+| 8 · C3 | GPU acceleration research | Establish host API, QEMU backend and signed guest-driver compatibility before promising guest 3D |
+| 9–12 · D1, A4, A2, A5 | Restart handling, memory, CPU, storage | Compare one change at a time; retain guard, TPM and persistence checks |
+
+Physical device assignment is later research, not a prerequisite for display or networking.
+
+## A1: optional system profile
+
+`tools/system_boot_lab.py` accepts `--profile` on an explicitly authorized [system lab](system-boot-lab.md) run. It does not change launcher arguments, pinning, RAM, devices, networking or the deadline. Without the flag there are no additional QMP requests, process queries or output files. On controller completion, look for `performance.json` beside the normal private `result.json`. The performance report contains numeric observations and fixed labels only; the surrounding directory still contains private screenshots and VM records. Keep it local. Performance data is never restart evidence.
+
+- `first_capture_ms` is time from just before launcher creation to the first prepared capture, **not** Windows boot time. The first capture may be blank. Measure setup or desktop milestones separately by reviewing the guest state.
+- After the first frame, at most once every five seconds of active sampling, the controller queries the process owning both QMP vCPU threads and checks its image path. It uses read-only Windows counters and one `query-blockstats` request. Sampling skips storage pauses and low-memory iterations. It adds no screenshots. The QMP reply budget for stats is 500 ms. Missing counters disable further periodic samples, not the VM safeguards. Check `sampling_error` before comparing runs.
+- `qemu_cpu_cores` and `controller_cpu_cores` are process user + kernel time divided by monotonic wall time (1.0 = one busy logical core). They exclude the separate viewer and are not total hypervisor load or guest CPU utilization. Working set and private commit are sampled QEMU bytes, reported as maxima in MiB, not total guest memory or virtualization overhead.
+- Disk rates use changes in completed operations, bytes and service time for `private-disk` over the actual sample window. They exclude optical media, firmware, backing nodes and screenshot writes. Mean request time is null when idle. This measures the observed workload, not peak SSD speed. No rate is reported with fewer than two samples. Pauses between samples count as elapsed wall time; compare only like workloads without pauses.
+- `screendump`, `frame_preparation` and `input_dispatch` report counts and nearest-rank p50/p95 milliseconds. Preparation includes hashing, decoding and publication where needed. Dispatch measures QMP acknowledgement, not key-to-photon latency. These counters do not measure viewer FPS, guest frame rate, or WHPX exits. Existing instrumented builds use `tools/summarize_whpx_profile.py` for exit windows; the guarded build is not assumed to include those probes.
+
+For later comparisons, keep the build, firmware, vCPU/RAM, backing disk, power mode and screen workload constant. Separate boot, idle and interaction windows. Record stop reason and guard activity alongside the measurements. Never treat a resource stop as a completed benchmark.
+
+## Offline checks
+
+```powershell
+py -3.14 -B -m unittest discover -s tools -p 'test_system*.py'
+```
+
+The counter tests use synthetic block statistics and, on Windows, two threads of the unit-test process. They do not launch a guest. No live baseline has been measured with this profiler.
