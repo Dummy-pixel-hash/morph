@@ -18,14 +18,44 @@ def patch(root):
     tools = Path(__file__).parent
     # Inline both fragments so the generated source diff is self-contained.
     viewer = '\n'.join((tools / name).read_text(encoding='utf-8')
-                       for name in ('morph_frame.h', 'qemu_ramfb_view.inc'))
-    replace('#include "qom/object.h"', '#include "qom/object.h"\n\n' + viewer.rstrip())
+                       for name in ('morph_frame.h', 'morph_input.inc', 'qemu_ramfb_view.inc'))
+    replace('#include "qom/object.h"', '''#include "qom/object.h"
+#include "ui/kbd-state.h"
+#include "system/runstate.h"
+
+''' + viewer.rstrip())
     replace('    bool use_legacy_x86_rom;', '''    bool use_legacy_x86_rom;
     bool morph_view;
     MorphView *view;''')
+    replace('static void ramfb_realizefn(DeviceState *dev, Error **errp)', '''static bool morph_get_input(Object *obj, Error **errp)
+{
+    MorphView *view = RAMFB(obj)->view;
+    return view && g_atomic_int_get(&view->input.enabled);
+}
+
+static void morph_set_input(Object *obj, bool enabled, Error **errp)
+{
+    MorphView *view = RAMFB(obj)->view;
+    if (!view) {
+        error_setg(errp, "MORPH display unavailable");
+        return;
+    }
+    g_atomic_int_set(&view->input.enabled, enabled);
+    if (!enabled) {
+        g_atomic_int_set(&view->input.ready, 0);
+        morph_input_reset(&view->input);
+        SetEvent(view->changed);
+    }
+}
+
+static void ramfb_realizefn(DeviceState *dev, Error **errp)''')
     replace('    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);\n}', '''    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);
     if (ramfb->state && ramfb->morph_view) {
         ramfb->view = morph_view_start(ramfb->con, errp);
+        if (ramfb->view) {
+            object_property_add_bool(OBJECT(dev), "x-morph-input",
+                                     morph_get_input, morph_set_input);
+        }
     }
 }
 
@@ -33,6 +63,9 @@ static void ramfb_unrealizefn(DeviceState *dev)
 {
     RAMFBStandaloneState *ramfb = RAMFB(dev);
 
+    if (ramfb->view) {
+        object_property_del(OBJECT(dev), "x-morph-input");
+    }
     morph_view_stop(ramfb->view);
     ramfb->view = NULL;
 }''')

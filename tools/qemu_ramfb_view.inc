@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Local, view-only Windows output for the standalone ramfb device. */
+/* Local Win32 output for standalone ramfb. Input starts disarmed. */
+#define MORPH_INPUT_STATE (WM_APP + 1)
 typedef struct MorphView {
     DisplayChangeListener listener;
     MorphFrame frame;
+    MorphInput input;
     HANDLE changed;
     HANDLE stop;
     gint refs;
@@ -45,8 +47,44 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)view);
     }
     if (view) {
+        MorphInput *input = &view->input;
         switch (msg) {
+        case MORPH_INPUT_STATE:
+            if (!g_atomic_int_get(&input->ready)) {
+                morph_cancel_capture(hwnd, input);
+            }
+            SetWindowTextW(hwnd, g_atomic_int_get(&input->ready) ?
+                           L"MORPH - ARM64 (local input)" : L"MORPH - ARM64 (view only)");
+            return 0;
+        case WM_KILLFOCUS:
+        case WM_CANCELMODE:
+            morph_cancel_capture(hwnd, input);
+            break;
+        case WM_CAPTURECHANGED:
+            if (input->captured) {
+                morph_cancel_capture(hwnd, input);
+            }
+            break;
+        case WM_KEYDOWN: case WM_KEYUP:
+        case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+            if (g_atomic_int_get(&input->ready) && GetFocus() == hwnd &&
+                morph_key(input, msg, wp, lp)) {
+                return 0;
+            }
+            break;
+        case WM_MOUSEMOVE: case WM_MOUSEWHEEL:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+            if (g_atomic_int_get(&input->ready) && GetFocus() == hwnd &&
+                morph_pointer(hwnd, input, &view->frame, msg, wp, lp)) {
+                return 0;
+            }
+            break;
         case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) {
+                morph_cancel_capture(hwnd, input);
+            }
             g_atomic_int_set(&view->visible, wp != SIZE_MINIMIZED);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
@@ -54,6 +92,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             morph_view_paint(hwnd, &view->frame);
             return 0;
         case WM_CLOSE:
+            morph_cancel_capture(hwnd, input);
             /* The controller owns the bounded stop, not the UI thread. */
             if (MessageBoxW(hwnd, L"Stop the VM now? This ends the lab session "
                             L"without a Windows shutdown. Unsaved work may be lost.",
@@ -66,6 +105,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            morph_cancel_capture(hwnd, input);
             g_atomic_int_set(&view->visible, 0);
             PostQuitMessage(0);
             return 0;
@@ -87,6 +127,7 @@ static gpointer morph_window_thread(gpointer opaque)
     RECT bounds = { 0, 0, 800, 600 };
     HWND hwnd;
     MSG msg;
+    bool ready = false;
 
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         goto failed;
@@ -114,6 +155,10 @@ static gpointer morph_window_thread(gpointer opaque)
             break;
         }
         if (result == WAIT_OBJECT_0 + 1) {
+            if (ready != g_atomic_int_get(&view->input.ready)) {
+                ready = !ready;
+                SendMessageW(hwnd, MORPH_INPUT_STATE, 0, 0);
+            }
             InvalidateRect(hwnd, NULL, FALSE);
         }
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -139,8 +184,15 @@ static void morph_refresh(DisplayChangeListener *listener)
     MorphView *view = container_of(listener, MorphView, listener);
     DisplaySurface *surface;
     bool changed;
+    bool was_ready = g_atomic_int_get(&view->input.ready);
+    int width = view->frame.width;
+    int height = view->frame.height;
 
     if (!g_atomic_int_get(&view->visible)) {
+        morph_input_pump(&view->input, listener->con, false);
+        if (was_ready) {
+            SetEvent(view->changed);
+        }
         qemu_console_listener_set_refresh(listener, 250);
         return;
     }
@@ -155,7 +207,11 @@ static void morph_refresh(DisplayChangeListener *listener)
     } else {
         changed = morph_frame_publish(&view->frame, NULL, 0, 0, 0);
     }
-    if (changed) {
+    /* Never apply queued clicks to a replacement screen geometry. */
+    bool resized = width != view->frame.width || height != view->frame.height;
+    morph_input_pump(&view->input, listener->con,
+                     view->frame.width > 0 && !(was_ready && resized));
+    if (changed || was_ready != g_atomic_int_get(&view->input.ready)) {
         /* Auto-reset event: a slow window consumes only the latest frame. */
         SetEvent(view->changed);
     }
@@ -174,6 +230,7 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
 
     view->refs = 1;
     InitializeSRWLock(&view->frame.lock);
+    InitializeSRWLock(&view->input.lock);
     view->changed = CreateEventW(NULL, FALSE, FALSE, NULL);
     view->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!view->changed || !view->stop) {
@@ -191,6 +248,7 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
         return NULL;
     }
     g_thread_unref(thread);
+    view->input.kbd = qkbd_state_init(con);
     qemu_console_register_listener(con, &view->listener, &morph_view_ops);
     return view;
 }
@@ -198,7 +256,10 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
 static void morph_view_stop(MorphView *view)
 {
     if (view) {
+        g_atomic_int_set(&view->input.ready, 0);
+        morph_release(&view->input, view->listener.con);
         qemu_console_unregister_listener(&view->listener);
+        qkbd_state_free(view->input.kbd);
         SetEvent(view->stop);
         morph_view_unref(view);
     }
