@@ -47,13 +47,12 @@ Host GPU presentation of this framebuffer and guest 3D acceleration are differen
 py -3.14 -B -m unittest discover -s tools -p 'test_system*.py'
 ```
 
-For a synthetic display test in a native Windows clang environment (no QEMU, visible window or guest):
+Run the Windows display checks in one command (clang, pkgconf, GLib development files and Rust required):
 
 ```powershell
-clang -Wall -Wextra -Werror tools/test_morph_frame.c -lgdi32 -luser32 -o target/frame-test.exe
-.\target\frame-test.exe
+py -3.14 -B tools/check_display.py
 ```
 
-The test checks stride, dropped updates while painting, surface changes, malformed dimensions, aspect ratio and offscreen pixel values. It does not exercise a live QEMU callback or window message loop.
+Use `--native-only` for just the two C tests. The first checks stride, dropped updates while painting, surface changes, malformed dimensions, aspect ratio and offscreen pixel values. The second feeds synthetic console surfaces through the actual listener and a hidden Win32 window thread. It tests minimize/restore, repeated updates, invalid formats, resize and bounded shutdown. It does not take screenshots, start QEMU or measure guest FPS. The full check also runs the Python system tests and the Rust launcher selection test.
 
 The counter tests use synthetic block statistics and, on Windows, two threads of the unit-test process. They do not launch a guest. No live baseline has been measured with this profiler.

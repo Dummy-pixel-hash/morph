@@ -65,8 +65,7 @@ jobs:
               python tools/patch_whpx_dual_gate.py qemu
               if [[ "$VARIANT" == sp804-dual-view ]]; then
                 python tools/patch_ramfb_view.py qemu
-                clang -Wall -Wextra -Werror tools/test_morph_frame.c -lgdi32 -luser32 -o frame-test.exe
-                ./frame-test.exe
+                python -B tools/check_display.py --native-only
               fi
               if [[ "$VARIANT" != sp804-dual-gate ]]; then
                 python tools/patch_qemu_tpm.py qemu
