@@ -27,11 +27,17 @@ Physical device assignment is later research, not a prerequisite for display or 
 
 For later comparisons, keep the build, firmware, vCPU/RAM, backing disk, power mode and screen workload constant. Separate boot, idle and interaction windows. Record stop reason and guard activity alongside the measurements. Never treat a resource stop as a completed benchmark.
 
-## B1: display baseline
+## B1: native display preview
 
-The system controller still uses QMP `screendump`. It hashes each fresh capture but reuses the last published PNG and its dimensions if the pixels and header are identical. A new input number is announced independently of image publication, including after a rejected action. This cuts redundant work on unchanged screens; it is not a real-time display backend.
+The default system controller still uses QMP `screendump`. It hashes each fresh capture but reuses the last published PNG and its dimensions if the pixels and header are identical. A new input number is announced independently of image publication, including after a rejected action. This cuts redundant work on unchanged screens; it is not a real-time display backend.
 
-For the next transport prototype, keep the current guest `ramfb` device. In the pinned QEMU source, `hw/display/ramfb.c` calls `qemu_console_update_full`, so a refresh notification does not prove pixels changed. Evaluate a local display listener with bounded, latest-frame delivery rather than queueing screenshots. Keep display traffic off the QMP control stream and avoid network listeners. Test surface switches, stride, stale input and slow readers with synthetic frames before a live trial.
+The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py` to the standalone `ramfb` device. The new property defaults off. Only an authorized disk-only `--native-view` controller run requests `--experimental-native-view` from the launcher, which sets `ramfb,x-morph-view=on`. The controller retains its QMP inventory, status, resource, clock and lifecycle checks, but never captures a screen or consumes input files in this mode. Neither the viewer nor the controller forwards keyboard or mouse input. Confirming window close requests an operator stop, **not a guest shutdown**. Missing or failed window creation stops the preview; there is no automatic fallback.
+
+**Do not replace a bound VM's package.** Its TPM identity includes the QEMU manifest. A future live trial requires a separately qualified fixture with its own reviewed Setup handoff and the same viewer-capable package throughout. No migration or pin override is provided.
+
+`hw/display/ramfb.c` reports whole-screen updates even for identical pixels. The listener requests a 33 ms refresh when visible and backs off when minimized. It compares active rows, excluding padding, and copies changes into a single private buffer. Contention with the Win32 paint thread drops a refresh rather than blocking emulation. An auto-reset event coalesces notifications; only the paint thread accesses GDI. The GUI scales the latest frame with letterboxing; resizing does not change guest resolution. No network endpoint, shared guest memory handle or extra process is needed.
+
+Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride up to 15,360 bytes are displayed. Unsupported surfaces clear the view. Pixel storage commits the largest frame seen so far (about 1.83 MiB at 800×600, at most 31.64 MiB), inside the existing job cap. The profiler still samples process and disk counters; capture and dispatch timings are empty in preview mode. No live frame rate, responsiveness or compatibility claim has been verified.
 
 Host GPU presentation of this framebuffer and guest 3D acceleration are different projects. The pinned tree's `hw/display/meson.build` checks for both virglrenderer and OpenGL for the virgl backend. A successful host build alone does not establish a signed Windows ARM64 graphics driver or accelerated guest rendering.
 
@@ -40,5 +46,14 @@ Host GPU presentation of this framebuffer and guest 3D acceleration are differen
 ```powershell
 py -3.14 -B -m unittest discover -s tools -p 'test_system*.py'
 ```
+
+For a synthetic display test in a native Windows clang environment (no QEMU, visible window or guest):
+
+```powershell
+clang -Wall -Wextra -Werror tools/test_morph_frame.c -lgdi32 -luser32 -o target/frame-test.exe
+.\target\frame-test.exe
+```
+
+The test checks stride, dropped updates while painting, surface changes, malformed dimensions, aspect ratio and offscreen pixel values. It does not exercise a live QEMU callback or window message loop.
 
 The counter tests use synthetic block statistics and, on Windows, two threads of the unit-test process. They do not launch a guest. No live baseline has been measured with this profiler.

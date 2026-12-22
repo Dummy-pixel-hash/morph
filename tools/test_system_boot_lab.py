@@ -48,6 +48,45 @@ class ResourceTests(unittest.TestCase):
 
 
 class FrameTests(unittest.TestCase):
+    def test_native_view_does_not_capture_or_consume_input(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            directory = Path(tmp)
+            args = SimpleNamespace(capture_dir=directory, vm=directory, iso=None,
+                                   optical_ref=None, maximum_seconds=60, native_view=True)
+            log = directory/'launcher-stderr.log'
+            gate = b'MORPH: dual clock bounds accepted attempt=1\nMORPH: dual clock preflight complete\n'
+            ready = gate + b'MORPH: native ramfb window created\n'
+            (directory/'action-0001.json').write_text('not an input')
+            stack.enter_context(patch.dict('sys.modules', {'PIL': None}))
+            stack.enter_context(patch.object(lab, 'check_inventory'))
+            stack.enter_context(patch.object(lab, 'validate_blocks', return_value=1))
+            memory = stack.enter_context(patch.object(lab, 'available_mib'))
+            stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
+            sleep = stack.enter_context(patch.object(lab.time, 'sleep'))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            for reason, ram, initial, polls in (
+                    ('operator-stop', 4096, ready, 1),
+                    ('display-unavailable', 4096, gate + b'MORPH: native ramfb window unavailable\n', 0),
+                    ('resource-guard', 850, ready, 2)):
+                log.write_bytes(initial)
+                memory.return_value = ram
+                sleep.side_effect = None
+                if reason == 'operator-stop':
+                    sleep.side_effect = lambda _: log.write_bytes(ready + b'MORPH: native ramfb close requested\n')
+                process = MagicMock()
+                process.poll.return_value = None
+                process.wait.return_value = 0
+                replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2,
+                           *([{'running': True}] * polls), {}, {}]
+                process.stdout = [json.dumps({'QMP': {}})] + [
+                    json.dumps({'id': i, 'return': value}) for i, value in enumerate(replies, 1)]
+                result = lab.run_qmp(args, process, 1)
+                self.assertTrue(result['native_view'])
+                self.assertEqual(result['reason'], reason)
+                commands = [json.loads(c.args[0])['execute'] for c in process.stdin.write.call_args_list]
+                self.assertEqual(commands[4:], ['query-status'] * polls + ['stop', 'quit'])
+                self.assertFalse((directory/'live.ppm').exists())
+
     def test_duplicate_frames_acknowledge_input_without_reencoding(self):
         # Feed only in-memory QMP replies. No subprocess, guest or Pillow needed.
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -142,6 +181,11 @@ class HandoffTests(unittest.TestCase):
                                iso=Path('windows.iso'))
         recipe = lab.binary_recipe(args, (10, 11), [])
         self.assertEqual(recipe[1:5], ['install-boot', 'qemu.exe', 'windows.iso', 'win11-lab-test'])
+        self.assertNotIn('--experimental-native-view', recipe)
+        args.native_view = True
+        with self.assertRaisesRegex(RuntimeError, 'disk-only'):
+            lab.binary_recipe(args, (10, 11), [])
+        args.native_view = False
         file = str(args.vm / 'disk.raw')
         spec = 'json:' + json.dumps(dict(driver='raw', size=str(lab.CAPACITY), offset='0',
                                          file={'driver':'file', 'filename':file, 'morph-reserve':str(lab.RESERVE)}))
@@ -164,8 +208,10 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.validate_blocks(disks, args)
         args.iso = None
-        self.assertEqual(lab.binary_recipe(args, (10, 11), [])[1:4],
-                         ['disk-boot', 'qemu.exe', 'win11-lab-test'])
+        disk_recipe = lab.binary_recipe(args, (10, 11), [])
+        self.assertEqual(disk_recipe[1:4], ['disk-boot', 'qemu.exe', 'win11-lab-test'])
+        args.native_view = True
+        self.assertEqual(lab.binary_recipe(args, (10, 11), []), disk_recipe + ['--experimental-native-view'])
         self.assertEqual(lab.validate_blocks(disks, args), 0)
         with self.assertRaises(RuntimeError):
             lab.validate_blocks(disks + [optical], args)

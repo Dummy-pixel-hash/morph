@@ -184,6 +184,9 @@ def binary_recipe(a, handles, binding):
         '--experimental-vars-template', str(a.vars), ENROLLED,
         '--experimental-tpm-pipes', *map(str, handles), *binding,
     ])
+    if getattr(a, 'native_view', False):
+        require(not a.iso, 'Native display preview requires disk-only boot')
+        command.append('--experimental-native-view')
     return command
 
 
@@ -285,7 +288,9 @@ def run_qmp(a, process, expected_start, performance=None):
     gate = check_dual_gate((a.capture_dir/'launcher-stderr.log').read_bytes())
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
-    from PIL import Image, ImageChops
+    native_view = getattr(a, 'native_view', False)
+    if not native_view:
+        from PIL import Image, ImageChops
     optical_ref = None
     if a.optical_ref:
         with Image.open(a.optical_ref) as im:
@@ -295,7 +300,8 @@ def run_qmp(a, process, expected_start, performance=None):
     announced = None
     low_memory = 0
     minimum = available_mib()
-    deadline = time.monotonic()+a.maximum_seconds
+    started = time.monotonic()
+    deadline = started + a.maximum_seconds
     reason = 'deadline'
     storage_paused = False
     storage_pauses = 0
@@ -307,7 +313,8 @@ def run_qmp(a, process, expected_start, performance=None):
         free_ram = available_mib()
         minimum = min(minimum, free_ram)
         low_memory = low_memory+1 if free_ram < 1024 else 0
-        if tpm_transport_failed(a.capture_dir/'launcher-stderr.log'):
+        log = a.capture_dir/'launcher-stderr.log'
+        if tpm_transport_failed(log):
             reason = 'tpm-transport-failed'
             break
         free = shutil.disk_usage(a.vm).free
@@ -316,9 +323,19 @@ def run_qmp(a, process, expected_start, performance=None):
         if low_memory >= 3 or transition == 'abort':
             reason = 'resource-guard'
             break
-        if GUARD_FAILURE in (a.capture_dir/'launcher-stderr.log').read_bytes():
+        stderr = log.read_bytes()
+        if GUARD_FAILURE in stderr:
             reason = 'storage-write-blocked'
             break
+        if native_view:
+            lines = stderr.splitlines()
+            if (b'MORPH: native ramfb window unavailable' in lines or
+                    (time.monotonic() - started > 10 and b'MORPH: native ramfb window created' not in lines)):
+                reason = 'display-unavailable'
+                break
+            if b'MORPH: native ramfb close requested' in lines:
+                reason = 'operator-stop'
+                break
         try:
             if transition == 'pause':
                 require(execute('query-status')['running'], 'Guest already stopped')
@@ -336,10 +353,17 @@ def run_qmp(a, process, expected_start, performance=None):
                 execute('cont')
                 storage_paused = False
                 print('Storage recovered: resumed the same guest.', flush=True)
-            if performance is not None:
-                # Do not put the first counter query on the first-frame critical path.
-                if not low_memory and performance.first_frame_ms is not None:
+            # Preview mode has no screenshot files or input channel. The same
+            # job, TPM, storage and memory guards still run every iteration.
+            if performance is not None and not low_memory:
+                if native_view or performance.first_frame_ms is not None:
                     performance.sample(cpus, a.qemu, free_ram, execute)
+            if native_view:
+                # Drain QMP events and detect transport closure without a frame dump.
+                execute('query-status')
+                time.sleep(1)
+                continue
+            if performance is not None:
                 frame_started = time.monotonic_ns()
             execute('screendump', {'filename': str(a.capture_dir/'live.ppm')})
             if performance is not None:
@@ -438,13 +462,14 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'storage-write-blocked'
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
-    return {'reason':reason,'exit':exit_code,'gate_attempt':gate,
+    return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'minimum_available_mib':minimum,'events':list(recent_events),
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
             'storage_guard_verified':True}
 
 
 def run(a):
+    require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
     preflight()
     for name in ('morph','qemu','worker','firmware','vars','vm','capture_dir'):
         setattr(a,name,getattr(a,name).absolute())
@@ -543,6 +568,7 @@ if __name__ == '__main__':
     p.add_argument('--worker-pin',required=True)
     p.add_argument('--maximum-seconds',type=int,default=900)
     p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
+    p.add_argument('--native-view', action='store_true', help='Disk-only Win32 preview; no screenshot or input files')
     a=p.parse_args()
     require(60<=a.maximum_seconds<=SYSTEM_WINDOW_MAX,'Unsupported time budget')
     run(a)

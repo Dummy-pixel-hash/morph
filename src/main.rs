@@ -198,6 +198,14 @@ impl<'a> BootMedia<'a> {
         !matches!(self, Self::Smoke(_))
     }
 
+    fn framebuffer(self, native_view: bool) -> Result<&'static str, String> {
+        match (self, native_view) {
+            (_, false) => Ok("ramfb"),
+            (Self::InstalledDisk, true) => Ok("ramfb,x-morph-view=on"),
+            _ => Err("Native display preview requires disk-boot".into()),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Smoke(_) => "installer smoke test",
@@ -243,6 +251,7 @@ fn boot_test(
     dir: &Path,
     tcg: bool,
     headless: bool,
+    native_view: bool,
     resources: &BootResources,
     experimental_firmware: Option<&Path>,
     private_disk: bool,
@@ -252,6 +261,7 @@ fn boot_test(
     tpm: Option<process::TpmPipes>,
     binding: Option<storage::TpmBinding<'_>>,
 ) -> Result<(), String> {
+    let framebuffer = media.framebuffer(native_view)?;
     // Installing or booting a populated disk is reserved for an already
     // bound, direct managed system-lab VM on the checked WHPX profile.
     if media.system()
@@ -438,7 +448,7 @@ fn boot_test(
     }
     cmd.args([
         "-device",
-        "ramfb",
+        framebuffer,
         "-device",
         if experimental_firmware.is_some() {
             "nec-usb-xhci"
@@ -635,6 +645,7 @@ fn run() -> Result<(), String> {
             };
             let mut tcg = false;
             let mut headless = false;
+            let mut native_view = false;
             let mut cpus = None;
             let mut memory = None;
             let mut experimental_firmware = None;
@@ -649,6 +660,7 @@ fn run() -> Result<(), String> {
                 match flag.to_str() {
                     Some("--diagnostic-tcg") if !tcg => tcg = true,
                     Some("--headless") if !headless => headless = true,
+                    Some("--experimental-native-view") if !native_view => native_view = true,
                     Some("--private-disk") if !private_disk => private_disk = true,
                     Some("--dynamic-disk") if !private_disk => {
                         dynamic = true;
@@ -759,6 +771,7 @@ fn run() -> Result<(), String> {
                 Path::new(&args[vm_index]),
                 tcg,
                 headless,
+                native_view,
                 &resources,
                 experimental_firmware,
                 private_disk,
@@ -822,6 +835,23 @@ mod tests {
                 .ends_with("offset=0,size=68719476736,file=vm,,copy/disk.raw")
         );
         assert!(!nvme_drive(path, false, None).contains("size="));
+    }
+
+    #[test]
+    fn native_view_is_explicit_and_disk_only() {
+        let iso = Path::new("sample.iso");
+        for media in [BootMedia::Smoke(iso), BootMedia::Install(iso)] {
+            assert_eq!(media.framebuffer(false).unwrap(), "ramfb");
+            assert!(media.framebuffer(true).is_err());
+        }
+        assert_eq!(
+            BootMedia::InstalledDisk.framebuffer(false).unwrap(),
+            "ramfb"
+        );
+        assert_eq!(
+            BootMedia::InstalledDisk.framebuffer(true).unwrap(),
+            "ramfb,x-morph-view=on"
+        );
     }
 
     #[test]
