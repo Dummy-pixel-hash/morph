@@ -31,7 +31,7 @@ For later comparisons, keep the build, firmware, vCPU/RAM, backing disk, power m
 
 The default system controller still uses QMP `screendump`. It hashes each fresh capture but reuses the last published PNG and its dimensions if the pixels and header are identical. A new input number is announced independently of image publication, including after a rejected action. This cuts redundant work on unchanged screens; it is not a real-time display backend.
 
-The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py` to the standalone `ramfb` device. The new property defaults off. Only an authorized disk-only `--native-view` controller run requests `--experimental-native-view` from the launcher, which sets `ramfb,x-morph-view=on`. The controller retains its QMP inventory, status, resource, clock and lifecycle checks, but never captures a screen or consumes input files in this mode. Neither the viewer nor the controller forwards keyboard or mouse input. Confirming window close requests an operator stop, **not a guest shutdown**. Missing or failed window creation stops the preview; there is no automatic fallback.
+The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py` to the standalone `ramfb` device. The new property defaults off. Only an authorized disk-only `--native-view` controller run requests `--experimental-native-view` from the launcher, which sets `ramfb,id=morph-ramfb,x-morph-view=on`. The controller retains its QMP inventory, status, resource, clock and lifecycle checks, but never captures a screen or consumes input files in this mode. The viewer remains read-only unless explicitly armed as described below. Confirming window close requests an operator stop, **not a guest shutdown**. Missing or failed window creation stops the preview; there is no automatic fallback.
 
 **Do not replace a bound VM's package.** Its TPM identity includes the QEMU manifest. A future live trial requires a separately qualified fixture with its own reviewed Setup handoff and the same viewer-capable package throughout. No migration or pin override is provided.
 
@@ -40,6 +40,14 @@ The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py`
 Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride up to 15,360 bytes are displayed. Unsupported surfaces clear the view. Pixel storage commits the largest frame seen so far (about 1.83 MiB at 800×600, at most 31.64 MiB), inside the existing job cap. The profiler still samples process and disk counters; capture and dispatch timings are empty in preview mode. No live frame rate, responsiveness or compatibility claim has been verified.
 
 Host GPU presentation of this framebuffer and guest 3D acceleration are different projects. The pinned tree's `hw/display/meson.build` checks for both virglrenderer and OpenGL for the virgl backend. A successful host build alone does not establish a signed Windows ARM64 graphics driver or accelerated guest rendering.
+
+## B2/B3: focused local input (experimental)
+
+For an explicitly authorized **manual** trial on a compatible test fixture, `--native-view --native-input` requests both the viewer and input. Neither flag is on by default. The controller checks the disk, TPM, vCPUs, memory, clock gate, window-ready marker and running state first. It then checks that `x-morph-input` is off, enables it via QMP and verifies readback. The title changes to `MORPH - ARM64 (local input)` when the display can accept events. No global keyboard hooks, clipboard, keystroke logging, synthetic controller input or network endpoint are used. This is not a sign-in or credential handling workflow.
+
+Only the focused viewer handles Win32 key and pointer messages. Scan codes preserve physical keys and extended modifiers; the guest handles its own layout and repeat. Windows keys and host shortcuts such as Alt+F4 are not grabbed. Mouse coordinates use the same letterboxed viewport as rendering. Presses outside it are ignored; captured drags clamp to the guest edge. Left, middle and right buttons use separate reports, and partial vertical wheel deltas accumulate.
+
+The UI thread coalesces adjacent pointer motion in a bounded queue. QEMU drains at most six events per refresh, with no lifetime input quota. Focus or capture loss, minimize, guest mode changes and overflow discard pending input and request releases. Paused guests defer releases until running. Guest keyboard layouts, USB queue behavior and live input latency remain unverified.
 
 ## Offline checks
 
@@ -53,6 +61,6 @@ Run the Windows display checks in one command (clang, pkgconf, GLib development 
 py -3.14 -B tools/check_display.py
 ```
 
-Use `--native-only` for just the two C tests. The first checks stride, dropped updates while painting, surface changes, malformed dimensions, aspect ratio and offscreen pixel values. The second feeds synthetic console surfaces through the actual listener and a hidden Win32 window thread. It tests minimize/restore, repeated updates, invalid formats, resize and bounded shutdown. It does not take screenshots, start QEMU or measure guest FPS. The full check also runs the Python system tests and the Rust launcher selection test.
+Use `--native-only` for just the two C tests. The first checks stride, dropped updates while painting, surface changes, malformed dimensions, aspect ratio and offscreen pixel values. The second feeds synthetic console surfaces through the actual listener and a hidden Win32 window thread. It tests minimize/restore, repeated updates, invalid formats, resize and bounded shutdown. It also delivers synthetic messages to that window with simulated focus, capture and QEMU input consumers, checking modifier, button, wheel, overflow and release behavior. It does not take screenshots, start QEMU or measure guest FPS. The full check also runs the Python system tests and the Rust launcher selection test.
 
 The counter tests use synthetic block statistics and, on Windows, two threads of the unit-test process. They do not launch a guest. No live baseline has been measured with this profiler.

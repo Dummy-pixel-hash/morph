@@ -229,6 +229,14 @@ def optical_prompt_image(im):
     return image
 
 
+def arm_native_input(execute):
+    # Only called after the bound disk, TPM, CPU, memory and clock checks.
+    prop = {'path': '/machine/peripheral/morph-ramfb', 'property': 'x-morph-input'}
+    require(execute('qom-get', prop) is False, 'Native input was already armed')
+    execute('qom-set', dict(prop, value=True))
+    require(execute('qom-get', prop) is True, 'Native input did not arm')
+
+
 def run_qmp(a, process, expected_start, performance=None):
     messages = queue.Queue()
     recent_events = deque(maxlen=32)
@@ -289,6 +297,9 @@ def run_qmp(a, process, expected_start, performance=None):
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
     native_view = getattr(a, 'native_view', False)
+    native_input = getattr(a, 'native_input', False)
+    require(not native_input or (native_view and not a.iso), 'Native input requires disk-only native view')
+    armed = False
     if not native_view:
         from PIL import Image, ImageChops
     optical_ref = None
@@ -353,14 +364,18 @@ def run_qmp(a, process, expected_start, performance=None):
                 execute('cont')
                 storage_paused = False
                 print('Storage recovered: resumed the same guest.', flush=True)
-            # Preview mode has no screenshot files or input channel. The same
-            # job, TPM, storage and memory guards still run every iteration.
+            # Native mode has no screenshot or file-driven input channel.
+            # Arm local input once, only with a running VM and a ready window.
             if performance is not None and not low_memory:
                 if native_view or performance.first_frame_ms is not None:
                     performance.sample(cpus, a.qemu, free_ram, execute)
             if native_view:
                 # Drain QMP events and detect transport closure without a frame dump.
-                execute('query-status')
+                status = execute('query-status')
+                if (native_input and not armed and not low_memory and status.get('running') is True
+                        and b'MORPH: native ramfb window created' in lines):
+                    arm_native_input(execute)
+                    armed = True
                 time.sleep(1)
                 continue
             if performance is not None:
@@ -463,6 +478,7 @@ def run_qmp(a, process, expected_start, performance=None):
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
     return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
+            'native_input_armed':armed,
             'minimum_available_mib':minimum,'events':list(recent_events),
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
             'storage_guard_verified':True}
@@ -470,6 +486,7 @@ def run_qmp(a, process, expected_start, performance=None):
 
 def run(a):
     require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
+    require(not a.native_input or a.native_view, 'Native input requires --native-view')
     preflight()
     for name in ('morph','qemu','worker','firmware','vars','vm','capture_dir'):
         setattr(a,name,getattr(a,name).absolute())
@@ -568,7 +585,8 @@ if __name__ == '__main__':
     p.add_argument('--worker-pin',required=True)
     p.add_argument('--maximum-seconds',type=int,default=900)
     p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
-    p.add_argument('--native-view', action='store_true', help='Disk-only Win32 preview; no screenshot or input files')
+    p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
+    p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
     a=p.parse_args()
     require(60<=a.maximum_seconds<=SYSTEM_WINDOW_MAX,'Unsupported time budget')
     run(a)

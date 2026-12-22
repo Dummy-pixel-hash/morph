@@ -201,7 +201,7 @@ impl<'a> BootMedia<'a> {
     fn framebuffer(self, native_view: bool) -> Result<&'static str, String> {
         match (self, native_view) {
             (_, false) => Ok("ramfb"),
-            (Self::InstalledDisk, true) => Ok("ramfb,x-morph-view=on"),
+            (Self::InstalledDisk, true) => Ok("ramfb,id=morph-ramfb,x-morph-view=on"),
             _ => Err("Native display preview requires disk-boot".into()),
         }
     }
@@ -850,7 +850,7 @@ mod tests {
         );
         assert_eq!(
             BootMedia::InstalledDisk.framebuffer(true).unwrap(),
-            "ramfb,x-morph-view=on"
+            "ramfb,id=morph-ramfb,x-morph-view=on"
         );
     }
 
