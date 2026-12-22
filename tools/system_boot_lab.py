@@ -89,23 +89,43 @@ def guest_restart(record):
     if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
         return False
     shutdowns = [e.get('data') for e in events if e.get('event') == 'SHUTDOWN']
-    return (record.get('reason') == 'guest-exited' and type(record.get('exit')) is int
+    # Older reviewed Setup records predate the stream-wide count. In new
+    # captures a duplicate SHUTDOWN cannot hide outside the recent-event ring.
+    count = record.get('shutdown_count', len(shutdowns))
+    return (type(count) is int and count == 1
+            and record.get('reason') == 'guest-exited' and type(record.get('exit')) is int
             and record['exit'] == 0 and len(shutdowns) == 1 and isinstance(shutdowns[0], dict)
             and shutdowns[0].get('guest') is True and shutdowns[0].get('reason') == 'guest-reset')
+
+
+def restored_tpm(record):
+    tpm = record.get('tpm_relay')
+    return (isinstance(tpm, dict) and tpm.get('restored') is True
+            and type(tpm.get('startup')) is int and tpm['startup'] == 1
+            and type(tpm.get('pcr_extend')) is int and tpm['pcr_extend'] > 0)
 
 
 def check_handoff(record, identity):
     """Operator evidence, not authentication or a claim the OS is installed."""
     require(isinstance(record, dict), 'Invalid Setup result')
-    tpm = record.get('tpm_relay')
     require(record.get('iso_attached') is True and guest_restart(record)
             and record.get('vm_binding_sha256') == identity and record.get('gate_verified') is True
             and type(record.get('initial_allocated')) is int and record['initial_allocated'] == 0
             and type(record.get('final_allocated')) is int and 0 < record['final_allocated'] <= CAPACITY
-            and isinstance(tpm, dict) and tpm.get('restored') is True
-            and type(tpm.get('startup')) is int and tpm['startup'] == 1
-            and type(tpm.get('pcr_extend')) is int and tpm['pcr_extend'] > 0,
+            and restored_tpm(record),
             'Missing clean Setup restart evidence for this VM; do not boot a partial disk')
+
+
+def check_disk_restart(record, identity, launcher, allocated):
+    """Check the completed disk boot, not the original ISO handoff."""
+    require(record.get('iso_attached') is False and guest_restart(record)
+            and record.get('guest_restart') is True and record.get('gate_verified') is True
+            and record.get('storage_guard_verified') is True
+            and record.get('vm_binding_sha256') == identity and record.get('launcher_sha256') == launcher
+            and type(allocated) is int and 0 < allocated <= CAPACITY
+            and type(record.get('final_allocated')) is int and record['final_allocated'] == allocated
+            and restored_tpm(record),
+            'Missing clean disk restart or VM identity/allocation changed; not restarting')
 
 
 def sha(path):
@@ -240,7 +260,14 @@ def arm_native_input(execute):
 def run_qmp(a, process, expected_start, performance=None):
     messages = queue.Queue()
     recent_events = deque(maxlen=32)
+    shutdown_count = 0
     serial = 0
+
+    def remember(message):
+        nonlocal shutdown_count
+        if message['event'] == 'SHUTDOWN':
+            shutdown_count += 1
+        recent_events.append({'event': message['event'], 'data': message.get('data', {})})
 
     def read():
         try:
@@ -265,7 +292,7 @@ def run_qmp(a, process, expected_start, performance=None):
                 raise EOFError('QMP closed')
             if 'event' not in message:
                 return message
-            recent_events.append({'event': message['event'], 'data': message.get('data', {})})
+            remember(message)
 
     def execute(name, arguments=None, *, timeout=12):
         nonlocal serial
@@ -312,7 +339,7 @@ def run_qmp(a, process, expected_start, performance=None):
     low_memory = 0
     minimum = available_mib()
     started = time.monotonic()
-    deadline = started + a.maximum_seconds
+    deadline = getattr(a, 'session_deadline', started + a.maximum_seconds)
     reason = 'deadline'
     storage_paused = False
     storage_pauses = 0
@@ -413,7 +440,9 @@ def run_qmp(a, process, expected_start, performance=None):
             performance.frame(frame_started, dumped)
         control = a.capture_dir/f'action-{action_index:04}.json'
         if announced != (raw_hash, action_index):
-            print(f'frame {width}x{height} {raw_hash} next={control.name}', flush=True)
+            index = getattr(a, 'restart_index', 0)
+            suffix = f' boot={index}' if index else ''
+            print(f'frame {width}x{height} {raw_hash} next={control.name}{suffix}', flush=True)
             announced = (raw_hash, action_index)
         has_input = control.exists()
         if has_input:
@@ -472,21 +501,19 @@ def run_qmp(a, process, expected_start, performance=None):
     while not messages.empty():
         data=messages.get_nowait()
         if data and 'event' in data:
-            recent_events.append({'event':data['event'],'data':data.get('data',{})})
+            remember(data)
     if GUARD_FAILURE in (a.capture_dir/'launcher-stderr.log').read_bytes():
         reason = 'storage-write-blocked'
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
     return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
-            'native_input_armed':armed,
+            'native_input_armed':armed, 'shutdown_count':shutdown_count,
             'minimum_available_mib':minimum,'events':list(recent_events),
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
             'storage_guard_verified':True}
 
 
-def run(a):
-    require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
-    require(not a.native_input or a.native_view, 'Native input requires --native-view')
+def boot_once(a, previous=None):
     preflight()
     for name in ('morph','qemu','worker','firmware','vars','vm','capture_dir'):
         setattr(a,name,getattr(a,name).absolute())
@@ -509,10 +536,16 @@ def run(a):
     allocated = disk_allocation(a)
     require((allocated == 0) == bool(a.iso), 'Install requires a blank disk; disk-only requires disk content')
     binding_digest = sha(a.vm / 'tpm.identity')
+    handoff_digest = None
     if not a.iso:
         require(a.handoff and a.handoff.name == 'result.json' and a.handoff.stat().st_size <= 65536,
                 'Disk-only boot requires the reviewed Setup result.json')
-        check_handoff(json.loads(a.handoff.read_bytes()), binding_digest)
+        evidence = a.handoff.read_bytes()
+        check_handoff(json.loads(evidence), binding_digest)
+        handoff_digest = hashlib.sha256(evidence).hexdigest()
+        if previous is not None:
+            require(previous['handoff_sha256'] == handoff_digest, 'Setup handoff changed between boots')
+            check_disk_restart(previous, binding_digest, a.morph_pin, allocated)
     require(check_resources(a.vm, allocated), 'Insufficient RAM or storage')
     a.capture_dir.mkdir()
     profile=SimpleNamespace(
@@ -527,6 +560,9 @@ def run(a):
     env['MORPH_EXPERIMENTAL_DUAL_GATE']='1'
     with boot_pipes(profile) as ((handles,startup,ends),summary,binding,_):
         with (a.capture_dir/'launcher-stderr.log').open('wb') as err:
+            if previous is not None:
+                require(a.session_deadline - time.monotonic() >= 60,
+                        'Insufficient session time remaining for another boot')
             performance = None
             if a.profile:
                 from system_profile import SystemProfile
@@ -539,7 +575,8 @@ def run(a):
             try:
                 record=run_qmp(a,proc,allocated,performance)
                 record.update(iso_attached=bool(a.iso), initial_allocated=allocated,
-                              vm_binding_sha256=binding_digest, launcher_sha256=a.morph_pin)
+                              vm_binding_sha256=binding_digest, launcher_sha256=a.morph_pin,
+                              handoff_sha256=handoff_digest, restart_index=getattr(a, 'restart_index', 0))
                 (a.capture_dir/'result-before-tpm.json').write_text(json.dumps(record,indent=2))
             finally:
                 if proc.poll() is None:
@@ -567,6 +604,42 @@ def run(a):
     else:
         require(record['guest_restart'] or record['reason'] == 'operator-stop',
                 'Disk boot ended without a guest restart or reviewed stop')
+    return record
+
+
+def run(a):
+    require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
+    require(not a.native_input or a.native_view, 'Native input requires --native-view')
+    limit = a.max_restarts
+    require(type(limit) is int and 0 <= limit <= 3, 'Unsupported restart limit')
+    require(not limit or (a.handoff and not a.iso), 'Automatic restart requires disk-only boot')
+    require(60 <= a.maximum_seconds <= SYSTEM_WINDOW_MAX, 'Unsupported time budget')
+    if not limit:
+        return boot_once(a)
+
+    # Keep -no-reboot. Each pass fully closes the launcher and TPM relay before
+    # re-running all admission checks against the original Setup handoff.
+    root = a.capture_dir.absolute()
+    deadline = time.monotonic() + a.maximum_seconds
+    previous = None
+    for index in range(limit + 1):
+        remaining = int(deadline - time.monotonic())
+        if index and remaining < 60:
+            print('Restart skipped: less than 60 seconds remain.', flush=True)
+            break
+        attempt = SimpleNamespace(**vars(a))
+        attempt.capture_dir = root if not index else root.with_name(f'{root.name}-restart-{index}')
+        attempt.session_deadline = deadline
+        attempt.restart_index = index
+        if index:
+            attempt.maximum_seconds = remaining
+            print(f'Checking cold restart {index}/{limit}', flush=True)
+        previous = boot_once(attempt, previous)
+        if not guest_restart(previous):
+            break
+        if index == limit:
+            print('Restart limit reached.', flush=True)
+    return previous
 
 
 if __name__ == '__main__':
@@ -584,9 +657,16 @@ if __name__ == '__main__':
     p.add_argument('--manifest',required=True)
     p.add_argument('--worker-pin',required=True)
     p.add_argument('--maximum-seconds',type=int,default=900)
+    p.add_argument('--max-restarts', type=int, choices=range(4), default=0,
+                   help='Disk-only: follow up to 3 verified guest resets within the same time budget')
     p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
     a=p.parse_args()
-    require(60<=a.maximum_seconds<=SYSTEM_WINDOW_MAX,'Unsupported time budget')
-    run(a)
+    try:
+        result = run(a)
+    except Exception:
+        print('Session failed', flush=True)
+        raise
+    if a.max_restarts:
+        print('Session ended: ' + result['reason'], flush=True)

@@ -20,6 +20,14 @@ Use a bounded `--maximum-seconds` (60–3600, default 900); only restored system
 
 The December 21 full-growth retry stopped at 12%, with 84,380 MiB free versus the former 84,561 MiB threshold. It had no guest restart. Neither interrupted disk is a valid handoff. The guarded retry used a new VM. A new inventory verified one 64 GB online disk, 64 GB free and zero host data allocation before and after boot. TPM restore succeeded even after a rejected clock admission.
 
+## Following Windows restarts (D1)
+
+Disk-only runs can opt in with `--max-restarts 1`, `2` or `3` on `tools/system_boot_lab.py`. Zero (the default) retains the single-boot behavior. This option never repeats the ISO installation or authorizes a previously interrupted disk. Two restarts means at most three launches, all sharing one monotonic `--maximum-seconds` budget, including admission and restart overhead. A new boot needs at least 60 seconds remaining. The launcher keeps `-no-reboot`: this is a sequence of cold boots, not a WHPX partition reset.
+
+The controller waits for exit 0, exactly one guest-reset shutdown on the QMP stream and successful TPM finalization before considering a restart. It rechecks the original handoff, launcher and package pins, binding, disk allocation, host resources and TPM restore on every pass. A rejected gate, operator stop, guest power-off, host quit, deadline or watchdog never triggers a retry. Each new partition must independently pass clock admission. Never edit a binding to change the QEMU package.
+
+A capture called `boot` keeps the first result in `boot/result.json` and subsequent results in sibling `boot-restart-1/result.json`, etc. No files are reused. For the compatible screenshot viewer, keep the controller's unbuffered output in the initial sibling `boot.log` and point `tools/system_view.py` at the initial `boot` directory. The viewer follows the boot number in each frame announcement and rejects input from a previous boot even if its screenshot hash and action number recur. The native viewer instead opens a new window per process. This path has offline regression coverage; live automatic restart remains unverified.
+
 ## First ISO-free boot
 
 On December 21 a guarded run stopped at 37% under host RAM pressure. That run ended with `host-qmp-quit`, not a guest restart, so its disk was not used for the handoff.
