@@ -9,10 +9,12 @@ typedef struct MorphInputEvent {
     MorphEventKind kind;
     int code, x, y;
     bool down;
+    int64_t enqueued;
 } MorphInputEvent;
 
 typedef struct MorphInput {
     SRWLOCK lock;
+    MorphStats *stats;
     MorphInputEvent events[128];
     unsigned count;
     bool reset;
@@ -57,6 +59,7 @@ static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
             input->count--;
         }
         if (input->count < G_N_ELEMENTS(input->events)) {
+            event.enqueued = morph_tick(input->stats);
             input->events[input->count++] = event;
             accepted = true;
         } else {
@@ -140,6 +143,7 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
         morph_release(input, con);
     }
     for (unsigned i = 0; i < n; i++) {
+        morph_time(input->stats, MT_INPUT, batch[i].enqueued, morph_tick(input->stats));
         morph_send_event(input, con, &batch[i]);
     }
     return more;

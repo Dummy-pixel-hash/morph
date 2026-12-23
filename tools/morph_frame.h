@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include "morph_frame_stats.h"
 
 #define MORPH_FRAME_WIDTH 3840
 #define MORPH_FRAME_HEIGHT 2160
@@ -34,6 +35,7 @@ typedef struct MorphSnapshot {
 
 typedef struct MorphFrame {
     SRWLOCK lock;
+    MorphStats *stats;
     int width, height;
     uint8_t *pixels;
     size_t capacity;
@@ -80,7 +82,9 @@ enum { MORPH_BGRX = 1, MORPH_BGRA = 2 };
 static bool morph_frame_publish_format(MorphFrame *f, const uint8_t *src,
                                        int w, int h, int stride, unsigned fmt)
 {
-    if (!TryAcquireSRWLockExclusive(&f->lock)) { return false; }
+    if (!TryAcquireSRWLockExclusive(&f->lock)) {
+        morph_add(f->stats, MS_LOCK, 1); morph_add(f->stats, MS_DROP, 1); return false;
+    }
     bool valid = src && (fmt == MORPH_BGRX || fmt == MORPH_BGRA) &&
                  w > 0 && w <= MORPH_FRAME_WIDTH && h > 0 && h <= MORPH_FRAME_HEIGHT &&
                  stride >= 4 * w && (uint64_t)(h - 1) * (unsigned)stride + 4u * w <= MORPH_SOURCE_SPAN &&
@@ -103,15 +107,22 @@ static bool morph_frame_publish_format(MorphFrame *f, const uint8_t *src,
     }
     size_t row = (size_t)w * 4;
     bool changed = mode;
+    size_t copied = 0, regions = 0;
+    bool previous = false;
     for (int y = 0; y < h; ++y) {
         const uint8_t *p = src + (size_t)y * stride;
         uint8_t *dst = f->pixels + (size_t)y * row;
         if (mode || memcmp(dst, p, row) != 0) {
             memcpy(dst, p, row);
             morph_mark(&f->damage, y);
+            copied += row; regions += !previous; previous = true;
             changed = true;
-        }
+        } else { previous = false; }
     }
+    morph_add(f->stats, MS_COMPARE, mode ? 0 : row * h);
+    morph_add(f->stats, MS_COPY, copied);
+    morph_add(f->stats, MS_REGIONS, regions);
+    morph_gauge(f->stats, MS_MEM_MASTER, f->capacity);
     f->width = w; f->height = h; f->format = fmt;
     if (changed) { ++f->sequence; }
     ReleaseSRWLockExclusive(&f->lock);
@@ -140,13 +151,18 @@ static MorphTake morph_frame_take(MorphFrame *f, MorphSnapshot *s)
         return MORPH_NO_MEMORY;
     }
     bool all = s->generation != f->generation;
+    size_t copied = 0;
+    morph_add(f->stats, MS_COALESCE, f->sequence - s->sequence - 1);
     memset(&s->damage, 0, sizeof(s->damage));
     for (int y = 0; y < f->height; ++y) {
         if (all || morph_dirty(&f->damage, y)) {
             memcpy(s->pixels + row * y, f->pixels + row * y, row);
             morph_mark(&s->damage, y);
+            copied += row;
         }
     }
+    morph_add(f->stats, MS_COPY, copied);
+    morph_gauge(f->stats, MS_MEM_SNAPSHOT, s->capacity);
     s->width = f->width; s->height = f->height;
     s->sequence = f->sequence; s->generation = f->generation;
     memset(&f->damage, 0, sizeof(f->damage));

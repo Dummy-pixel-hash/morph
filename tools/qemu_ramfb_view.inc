@@ -4,6 +4,8 @@
 typedef struct MorphView {
     DisplayChangeListener listener;
     MorphFrame frame;
+    MorphStats stats;
+    int64_t last_present, min_start, occ_start;
     MorphSnapshot snapshot; /* UI owns; never held by QEMU. */
     MorphInput input;
     HANDLE changed;
@@ -21,6 +23,7 @@ typedef struct MorphView {
 static void morph_view_unref(MorphView *view)
 {
     if (g_atomic_int_dec_and_test(&view->refs)) {
+        morph_stats_report(&view->stats);
         morph_frame_destroy(&view->frame);
         morph_snapshot_destroy(&view->snapshot);
         if (view->changed) {
@@ -40,10 +43,16 @@ static void morph_view_paint(HWND hwnd, MorphView *view)
     HDC dc = BeginPaint(hwnd, &ps);
 
     if (dc && GetClientRect(hwnd, &client)) {
+        int64_t start = morph_tick(&view->stats);
         if (morph_frame_take(&view->frame, &view->snapshot) == MORPH_NO_MEMORY) {
             FillRect(dc, &client, GetStockObject(BLACK_BRUSH));
         } else {
             morph_snapshot_draw(dc, &client, &view->snapshot);
+            int64_t end = morph_tick(&view->stats);
+            morph_add(&view->stats, MS_PRESENT, 1);
+            morph_time(&view->stats, MT_PRESENT, start, end);
+            morph_time(&view->stats, MT_PACE, view->last_present, end);
+            view->last_present = end;
         }
     }
     EndPaint(hwnd, &ps);
@@ -93,7 +102,12 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             }
             break;
         case WM_SIZE:
+            if (wp != SIZE_MINIMIZED && view->min_start) {
+                morph_add(&view->stats, MS_MIN_US, morph_us(&view->stats, view->min_start, morph_tick(&view->stats)));
+                view->min_start = 0;
+            }
             if (wp == SIZE_MINIMIZED) {
+                if (!view->min_start) { view->min_start = morph_tick(&view->stats); }
                 morph_cancel_capture(hwnd, input);
             }
             g_atomic_int_set(&view->visible, wp != SIZE_MINIMIZED);
@@ -186,6 +200,7 @@ failed:
     fprintf(stderr, "MORPH: native ramfb window unavailable\n");
     fflush(stderr);
 done:
+    if (view->min_start) { morph_add(&view->stats, MS_MIN_US, morph_us(&view->stats,view->min_start,morph_tick(&view->stats))); }
     g_atomic_int_set(&view->visible, 0);
     morph_view_unref(view);
     return NULL;
@@ -231,10 +246,13 @@ static void morph_refresh(DisplayChangeListener *listener)
         return;
     }
     qemu_console_listener_set_refresh(listener, 33);
+    int64_t start = morph_tick(&view->stats);
+    morph_add(&view->stats, MS_REQUEST, 1);
     qemu_console_hw_update(listener->con);
     surface = qemu_console_surface(listener->con);
     if (surface && (surface_format(surface) == PIXMAN_x8r8g8b8 ||
                     surface_format(surface) == PIXMAN_a8r8g8b8)) {
+        morph_add(&view->stats, MS_RECEIVE, 1);
         changed = morph_frame_publish_format(&view->frame, surface_data(surface),
                                       surface_width(surface), surface_height(surface),
                                       surface_stride(surface),
@@ -242,6 +260,8 @@ static void morph_refresh(DisplayChangeListener *listener)
     } else {
         changed = morph_frame_publish(&view->frame, NULL, 0, 0, 0);
     }
+    morph_time(&view->stats, MT_PREP, start, morph_tick(&view->stats));
+    if (changed) { morph_add(&view->stats, MS_CHANGE, 1); }
     /* Never apply queued clicks to a replacement screen geometry. */
     bool resized = generation != view->frame.generation;
     if (resized) {
@@ -264,7 +284,7 @@ static const DisplayChangeListenerOps morph_view_ops = {
     .dpy_refresh = morph_refresh,
 };
 
-static MorphView *morph_view_start(QemuConsole *con, Error **errp)
+static MorphView *morph_view_start(QemuConsole *con, bool stats, Error **errp)
 {
     MorphView *view = g_new0(MorphView, 1);
     GThread *thread;
@@ -272,6 +292,8 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
 
     view->refs = 1;
     view->console = con;
+    morph_stats_init(&view->stats, stats);
+    view->frame.stats = view->input.stats = &view->stats;
     InitializeSRWLock(&view->frame.lock);
     InitializeSRWLock(&view->input.lock);
     view->changed = CreateEventW(NULL, FALSE, FALSE, NULL);

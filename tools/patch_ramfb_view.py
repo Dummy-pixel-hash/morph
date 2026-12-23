@@ -18,7 +18,8 @@ def patch(root):
     tools = Path(__file__).parent
     # Inline both fragments so the generated source diff is self-contained.
     viewer = '\n'.join((tools / name).read_text(encoding='utf-8')
-                       for name in ('morph_frame.h', 'morph_input.inc', 'qemu_ramfb_view.inc'))
+                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'qemu_ramfb_view.inc'))
+    viewer = viewer.replace('#include "morph_frame_stats.h"', '')
     replace('#include "qom/object.h"', '''#include "qom/object.h"
 #include "ui/kbd-state.h"
 #include "system/runstate.h"
@@ -28,6 +29,7 @@ def patch(root):
 ''' + viewer.rstrip())
     replace('    bool use_legacy_x86_rom;', '''    bool use_legacy_x86_rom;
     bool morph_view;
+    bool morph_stats;
     MorphView *view;''')
     replace('static void ramfb_realizefn(DeviceState *dev, Error **errp)', '''static bool morph_get_input(Object *obj, Error **errp)
 {
@@ -54,7 +56,7 @@ static void morph_set_input(Object *obj, bool enabled, Error **errp)
 static void ramfb_realizefn(DeviceState *dev, Error **errp)''')
     replace('    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);\n}', '''    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);
     if (ramfb->state && ramfb->morph_view) {
-        ramfb->view = morph_view_start(ramfb->con, errp);
+        ramfb->view = morph_view_start(ramfb->con, ramfb->morph_stats, errp);
         if (ramfb->view) {
             object_property_add_bool(OBJECT(dev), "x-morph-input",
                                      morph_get_input, morph_set_input);
@@ -73,6 +75,7 @@ static void ramfb_unrealizefn(DeviceState *dev)
     ramfb->view = NULL;
 }''')
     replace('static const Property ramfb_properties[] = {', '''static const Property ramfb_properties[] = {
+    DEFINE_PROP_BOOL("x-morph-stats", RAMFBStandaloneState, morph_stats, false),
     DEFINE_PROP_BOOL("x-morph-view", RAMFBStandaloneState, morph_view, false),''')
     replace('    dc->realize = ramfb_realizefn;', '''    dc->realize = ramfb_realizefn;
     dc->unrealize = ramfb_unrealizefn;''')
