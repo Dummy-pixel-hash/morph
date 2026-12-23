@@ -1,9 +1,40 @@
 """Add the opt-in Win32 ramfb observer to the pinned QEMU Windows source."""
 from pathlib import Path
-import sys
+import argparse
+import struct
 
 
-def patch(root):
+def _shader(root, name, stage):
+    # Build outputs are trusted pipeline inputs, never guest assets. Do not
+    # splice generated C text or include paths into a QEMU translation unit.
+    path = Path(root) / (name + '.cso')
+    with path.open('rb') as stream:
+        data = stream.read(65537)
+    if not 36 <= len(data) <= 65536 or data[:4] != b'DXBC':
+        raise ValueError('Expected bounded FXC DXBC: ' + name)
+    total, count = struct.unpack_from('<II', data, 24)
+    if total != len(data) or not 0 < count <= 64 or 32 + 4 * count > total:
+        raise ValueError('Invalid shader directory: ' + name)
+    found = False
+    for i in range(count):
+        off, = struct.unpack_from('<I', data, 32 + 4 * i)
+        if off < 32 + 4 * count or off + 8 > total:
+            raise ValueError('Invalid shader chunk offset')
+        size, = struct.unpack_from('<I', data, off + 4)
+        if off + 8 + size > total:
+            raise ValueError('Invalid shader chunk size')
+        if data[off:off+4] in (b'SHDR', b'SHEX') and size >= 8:
+            version, = struct.unpack_from('<I', data, off + 8)
+            if found or version >> 16 != stage or (version & 255) != 0x40:
+                raise ValueError('Expected one shader of requested stage/model 4.0')
+            found = True
+    if not found:
+        raise ValueError('No SM4 shader program: ' + name)
+    rows = [','.join(str(b) for b in data[i:i+24]) for i in range(0, len(data), 24)]
+    return 'static const unsigned char ' + name + '[] = {\\n' + ',\\n'.join(rows) + '\\n};'
+
+
+def patch(root, shader_dir=None):
     path = Path(root) / 'hw/display/ramfb-standalone.c'
     source = path.read_text(encoding='utf-8')
     if 'x-morph-view' in source:
@@ -18,7 +49,10 @@ def patch(root):
     tools = Path(__file__).parent
     # Inline both fragments so the generated source diff is self-contained.
     viewer = '\n'.join((tools / name).read_text(encoding='utf-8')
-                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'qemu_ramfb_view.inc'))
+                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
+    if shader_dir:
+        viewer = ('#define MORPH_WITH_D3D11 1\\n' + _shader(shader_dir,'morph_vs',1) +
+                  '\\n' + _shader(shader_dir,'morph_ps',0) + '\\n' + viewer)
     viewer = viewer.replace('#include "morph_frame_stats.h"', '')
     replace('#include "qom/object.h"', '''#include "qom/object.h"
 #include "ui/kbd-state.h"
@@ -30,6 +64,7 @@ def patch(root):
     replace('    bool use_legacy_x86_rom;', '''    bool use_legacy_x86_rom;
     bool morph_view;
     bool morph_stats;
+    bool morph_d3d11;
     MorphView *view;''')
     replace('static void ramfb_realizefn(DeviceState *dev, Error **errp)', '''static bool morph_get_input(Object *obj, Error **errp)
 {
@@ -56,7 +91,7 @@ static void morph_set_input(Object *obj, bool enabled, Error **errp)
 static void ramfb_realizefn(DeviceState *dev, Error **errp)''')
     replace('    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);\n}', '''    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);
     if (ramfb->state && ramfb->morph_view) {
-        ramfb->view = morph_view_start(ramfb->con, ramfb->morph_stats, errp);
+        ramfb->view = morph_view_start(ramfb->con, ramfb->morph_stats, ramfb->morph_d3d11, errp);
         if (ramfb->view) {
             object_property_add_bool(OBJECT(dev), "x-morph-input",
                                      morph_get_input, morph_set_input);
@@ -75,6 +110,7 @@ static void ramfb_unrealizefn(DeviceState *dev)
     ramfb->view = NULL;
 }''')
     replace('static const Property ramfb_properties[] = {', '''static const Property ramfb_properties[] = {
+    DEFINE_PROP_BOOL("x-morph-d3d11", RAMFBStandaloneState, morph_d3d11, false),
     DEFINE_PROP_BOOL("x-morph-stats", RAMFBStandaloneState, morph_stats, false),
     DEFINE_PROP_BOOL("x-morph-view", RAMFBStandaloneState, morph_view, false),''')
     replace('    dc->realize = ramfb_realizefn;', '''    dc->realize = ramfb_realizefn;
@@ -83,4 +119,8 @@ static void ramfb_unrealizefn(DeviceState *dev)
 
 
 if __name__ == '__main__':
-    patch(sys.argv[1])
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('root')
+    ap.add_argument('--shader-dir', help='directory of locally built morph_vs.cso and morph_ps.cso')
+    options = ap.parse_args()
+    patch(options.root, options.shader_dir)
