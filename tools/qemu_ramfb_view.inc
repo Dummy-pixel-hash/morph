@@ -9,6 +9,11 @@ typedef struct MorphView {
     HANDLE stop;
     gint refs;
     gint visible;
+    /* Main-loop owned; UI schedules wake only under input.lock. */
+    QemuConsole *console;
+    QEMUTimer *input_retry;
+    VMChangeStateEntry *vm_state;
+    bool surface_ok;
 } MorphView;
 
 /* The window thread never touches a QEMU console or a guest memory mapping. */
@@ -86,6 +91,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                 morph_cancel_capture(hwnd, input);
             }
             g_atomic_int_set(&view->visible, wp != SIZE_MINIMIZED);
+            morph_input_reset(input);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_PAINT:
@@ -179,20 +185,43 @@ done:
     return NULL;
 }
 
+static void morph_input_dispatch(void *opaque)
+{
+    MorphView *v = opaque;
+    bool was = g_atomic_int_get(&v->input.ready);
+    if (morph_input_pump(&v->input, v->console,
+                         v->surface_ok && g_atomic_int_get(&v->visible))) {
+        /* A single timer for contention/bursts; no idle polling. */
+        timer_mod(v->input_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
+    }
+    if (was != !!g_atomic_int_get(&v->input.ready)) {
+        SetEvent(v->changed);
+    }
+}
+
+static void morph_runstate(void *opaque, bool running, RunState state)
+{
+    MorphView *v = opaque;
+    (void)state;
+    if (!running) {
+        g_atomic_int_set(&v->input.ready, 0);
+        morph_input_reset(&v->input);
+        SetEvent(v->changed);
+    }
+    morph_input_dispatch(v);
+}
+
 static void morph_refresh(DisplayChangeListener *listener)
 {
     MorphView *view = container_of(listener, MorphView, listener);
     DisplaySurface *surface;
     bool changed;
-    bool was_ready = g_atomic_int_get(&view->input.ready);
+
     int width = view->frame.width;
     int height = view->frame.height;
 
     if (!g_atomic_int_get(&view->visible)) {
-        morph_input_pump(&view->input, listener->con, false);
-        if (was_ready) {
-            SetEvent(view->changed);
-        }
+        view->surface_ok = false;
         qemu_console_listener_set_refresh(listener, 250);
         return;
     }
@@ -209,9 +238,16 @@ static void morph_refresh(DisplayChangeListener *listener)
     }
     /* Never apply queued clicks to a replacement screen geometry. */
     bool resized = width != view->frame.width || height != view->frame.height;
-    morph_input_pump(&view->input, listener->con,
-                     view->frame.width > 0 && !(was_ready && resized));
-    if (changed || was_ready != g_atomic_int_get(&view->input.ready)) {
+    if (resized) {
+        g_atomic_int_set(&view->input.ready, 0);
+        morph_input_reset(&view->input);
+    }
+    bool valid = view->frame.width > 0;
+    if (view->surface_ok != valid || resized) {
+        view->surface_ok = valid;
+        qemu_bh_schedule(view->input.wake);
+    }
+    if (changed || resized) {
         /* Auto-reset event: a slow window consumes only the latest frame. */
         SetEvent(view->changed);
     }
@@ -229,6 +265,7 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
     GError *error = NULL;
 
     view->refs = 1;
+    view->console = con;
     InitializeSRWLock(&view->frame.lock);
     InitializeSRWLock(&view->input.lock);
     view->changed = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -238,17 +275,24 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
         morph_view_unref(view);
         return NULL;
     }
+    view->input.kbd = qkbd_state_init(con);
+    view->input.wake = qemu_bh_new(morph_input_dispatch, view);
+    view->input_retry = timer_new_ms(QEMU_CLOCK_REALTIME, morph_input_dispatch, view);
+    view->vm_state = qemu_add_vm_change_state_handler(morph_runstate, view);
     g_atomic_int_inc(&view->refs);
     thread = g_thread_try_new("morph-view", morph_window_thread, view, &error);
     if (!thread) {
         error_setg(errp, "Cannot start MORPH display: %s", error->message);
         g_error_free(error);
+        qemu_del_vm_change_state_handler(view->vm_state);
+        timer_free(view->input_retry);
+        qemu_bh_delete(view->input.wake);
+        qkbd_state_free(view->input.kbd);
         morph_view_unref(view);
         morph_view_unref(view);
         return NULL;
     }
     g_thread_unref(thread);
-    view->input.kbd = qkbd_state_init(con);
     qemu_console_register_listener(con, &view->listener, &morph_view_ops);
     return view;
 }
@@ -256,9 +300,17 @@ static MorphView *morph_view_start(QemuConsole *con, Error **errp)
 static void morph_view_stop(MorphView *view)
 {
     if (view) {
-        g_atomic_int_set(&view->input.ready, 0);
-        morph_release(&view->input, view->listener.con);
+        qemu_del_vm_change_state_handler(view->vm_state);
         qemu_console_unregister_listener(&view->listener);
+        AcquireSRWLockExclusive(&view->input.lock);
+        QEMUBH *wake = view->input.wake;
+        view->input.wake = NULL;
+        g_atomic_int_set(&view->input.ready, 0);
+        ReleaseSRWLockExclusive(&view->input.lock);
+        qemu_bh_delete(wake);
+        timer_del(view->input_retry);
+        timer_free(view->input_retry);
+        morph_release(&view->input, view->console);
         qkbd_state_free(view->input.kbd);
         SetEvent(view->stop);
         morph_view_unref(view);

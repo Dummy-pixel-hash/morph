@@ -22,6 +22,8 @@ def patch(root):
     replace('#include "qom/object.h"', '''#include "qom/object.h"
 #include "ui/kbd-state.h"
 #include "system/runstate.h"
+#include "qemu/main-loop.h"
+#include "qemu/timer.h"
 
 ''' + viewer.rstrip())
     replace('    bool use_legacy_x86_rom;', '''    bool use_legacy_x86_rom;
@@ -41,6 +43,7 @@ static void morph_set_input(Object *obj, bool enabled, Error **errp)
         return;
     }
     g_atomic_int_set(&view->input.enabled, enabled);
+    qemu_bh_schedule(view->input.wake);
     if (!enabled) {
         g_atomic_int_set(&view->input.ready, 0);
         morph_input_reset(&view->input);

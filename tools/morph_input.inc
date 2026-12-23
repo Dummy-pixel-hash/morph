@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Window messages are produced on the UI thread. Only the QEMU refresh
+/* Window messages are produced on the UI thread. Only the QEMU main-loop
  * callback touches the emulated input devices. No hooks or input files. */
 typedef enum MorphEventKind {
     MORPH_KEY, MORPH_MOVE, MORPH_BUTTON, MORPH_WHEEL,
@@ -16,6 +16,7 @@ typedef struct MorphInput {
     MorphInputEvent events[128];
     unsigned count;
     bool reset;
+    QEMUBH *wake; /* Protected by lock, including scheduling and detach. */
     gint enabled;
     gint ready;
     /* Owned by the window thread. */
@@ -30,11 +31,19 @@ static const InputButton morph_buttons[] = {
     INPUT_BUTTON_LEFT, INPUT_BUTTON_RIGHT, INPUT_BUTTON_MIDDLE,
 };
 
+static void morph_input_kick_locked(MorphInput *input)
+{
+    if (input->wake) {
+        qemu_bh_schedule(input->wake);
+    }
+}
+
 static void morph_input_reset(MorphInput *input)
 {
     AcquireSRWLockExclusive(&input->lock);
     input->count = 0;
     input->reset = true;
+    morph_input_kick_locked(input);
     ReleaseSRWLockExclusive(&input->lock);
 }
 
@@ -55,6 +64,7 @@ static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
             input->count = 0;
             input->reset = true;
         }
+        morph_input_kick_locked(input);
     }
     ReleaseSRWLockExclusive(&input->lock);
     return accepted;
@@ -100,7 +110,7 @@ static void morph_send_event(MorphInput *input, QemuConsole *con,
     qemu_input_event_sync();
 }
 
-static void morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
+static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
 {
     /* Keep bursts smaller than the HID device queue. */
     MorphInputEvent batch[6];
@@ -110,7 +120,7 @@ static void morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
     bool ready = running && usable && g_atomic_int_get(&input->enabled);
 
     if (!TryAcquireSRWLockExclusive(&input->lock)) {
-        return;
+        return true; /* bounded deferred retry, never a BH spin */
     }
     if (!ready) {
         input->count = 0;
@@ -123,6 +133,7 @@ static void morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
     n = MIN(input->count, G_N_ELEMENTS(batch));
     memcpy(batch, input->events, n * sizeof(*batch));
     input->count -= n;
+    bool more = input->count != 0;
     memmove(input->events, input->events + n, input->count * sizeof(*batch));
     ReleaseSRWLockExclusive(&input->lock);
     if (running && reset) {
@@ -131,6 +142,7 @@ static void morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
     for (unsigned i = 0; i < n; i++) {
         morph_send_event(input, con, &batch[i]);
     }
+    return more;
 }
 
 static void morph_cancel_capture(HWND hwnd, MorphInput *input)
