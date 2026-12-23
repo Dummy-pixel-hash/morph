@@ -167,7 +167,8 @@ static bool morph_key(MorphInput *input, UINT msg, WPARAM vk, LPARAM flags)
     /* Leave host OS shortcuts alone. Windows supplies Set 1 scan codes;
      * QEMU qnums encode an E0 prefix in the high bit. */
     if (vk == VK_LWIN || vk == VK_RWIN || vk == VK_PACKET ||
-        (msg == WM_SYSKEYDOWN && (vk == VK_F4 || vk == VK_TAB || vk == VK_SPACE))) {
+        ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) &&
+         (vk == VK_F4 || vk == VK_TAB || vk == VK_SPACE))) {
         return false;
     }
     if (!scan || scan > 0x7f) {
@@ -184,7 +185,7 @@ static bool morph_key(MorphInput *input, UINT msg, WPARAM vk, LPARAM flags)
     return true;
 }
 
-static bool morph_pointer(HWND hwnd, MorphInput *input, MorphFrame *frame,
+static bool morph_pointer(HWND hwnd, MorphInput *input, const MorphSnapshot *frame,
                           UINT msg, WPARAM wp, LPARAM lp)
 {
     POINT point = { (short)LOWORD(lp), (short)HIWORD(lp) };
@@ -196,9 +197,7 @@ static bool morph_pointer(HWND hwnd, MorphInput *input, MorphFrame *frame,
     if (!GetClientRect(hwnd, &client)) {
         return false;
     }
-    AcquireSRWLockShared(&frame->lock);
     RECT r = morph_viewport(frame->width, frame->height, client.right, client.bottom);
-    ReleaseSRWLockShared(&frame->lock);
     if (r.right - r.left < 2 || r.bottom - r.top < 2) {
         morph_cancel_capture(hwnd, input);
         return false;

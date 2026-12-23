@@ -17,6 +17,8 @@ typedef struct MorphView {
     QEMUTimer *input_retry;
     VMChangeStateEntry *vm_state;
     bool surface_ok;
+    unsigned quiet;
+    MorphWindowMode mode;
     bool d3d, repaint, gave_up;
     gint occluded;
     volatile LONG64 displayed_generation;
@@ -108,8 +110,30 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                 morph_cancel_capture(hwnd, input);
             }
             break;
+        case WM_DPICHANGED: {
+            const RECT *r=(const RECT *)lp;
+            /* Windows provides the suggested rectangle for this DPI transition. */
+            if (r && !view->mode.full) {
+                SetWindowPos(hwnd,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,
+                             SWP_NOZORDER|SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd,NULL,FALSE);
+            return 0;
+        }
         case WM_KEYDOWN: case WM_KEYUP:
         case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+            if (wp==VK_RETURN && (msg==WM_SYSKEYDOWN || msg==WM_KEYDOWN) &&
+                GetFocus()==hwnd && (GetKeyState(VK_CONTROL)&0x8000) &&
+                (GetKeyState(VK_MENU)&0x8000)) {
+                if (!(lp & (1u<<30))) {
+                    morph_cancel_capture(hwnd,input); morph_fullscreen(hwnd,&view->mode);
+                }
+                view->mode.eat_enter=true; return 0;
+            }
+            if (wp==VK_RETURN && view->mode.eat_enter &&
+                (msg==WM_KEYUP || msg==WM_SYSKEYUP)) {
+                view->mode.eat_enter=false; return 0;
+            }
             if (g_atomic_int_get(&input->ready) && GetFocus() == hwnd &&
                 morph_key(input, msg, wp, lp)) {
                 return 0;
@@ -120,7 +144,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
         case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_MBUTTONDOWN: case WM_MBUTTONUP:
             if (g_atomic_int_get(&input->ready) && GetFocus() == hwnd &&
-                morph_pointer(hwnd, input, &view->frame, msg, wp, lp)) {
+                morph_pointer(hwnd, input, &view->snapshot, msg, wp, lp)) {
                 return 0;
             }
             break;
@@ -234,6 +258,7 @@ static gpointer morph_window_thread(gpointer opaque)
     HWND hwnd;
     MSG msg;
     bool ready = false;
+    HANDLE prior_dpi=morph_thread_dpi((HANDLE)(LONG_PTR)-4); /* PER_MONITOR_AWARE_V2 */
 
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         goto failed;
@@ -327,6 +352,7 @@ done:
     if (view->occ_start) { morph_add(&view->stats,MS_OCC_US,morph_us(&view->stats,view->occ_start,morph_tick(&view->stats))); }
     if (view->min_start) { morph_add(&view->stats, MS_MIN_US, morph_us(&view->stats,view->min_start,morph_tick(&view->stats))); }
     g_atomic_int_set(&view->visible, 0);
+    if (prior_dpi) { morph_thread_dpi(prior_dpi); }
     morph_view_unref(view);
     return NULL;
 }
@@ -357,6 +383,7 @@ static void morph_runstate(void *opaque, bool running, RunState state)
         SetEvent(v->changed);
     }
     morph_input_dispatch(v);
+    qemu_bh_schedule(v->input.wake);
 }
 
 static void morph_refresh(DisplayChangeListener *listener)
@@ -372,23 +399,18 @@ static void morph_refresh(DisplayChangeListener *listener)
         qemu_console_listener_set_refresh(listener, 250);
         return;
     }
-    qemu_console_listener_set_refresh(listener, 33);
+
     int64_t start = morph_tick(&view->stats);
     morph_add(&view->stats, MS_REQUEST, 1);
     qemu_console_hw_update(listener->con);
     surface = qemu_console_surface(listener->con);
-    if (surface && (surface_format(surface) == PIXMAN_x8r8g8b8 ||
-                    surface_format(surface) == PIXMAN_a8r8g8b8)) {
-        morph_add(&view->stats, MS_RECEIVE, 1);
-        changed = morph_frame_publish_format(&view->frame, surface_data(surface),
-                                      surface_width(surface), surface_height(surface),
-                                      surface_stride(surface),
-                                      surface_format(surface) == PIXMAN_x8r8g8b8 ? MORPH_BGRX : MORPH_BGRA);
-    } else {
-        changed = morph_frame_publish(&view->frame, NULL, 0, 0, 0);
-    }
+    changed=morph_consume_surface(&view->frame,surface);
     morph_time(&view->stats, MT_PREP, start, morph_tick(&view->stats));
-    if (changed) { morph_add(&view->stats, MS_CHANGE, 1); }
+    if (changed) {
+        view->quiet=0; morph_add(&view->stats,MS_CHANGE,1);
+    } else if (view->quiet<32) { ++view->quiet; }
+    qemu_console_listener_set_refresh(listener, view->quiet>=32 ? 250 :
+        view->quiet>=8 ? 80 : (view->d3d ? 16 : 33));
     /* Never apply queued clicks to a replacement screen geometry. */
     bool resized = generation != view->frame.generation;
     if (resized) {

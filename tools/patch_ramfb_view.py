@@ -49,7 +49,8 @@ def patch(root, shader_dir=None):
     tools = Path(__file__).parent
     # Inline both fragments so the generated source diff is self-contained.
     viewer = '\n'.join((tools / name).read_text(encoding='utf-8')
-                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
+                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'morph_graphics_surface.inc',
+                                    'morph_graphics_window.h', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
     if shader_dir:
         viewer = ('#define MORPH_WITH_D3D11 1\\n' + _shader(shader_dir,'morph_vs',1) +
                   '\\n' + _shader(shader_dir,'morph_ps',0) + '\\n' + viewer)
