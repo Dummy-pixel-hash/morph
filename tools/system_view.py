@@ -1,7 +1,6 @@
 """Local 800x600 lab viewer. Follows the controller's verified cold restarts."""
 import argparse
 import hashlib
-import io
 import json
 from pathlib import Path
 import re
@@ -9,7 +8,7 @@ import re
 from system_boot_lab import validate_action
 
 
-FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3]))?')
+FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3]))?( low-ram)?')
 
 
 def current(root):
@@ -20,6 +19,14 @@ def current(root):
     if not tail.endswith(b'\n'):
         return None, 'Waiting for Windows…'
     last = tail.splitlines()[-1].decode(errors='replace')
+    if last.startswith('Paused: low host RAM'):
+        return None, 'Paused — free host RAM now. Resumes at 1,536 MiB available.'
+    if last.startswith('Paused: low host storage'):
+        return None, 'Paused — low host storage. Waiting for free space.'
+    if last.endswith('Resource guard stopped VM: host-ram'):
+        return None, 'VM stopped — host RAM stayed below 1,024 MiB. Close unused apps before restarting.'
+    if last.endswith('Resource guard stopped VM: host-storage'):
+        return None, 'VM stopped — host storage reserve reached.'
     if last.startswith('Session ended:') or (last.startswith('{"reason":') and (root/'result.json').exists()):
         return None, 'VM stopped. This is the last captured screen.'
     if last.startswith(('RuntimeError:', 'ValueError:', 'OSError:', 'Session failed')):
@@ -32,7 +39,9 @@ def current(root):
         return None, 'Finishing boot session…'
     if (directory/match[2]).exists():
         return None, 'Waiting for Windows…'
-    return (directory, match[1], match[2]), 'Click, scroll, arrows, Tab or Enter  •  Offline setup  •  No sign-in'
+    text = ('Low host RAM — close unused apps to avoid a pause or stop.' if match[4] else
+            'Click, scroll, arrows, Tab or Enter  •  Offline setup  •  No sign-in')
+    return (directory, match[1], match[2]), text
 
 
 def submit(root, state, fields):
@@ -51,15 +60,21 @@ def submit(root, state, fields):
     return True
 
 
+def valid_ppm(data, digest):
+    header = b'P6\n800 600\n255\n'
+    return (len(data) == len(header) + 800 * 600 * 3 and data.startswith(header)
+            and hashlib.sha256(data).hexdigest() == digest)
+
+
 def show(root):
     import tkinter as tk
-    from PIL import Image, ImageTk
 
     window = tk.Tk()
     window.title('MORPH  |  Windows 11 ARM64  •  Offline setup')
     window.resizable(False, False)
-    photo = ImageTk.PhotoImage(Image.new('RGB', (800, 600), '#17191d'))
-    label = tk.Label(window, image=photo, bd=0, highlightthickness=0)
+    photo = tk.PhotoImage(width=800, height=600)
+    displayed = None
+    label = tk.Label(window, image=photo, bg='#17191d', bd=0, highlightthickness=0)
     label.pack()
     bar = tk.Frame(window)
     bar.pack(fill='x')
@@ -68,26 +83,25 @@ def show(root):
     state = None
 
     def tick():
-        nonlocal state, photo
+        nonlocal state, displayed
         try:
             new, text = current(root)
             if new != state:
                 state = None
                 if new:
-                    data = (new[0]/'live.ppm').read_bytes()
-                    if hashlib.sha256(data).hexdigest() != new[1]:
-                        return
-                    with Image.open(io.BytesIO(data)) as image:
-                        if image.size != (800, 600):
+                    if new[:2] != displayed:
+                        data = (new[0]/'live.ppm').read_bytes()
+                        if not valid_ppm(data, new[1]):
                             return
-                        photo = ImageTk.PhotoImage(image.convert('RGB'))
-                    label.configure(image=photo)
+                        photo.configure(data=data, format='PPM')
+                        displayed = new[:2]
                     state = new
-            message.set(text)
-        except (OSError, ValueError):
+            if message.get() != text:
+                message.set(text)
+        except (OSError, ValueError, tk.TclError):
             state = None
         finally:
-            window.after(100, tick)
+            window.after(30, tick)
 
     def send(**fields):
         nonlocal state

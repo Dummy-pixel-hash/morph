@@ -61,16 +61,32 @@ def storage_transition(free, allocated, paused):
     return 'pause' if free < threshold else 'run'
 
 
-def check_resources(volume, allocated=0):
+def interactive_wait(quiet_frames, has_input):
+    """Seconds to wait after a capture; back off on idle screens."""
+    if has_input:
+        return .035
+    if quiet_frames < 3:
+        return .10
+    return .25 if quiet_frames < 8 else .5
+
+
+def memory_pause(available, paused):
+    # Proactively pause before the existing 1024 MiB stop threshold. A paused
+    # VM still consumes RAM, so both host watchdogs must continue sampling.
+    return available < (1536 if paused else 1280)
+
+
+def check_resources(volume, allocated=0, *, interactive=False):
     """Read-only admission check; never provision a disk or start a guest."""
     required = required_free_bytes(allocated)
     free = shutil.disk_usage(volume).free
     available = available_mib()
-    print(f'Host RAM {available} MiB (need 5120 MiB); disk {free/2**30:.2f} GiB free '
+    required_ram = 6144 if interactive else 5120
+    print(f'Host RAM {available} MiB (need {required_ram} MiB); disk {free/2**30:.2f} GiB free '
           f'(need {required/2**30:.2f} GiB including 20 GiB reserve)', flush=True)
     if free < required:
         print(f'Additional free storage required: {(required-free+2**20-1)//2**20} MiB', flush=True)
-    return available >= 5120 and free >= required
+    return available >= required_ram and free >= required
 
 
 def disk_allocation(a):
@@ -324,6 +340,7 @@ def run_qmp(a, process, expected_start, performance=None):
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
     native_view = getattr(a, 'native_view', False)
+    interactive = getattr(a, 'interactive', False)
     native_input = getattr(a, 'native_input', False)
     require(not native_input or (native_view and not a.iso), 'Native input requires disk-only native view')
     armed = False
@@ -343,6 +360,11 @@ def run_qmp(a, process, expected_start, performance=None):
     reason = 'deadline'
     storage_paused = False
     storage_pauses = 0
+    ram_paused = False
+    ram_pauses = 0
+    quiet_frames = 0
+    captures = 0
+    stop_detail = None
     minimum_free = shutil.disk_usage(a.vm).free
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -360,6 +382,7 @@ def run_qmp(a, process, expected_start, performance=None):
         transition = storage_transition(free, allocated, storage_paused)
         if low_memory >= 3 or transition == 'abort':
             reason = 'resource-guard'
+            stop_detail = 'host-ram' if low_memory >= 3 else 'host-storage'
             break
         stderr = log.read_bytes()
         if GUARD_FAILURE in stderr:
@@ -375,22 +398,33 @@ def run_qmp(a, process, expected_start, performance=None):
                 reason = 'operator-stop'
                 break
         try:
-            if transition == 'pause':
-                require(execute('query-status')['running'], 'Guest already stopped')
-                execute('stop')
-                storage_paused = True
-                storage_pauses += 1
-                print('Storage low: guest paused. Free space on the VM volume; '
-                      'the original session deadline still applies.', flush=True)
-            if storage_paused:
+            was_paused = storage_paused or ram_paused
+            need_ram = interactive and memory_pause(free_ram, ram_paused)
+            need_disk = transition in ('pause', 'wait')
+            if need_ram or need_disk:
+                if not was_paused:
+                    require(execute('query-status')['running'], 'Guest already stopped')
+                    execute('stop')
+                if need_ram and not ram_paused:
+                    ram_pauses += 1
+                if need_disk and not storage_paused:
+                    storage_pauses += 1
+                if (ram_paused, storage_paused) != (need_ram, need_disk):
+                    print('Paused: ' + ('low host RAM' if need_ram else 'low host storage'), flush=True)
+                ram_paused, storage_paused = need_ram, need_disk
+            if was_paused or need_ram or need_disk:
                 status = execute('query-status')
                 require(status['status'] == 'paused' and not status['running'], 'Unexpected VM stop state')
-                if transition != 'resume':
+                if need_ram or need_disk:
                     time.sleep(1)
                     continue
                 execute('cont')
-                storage_paused = False
-                print('Storage recovered: resumed the same guest.', flush=True)
+                ram_paused = storage_paused = False
+                # Never replay a click that arrived as the session paused.
+                if interactive:
+                    action_index += 1
+                announced = None
+                print('Resources recovered: resumed the same guest.', flush=True)
             # Native mode has no screenshot or file-driven input channel.
             # Arm local input once, only with a running VM and a ready window.
             if performance is not None and not low_memory:
@@ -416,11 +450,17 @@ def run_qmp(a, process, expected_start, performance=None):
             reason = 'guest-exited'
             break
         tmp = a.capture_dir/'live.ppm'
+        captures += 1
         raw_hash = sha(tmp)
         # A new action number needs a new announcement, not a new PNG.
         # Still hash every fresh QMP capture before accepting any input.
         changed = published is None or raw_hash != published[0]
-        if changed or optical_ref is not None:
+        if interactive and changed:
+            # Tk can present QEMU's PPM directly. Keep PNG evidence for
+            # reviewed actions only, not every animation frame.
+            with Image.open(tmp) as im:
+                published = (raw_hash, im.size)
+        elif changed or optical_ref is not None:
             with Image.open(tmp) as im:
                 if optical_ref and im.size == optical_ref.size and not ImageChops.difference(
                         optical_ref, optical_prompt_image(im)).getbbox():
@@ -439,11 +479,14 @@ def run_qmp(a, process, expected_start, performance=None):
         if performance is not None:
             performance.frame(frame_started, dumped)
         control = a.capture_dir/f'action-{action_index:04}.json'
-        if announced != (raw_hash, action_index):
+        memory_warning = interactive and free_ram < 1792
+        if announced != (raw_hash, action_index, memory_warning):
             index = getattr(a, 'restart_index', 0)
             suffix = f' boot={index}' if index else ''
+            if memory_warning:
+                suffix += ' low-ram'
             print(f'frame {width}x{height} {raw_hash} next={control.name}{suffix}', flush=True)
-            announced = (raw_hash, action_index)
+            announced = (raw_hash, action_index, memory_warning)
         has_input = control.exists()
         if has_input:
             require(not control.is_symlink() and control.stat().st_size <= 256, 'Invalid action file')
@@ -465,7 +508,11 @@ def run_qmp(a, process, expected_start, performance=None):
                 check_input_budget(action_index - 1, installer=bool(a.iso))
                 record = a.capture_dir/f'input-{action_index-1:04}.png'
                 require(not record.exists(), 'An input capture already exists')
-                shutil.copyfile(a.capture_dir/'latest.png',record)
+                if interactive:
+                    with Image.open(tmp) as im:
+                        im.save(record, compress_level=1)
+                else:
+                    shutil.copyfile(a.capture_dir/'latest.png',record)
                 if performance is not None:
                     dispatch_started = time.monotonic_ns()
                 if 'key' in value:
@@ -477,6 +524,16 @@ def run_qmp(a, process, expected_start, performance=None):
                 print(f'accepted reviewed input {action_index-1:04}',flush=True)
         if a.iso or low_memory:
             time.sleep(1)
+        elif interactive:
+            quiet_frames = 0 if changed or has_input else quiet_frames + 1
+            # Wake early for new input, but always verify a new capture first.
+            delay = interactive_wait(quiet_frames, has_input)
+            if has_input:
+                time.sleep(delay)
+            else:
+                wake = time.monotonic() + delay
+                while time.monotonic() < wake and not control.exists():
+                    time.sleep(.01)
         elif has_input:
             time.sleep(.15)
         else:
@@ -504,12 +561,15 @@ def run_qmp(a, process, expected_start, performance=None):
             remember(data)
     if GUARD_FAILURE in (a.capture_dir/'launcher-stderr.log').read_bytes():
         reason = 'storage-write-blocked'
+    elif ram_paused and reason == 'deadline':
+        reason = 'memory-pause-timeout'
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
     return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
             'minimum_available_mib':minimum,'events':list(recent_events),
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
+            'ram_pauses':ram_pauses, 'stop_detail':stop_detail, 'captures':captures,
             'storage_guard_verified':True}
 
 
@@ -546,7 +606,8 @@ def boot_once(a, previous=None):
         if previous is not None:
             require(previous['handoff_sha256'] == handoff_digest, 'Setup handoff changed between boots')
             check_disk_restart(previous, binding_digest, a.morph_pin, allocated)
-    require(check_resources(a.vm, allocated), 'Insufficient RAM or storage')
+    require(check_resources(a.vm, allocated, interactive=getattr(a, 'interactive', False)),
+            'Insufficient RAM or storage')
     a.capture_dir.mkdir()
     profile=SimpleNamespace(
         dual_gate=True,diskpart=False,experimental_hashes=(a.manifest,CODE),
@@ -602,6 +663,8 @@ def boot_once(a, previous=None):
     if a.iso:
         check_handoff(record, binding_digest)
     else:
+        if record['reason'] == 'resource-guard':
+            raise RuntimeError('Resource guard stopped VM: ' + record['stop_detail'])
         require(record['guest_restart'] or record['reason'] == 'operator-stop',
                 'Disk boot ended without a guest restart or reviewed stop')
     return record
@@ -610,6 +673,8 @@ def boot_once(a, previous=None):
 def run(a):
     require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
+    require(not getattr(a, 'interactive', False) or not (a.iso or a.native_view),
+            'Interactive viewer requires disk-only boot without native view')
     limit = a.max_restarts
     require(type(limit) is int and 0 <= limit <= 3, 'Unsupported restart limit')
     require(not limit or (a.handoff and not a.iso), 'Automatic restart requires disk-only boot')
@@ -660,6 +725,7 @@ if __name__ == '__main__':
     p.add_argument('--max-restarts', type=int, choices=range(4), default=0,
                    help='Disk-only: follow up to 3 verified guest resets within the same time budget')
     p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
+    p.add_argument('--interactive', action='store_true', help='Adaptive disk-only PPM viewer with early RAM pause')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
     a=p.parse_args()

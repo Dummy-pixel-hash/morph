@@ -20,6 +20,12 @@ Use a bounded `--maximum-seconds` (60–3600, default 900); only restored system
 
 The December 21 full-growth retry stopped at 12%, with 84,380 MiB free versus the former 84,561 MiB threshold. It had no guest restart. Neither interrupted disk is a valid handoff. The guarded retry used a new VM. A new inventory verified one 64 GB online disk, 64 GB free and zero host data allocation before and after boot. TPM restore succeeded even after a rejected clock admission.
 
+## Interactive mode for a pinned screenshot build
+
+For an authorized disk-only run with the original QEMU package, `--interactive` uses the compatible `tools/system_view.py` viewer, not the new native device. Keep unbuffered controller output in the capture directory's sibling `.log`. The viewer reuses a Tk photo and reads the exact 800×600 PPM directly. The controller still checks every input against a fresh capture, but encodes a PNG only to record a reviewed input, not for animation frames. `live.ppm` is private; `latest.png` is not produced in this mode. The controller waits 35 ms after input and 100 ms after changing frames, backing off to 500 ms on idle screens and waking early for actions. These waits exclude QMP and rendering overhead and are not an FPS guarantee. Faster capture can increase temporary I/O, so use `--profile` when measuring.
+
+Interactive mode requires 6144 MiB available before launch. The viewer warns below 1792 MiB and the controller pauses below 1280 MiB. Free memory by closing unused host apps: pausing stops guest execution but does not reclaim the VM's entire working set. Resume requires 1536 MiB available and a safe storage level. The pre-pause action number is retired. The original deadline, three consecutive readings below 1024 MiB, Rust watchdog and disk reserve all remain in force during the pause. A resource stop is not a guest restart.
+
 ## Following Windows restarts (D1)
 
 Disk-only runs can opt in with `--max-restarts 1`, `2` or `3` on `tools/system_boot_lab.py`. Zero (the default) retains the single-boot behavior. This option never repeats the ISO installation or authorizes a previously interrupted disk. Two restarts means at most three launches, all sharing one monotonic `--maximum-seconds` budget, including admission and restart overhead. A new boot needs at least 60 seconds remaining. The launcher keeps `-no-reboot`: this is a sequence of cold boots, not a WHPX partition reset.
