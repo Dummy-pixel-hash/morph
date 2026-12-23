@@ -21,6 +21,38 @@ class ProfileTests(unittest.TestCase):
               "handle_us=1000000 max_run_us=2000000 max_mmio_run_us=50000 "
               "max_handle_us=1000 mmio_run_hist=1,2,3,2,0 read=0,4,1,0,0 write=0,3,0,0,0")
 
+    extended = (record + ' mmio_handle_us=950 max_mmio_handle_us=600'
+                ' mmio_handle_hist=7,1,0,0,0 runtime_valid=1 vp_runtime_100ns=20000000'
+                ' hv_runtime_100ns=17000001')
+
+    def test_windows_keep_run_and_handler_time_separate(self):
+        first = parse(self.extended)
+        missing = parse(self.extended.replace('runtime_valid=1', 'runtime_valid=0')
+                        .replace('20000000', '0').replace('17000001', '0'))
+        other = parse(self.extended.replace('cpu=0', 'cpu=1'))
+        result = summarize([first, missing, other])
+        self.assertEqual(result['0']['mmio_runs_10ms_or_more'], 4)
+        self.assertEqual(result['0']['mmio_handles_10ms_or_more'], 0)
+        self.assertEqual(result['0']['mmio_handle_us'], 1900)
+        self.assertEqual(result['0']['max_mmio_handle_us'], 600)
+        self.assertEqual(result['1']['mmio_handle_us'], 950)
+        self.assertEqual(result['0']['runtime'], dict(valid_windows=1, missing_windows=1,
+                         covered_window_us=5000000, vp_runtime_us=2000000, hv_runtime_us=1700000.1))
+        self.assertIsNone(summarize([missing])['0']['runtime']['vp_runtime_us'])
+        self.assertNotIn('runtime', summarize([parse(self.record)])['0'])
+        with self.assertRaises(ValueError):
+            summarize([first, parse(self.record)])
+
+    def test_reject_incomplete_or_inconsistent_extended_records(self):
+        for invalid in (self.extended + ' cpu=0', self.extended.rsplit(' ', 1)[0],
+                        self.extended.replace('7,1,0,0,0', '7,0,0,0,0'),
+                        self.extended.replace('runtime_valid=1', 'runtime_valid=0'),
+                        self.extended.replace('runtime_valid=1', 'runtime_valid=2'),
+                        self.extended.replace('max_mmio_handle_us=600', 'max_mmio_handle_us=951'),
+                        self.extended.replace('mmio_handle_us=950', 'mmio_handle_us=1000001')):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse(invalid)
+
     def test_consistent_and_invalid_records(self):
         row = parse(self.record)
         self.assertEqual(summarize([row, row])["0"]["mmio_runs_10ms_or_more"], 4)

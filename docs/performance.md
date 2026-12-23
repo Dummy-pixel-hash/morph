@@ -11,7 +11,7 @@ The installed disk reached Windows first-run setup and the network prompt. That 
 | 5 · A3 | Investigate clock and interrupt stalls | Correlate slow intervals with the [timer diagnostics](native-timer-investigation.md); keep clock admission intact |
 | 6–7 · C2, C1 | Signed ARM64 virtual Ethernet driver, then opt-in NAT | Driver loads under Secure Boot; no listener or network in the default profile |
 | 8 · C3 | GPU acceleration research | Establish host API, QEMU backend and signed guest-driver compatibility before promising guest 3D |
-| 9–12 · D1, A4, A2, A5 | Restart handling, memory, CPU, storage | Compare one change at a time; retain guard, TPM and persistence checks |
+| 9–12 · D1, A4, A2, A5 | [Bounded restart handling](system-boot-lab.md#following-windows-restarts-d1) implemented early; then memory, CPU, storage | Compare one change at a time; retain guard, TPM and persistence checks |
 
 Physical device assignment is later research, not a prerequisite for display or networking.
 
@@ -48,6 +48,16 @@ For an explicitly authorized **manual** trial on a compatible test fixture, `--n
 Only the focused viewer handles Win32 key and pointer messages. Scan codes preserve physical keys and extended modifiers; the guest handles its own layout and repeat. Windows keys and host shortcuts such as Alt+F4 are not grabbed. Mouse coordinates use the same letterboxed viewport as rendering. Presses outside it are ignored; captured drags clamp to the guest edge. Left, middle and right buttons use separate reports, and partial vertical wheel deltas accumulate.
 
 The UI thread coalesces adjacent pointer motion in a bounded queue. QEMU drains at most six events per refresh, with no lifetime input quota. Focus or capture loss, minimize, guest mode changes and overflow discard pending input and request releases. Paused guests defer releases until running. Guest keyboard layouts, USB queue behavior and live input latency remain unverified.
+
+## A3: separate long VP runs from slow device handling
+
+The optional `sp804-dual-profile` lab build applies the WHPX profiler on top of the same dual clock gate, TPM, sparse guard and viewer patches as `sp804-dual-view`. It does not apply the legacy MMIO batching experiment. The controller's `--profile` option alone cannot enable this instrumentation in an existing binary. Do **not** swap a bound VM's manifest or package. Live comparisons need separate qualified test fixtures and explicit authorization.
+
+For an existing private log, `py -3.14 -B tools/summarize_whpx_profile.py <launcher-stderr.log>` reads counters only. No VM or screenshots are required. Each vCPU reports independently after at least five seconds, on an exit. Partial final windows are not emitted. A long window may represent one long VP run.
+
+- `mmio_run_hist` measures the wall time **inside** a VP run ending in a memory access exit. It includes guest work and waits. `mmio_handle_hist` measures time **after** that exit through QEMU handling and PC update. The two 10 ms counts are independent, not paired events.
+- `runtime` reports deltas from the Windows VP total and hypervisor runtime counters, converted from 100 ns ticks to microseconds. The first baseline is taken before the first normal VP run, after admission. Unavailable, short or regressing samples count as missing, not idle. Compare only covered windows within one vCPU. Neither the wall times nor runtime counters alone prove a timer fault.
+- Legacy logs still summarize without the new fields. Keep one process per log. The diagnostic variant adds measurement overhead; it changes no clock bounds, IRQ injection, or guest timer settings.
 
 ## Offline checks
 

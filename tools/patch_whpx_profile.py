@@ -4,6 +4,8 @@ import sys
 
 path = pathlib.Path(sys.argv[1]) / "target/arm/whpx/whpx-all.c"
 original = path.read_bytes()
+if b'MORPH_WHPX_PROFILE' in original:
+    raise RuntimeError('WHPX profile already applied')
 newline = "\r\n" if b"\r\n" in original else "\n"
 source = original.decode("utf-8").replace("\r\n", "\n")
 
@@ -25,9 +27,27 @@ typedef struct MorphWhpxProfile {
     uint64_t read[5], write[5];
     uint64_t mmio_run_hist[5], run_us, mmio_run_us, handle_us;
     uint64_t max_run_us, max_mmio_run_us, max_handle_us;
+    uint64_t mmio_handle_us, max_mmio_handle_us, mmio_handle_hist[5];
+    WHV_PROCESSOR_RUNTIME_COUNTERS baseline;
+    bool have_baseline;
 } MorphWhpxProfile;
 
 static _Thread_local MorphWhpxProfile morph_profile;
+
+/* Query the already loaded WHP API only at window boundaries, never for
+ * each exit. Unavailable counters must not look like zero runtime. */
+static bool morph_runtime(CPUState *cpu, WHV_PROCESSOR_RUNTIME_COUNTERS *out)
+{
+    HMODULE module = GetModuleHandleW(L"WinHvPlatform.dll");
+    __typeof__(&WHvGetVirtualProcessorCounters) counters = module ?
+        (__typeof__(&WHvGetVirtualProcessorCounters))GetProcAddress(
+            module, "WHvGetVirtualProcessorCounters") : NULL;
+    UINT32 written = 0;
+
+    return counters && SUCCEEDED(counters(whpx_global.partition, cpu->cpu_index,
+           WHvProcessorCounterSetRuntime, out, sizeof(*out), &written)) &&
+           written == sizeof(*out);
+}
 
 static unsigned morph_mmio_region(uint64_t gpa)
 {
@@ -77,6 +97,9 @@ static void morph_record_exit(CPUState *cpu,
         p->mmio_run_us += run;
         p->max_mmio_run_us = MAX(p->max_mmio_run_us, run);
         p->mmio_run_hist[morph_duration_bucket(run)]++;
+        p->mmio_handle_us += handle;
+        p->max_mmio_handle_us = MAX(p->max_mmio_handle_us, handle);
+        p->mmio_handle_hist[morph_duration_bucket(handle)]++;
         if (write) {
             p->write[region]++;
         } else {
@@ -95,6 +118,14 @@ static void morph_record_exit(CPUState *cpu,
         break;
     }
     if (now - p->window_start >= 5 * G_USEC_PER_SEC) {
+        WHV_PROCESSOR_RUNTIME_COUNTERS end = { 0 };
+        bool have_end = morph_runtime(cpu, &end);
+        bool valid = p->have_baseline && have_end &&
+                     end.TotalRuntime100ns >= p->baseline.TotalRuntime100ns &&
+                     end.HypervisorRuntime100ns >= p->baseline.HypervisorRuntime100ns;
+        uint64_t total = valid ? end.TotalRuntime100ns - p->baseline.TotalRuntime100ns : 0;
+        uint64_t hv = valid ? end.HypervisorRuntime100ns - p->baseline.HypervisorRuntime100ns : 0;
+
         g_printerr(
             "MORPH_WHPX_PROFILE cpu=%d window_us=%" PRIi64
             " calls=%" PRIu64 " mmio=%" PRIu64 " canceled=%" PRIu64
@@ -104,7 +135,10 @@ static void morph_record_exit(CPUState *cpu,
             " max_mmio_run_us=%" PRIu64 " max_handle_us=%" PRIu64
             " mmio_run_hist=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
             " read=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
-            " write=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+            " write=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+            " mmio_handle_us=%" PRIu64 " max_mmio_handle_us=%" PRIu64
+            " mmio_handle_hist=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+            " runtime_valid=%d vp_runtime_100ns=%" PRIu64 " hv_runtime_100ns=%" PRIu64 "\n",
             cpu->cpu_index, now - p->window_start,
             p->calls, p->mmio, p->canceled, p->reset, p->other,
             p->run_us, p->mmio_run_us, p->handle_us, p->max_run_us,
@@ -112,9 +146,14 @@ static void morph_record_exit(CPUState *cpu,
             p->mmio_run_hist[0], p->mmio_run_hist[1], p->mmio_run_hist[2],
             p->mmio_run_hist[3], p->mmio_run_hist[4],
             p->read[0], p->read[1], p->read[2], p->read[3], p->read[4],
-            p->write[0], p->write[1], p->write[2], p->write[3], p->write[4]);
+            p->write[0], p->write[1], p->write[2], p->write[3], p->write[4],
+            p->mmio_handle_us, p->max_mmio_handle_us,
+            p->mmio_handle_hist[0], p->mmio_handle_hist[1], p->mmio_handle_hist[2],
+            p->mmio_handle_hist[3], p->mmio_handle_hist[4], valid, total, hv);
         memset(p, 0, sizeof(*p));
         p->window_start = now;
+        p->baseline = end;
+        p->have_baseline = have_end;
     }
 }
 
@@ -124,7 +163,10 @@ int whpx_vcpu_run(CPUState *cpu)
 replace("""        hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));""",
-"""        gint64 morph_started = g_get_monotonic_time();
+"""        if (!morph_profile.window_start) {
+            morph_profile.have_baseline = morph_runtime(cpu, &morph_profile.baseline);
+        }
+        gint64 morph_started = g_get_monotonic_time();
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));
