@@ -1,6 +1,6 @@
 # Graphics validation plan (not executed)
 
-**Hold point:** no tests, hardware queries, shaders compiled, QEMU runs, VMs, or full builds were authorized for this assignment. The earlier hidden-window fixture targeted the old synchronous-refresh API. Do not count a historical pass against this new code. Run a test only after explicit authorization for that kind of test.
+**Hold point:** no tests, hardware queries, shaders compiled, QEMU runs, VMs, or full builds were authorized for this assignment. The framebuffer and hidden-window fixture sources have been migrated. They are uncompiled and unexecuted. Do not count any historical pass against this code. Run a test only after explicit authorization for that kind of test.
 
 | Fixture | Deterministic input | Required observation |
 |---|---|---|
@@ -18,7 +18,7 @@
 
 ### Later gates
 
-1. **Offline-only, first:** update/finalize source fixtures for the BH/timer/event model. Stub main-context dispatch explicitly, preserve real queue semantics, add geometry/pause/failure cases. Use standalone mocked D3D status transitions before requesting a real device. Never substitute a live guest here.
+1. **Offline-only, first:** compile and run the two prepared sources via the native-only command below once authorized. tools/test_morph_frame.c covers padded stride, damage union, format changes, allocation-failure recovery, timing buckets and offscreen GDI. tools/test_ramfb_view.c dispatches fake BH/timer and VM-state callbacks on its synthetic consumer, uses a private hidden HWND, and feeds a mock DXGI backend backpressure, occlusion, removal, recovery, a blocked upload and a second loss. These fixtures do not instantiate the real GPU device/COM pipeline. High-DPI multi-monitor movement and live-driver cleanup remain manual follow-ups. Never substitute a live guest here.
 2. **Compile/package only:** approved isolated ARM64 build, build-time shaders from pinned HLSL, independent manifest/hash; verify both compile-time configurations. Keep older QEMU and the main agent's network package intact.
 3. **Hardware presenter only:** only after separate consent; fixed synthetic pixels, no VM. Test UI responsiveness while render worker is delayed, window messages during DXGI teardown, non-default DPI, memory bounds, static-screen issue rate and failure recovery.
 4. **Live guest:** independent disposable disk, explicitly authorized, no existing VM state. Compare native GDI and D3D11 on identical output cadence before measuring adaptive mode. Correlate unique guest content/sequence, host CPU, private commit, GPU memory and host API latency. Confirm no new guest adapter. Do not infer gameplay/browser GPU rendering or 60 FPS from a host submission count.

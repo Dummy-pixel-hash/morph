@@ -35,7 +35,7 @@ if ($LASTEXITCODE) { throw 'Viewer patch failed' }
 Shader inputs are pinned source and known build products, never user/guest paths or untrusted downloads. The patcher bounds blob size to 64 KiB, checks DXBC offsets and the SM4 program type before encoding bytes into the QEMU translation unit. This is a structural check, **not** authenticity, shader verification or signing. Pin tool versions and source/object hashes in CI. No generated blobs are tracked here. **DXC SM6/DXIL is not a replacement for FXC SM4.**
 
 4. Link D3D variant with **d3d11, dxgi, dxguid, uuid, dwmapi, user32, gdi32** (clang/MinGW: `-ld3d11 -ldxgi -ldxguid -luuid -ldwmapi -luser32 -lgdi32`; MSVC equivalents .lib if using a supported toolchain). Attach to the ARM64 QEMU system target's link dependencies after objects, not to Rust or all host tools. Validate exact import-library layout in the main agent's SDK; keep libs/versioned headers from the same architecture. No runtime d3dcompiler, SDL, Electron, Chromium or Rust dependency. Windows 10/11 supplies D3D11/DXGI/DWM/User32/GDI; hardware driver and required flip/FL10+ path must be available at runtime.
-5. Add a separate graphics-only CI package variant alongside, not in place of, sp804-dual-view/profile/network. Use the existing fresh-source patch point in .github/workflows/qemu-lab.yml; select the shader option and graphics link dependencies **only** for this new variant. CI currently runs tools/check_display.py after patching. Do not trigger this workflow until test execution is authorized and fixture compatibility is resolved. Preserve package hashes/paths and don't update any installed manifest automatically.
+5. Add a separate graphics-only CI package variant alongside, not in place of, sp804-dual-view/profile/network. Use the existing fresh-source patch point in .github/workflows/qemu-lab.yml; select the shader option and graphics link dependencies **only** for this new variant. CI currently runs tools/check_display.py after patching. Do not trigger this workflow until test execution is authorized. Preserve package hashes/paths and don't update any installed manifest automatically.
 
 ## Memory, errors, observations and rollback
 
@@ -48,10 +48,10 @@ Rollback requires no driver removal: omit the D3D property for GDI, omit native 
 From a clean checkout, after explicit approval for each execution scope:
 
 ```powershell
-# Offline synthetic suite only, AFTER the new fake main-loop APIs are present:
+# Offline synthetic suite only; sources are present but uncompiled:
 python -B tools/check_display.py --native-only
 # Existing broader controller/launcher checks, separate scope:
 python -B tools/check_display.py
 ```
 
-The existing C harness targets the old start/paint/refresh interfaces. If those fixtures have not yet been migrated, expect a compile failure; do not market that as a pass or remove the gate. Before any real-device run specify fixture, permitted window interactions, resource limits, and stop conditions. No full QEMU build, host probe, driver install, guest driver, VM launch, physical passthrough, network change or guest GPU acceleration is implied. [Validation matrix](validation-plan.md), [guest 3D assessment](guest-3d-feasibility.md).
+The two C fixtures now target the snapshot API and an explicitly dispatched fake main loop. The hidden-window harness uses a mock DXGI backend, injected fallback/recovery results and offscreen GDI paints; it neither creates a D3D device nor validates production shader/COM behavior. No compile or execution has been performed. Treat compilation, passing assertions, actual driver compatibility and live performance as separate open gates. Before any real-device run specify fixture, permitted window interactions, resource limits, and stop conditions. No full QEMU build, host probe, driver install, guest driver, VM launch, physical passthrough, network change or guest GPU acceleration is implied. [Validation matrix](validation-plan.md), [guest 3D assessment](guest-3d-feasibility.md).
