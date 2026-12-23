@@ -8,7 +8,10 @@ typedef struct MorphView {
     int64_t last_present, min_start, occ_start;
     MorphSnapshot snapshot; /* UI owns; never held by QEMU. */
     MorphInput input;
-    HANDLE changed;
+    HANDLE changed, render_kick, render_done;
+    HWND render_hwnd; /* immutable for the render worker lifetime */
+    SRWLOCK geometry_lock;
+    int display_w, display_h;
     HANDLE stop;
     gint refs;
     gint visible;
@@ -36,6 +39,8 @@ static void morph_view_unref(MorphView *view)
         morph_stats_report(&view->stats);
         morph_frame_destroy(&view->frame);
         morph_snapshot_destroy(&view->snapshot);
+        if (view->render_kick) { CloseHandle(view->render_kick); }
+        if (view->render_done) { CloseHandle(view->render_done); }
         if (view->changed) {
             CloseHandle(view->changed);
         }
@@ -49,6 +54,10 @@ static void morph_view_unref(MorphView *view)
 /* Applied only after an image of this geometry was submitted by the UI. */
 static void morph_displayed(MorphView *v, uint64_t generation)
 {
+    AcquireSRWLockExclusive(&v->geometry_lock);
+    v->display_w = generation ? v->snapshot.width : 0;
+    v->display_h = generation ? v->snapshot.height : 0;
+    ReleaseSRWLockExclusive(&v->geometry_lock);
     if ((uint64_t)InterlockedExchange64(&v->displayed_generation,(LONG64)generation)
         != generation) {
         AcquireSRWLockExclusive(&v->input.lock);
@@ -64,7 +73,7 @@ static void morph_view_paint(HWND hwnd, MorphView *view)
     HDC dc = BeginPaint(hwnd, &ps);
 
     if (view->d3d) {
-        view->repaint=true; /* FX/GPU calls only from message-aware render loop. */
+        SetEvent(view->render_kick); /* never upload or wait for VSync here */
     } else if (dc && GetClientRect(hwnd, &client)) {
         int64_t start = morph_tick(&view->stats);
         if (morph_frame_take(&view->frame, &view->snapshot) == MORPH_NO_MEMORY) {
@@ -143,8 +152,11 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
         case WM_LBUTTONDOWN: case WM_LBUTTONUP:
         case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_MBUTTONDOWN: case WM_MBUTTONUP:
-            if (g_atomic_int_get(&input->ready) && GetFocus() == hwnd &&
-                morph_pointer(hwnd, input, &view->snapshot, msg, wp, lp)) {
+            if (g_atomic_int_get(&input->ready) && GetFocus()==hwnd) {
+                AcquireSRWLockShared(&view->geometry_lock);
+                int w=view->display_w, h=view->display_h;
+                ReleaseSRWLockShared(&view->geometry_lock);
+                if (!morph_pointer(hwnd,input,w,h,msg,wp,lp)) { break; }
                 return 0;
             }
             break;
@@ -174,11 +186,12 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             }
             fprintf(stderr, "MORPH: native ramfb close requested\n");
             fflush(stderr);
-            DestroyWindow(hwnd);
+            SetEvent(view->stop);
             return 0;
         case WM_DESTROY:
             morph_cancel_capture(hwnd, input);
             g_atomic_int_set(&view->visible, 0);
+            SetEvent(view->stop);
             PostQuitMessage(0);
             return 0;
         }
@@ -244,10 +257,69 @@ static void morph_ui_render(MorphView *v, HWND hwnd)
 }
 #endif
 
+#ifdef MORPH_WITH_D3D11
+/* DXGI may synchronously message its HWND while resizing or destroying a
+ * swap chain. The UI keeps pumping messages until this worker is done. */
+static gpointer morph_gpu_worker(gpointer opaque)
+{
+    MorphView *view=opaque;
+    HWND hwnd=view->render_hwnd;
+    HANDLE events[3]={view->stop,view->render_kick,NULL};
+    view->repaint=true;
+    for (;;) {
+        DWORD n=2, delay=INFINITE;
+        if (!view->gave_up && g_atomic_int_get(&view->visible)) {
+            ULONGLONG now=GetTickCount64();
+            if (view->deadline && now >= view->deadline) {
+                view->deadline=0;
+                if (g_atomic_int_get(&view->occluded) && view->gpu.swap) {
+                    HRESULT hr=MC(view->gpu.swap,Present,0,DXGI_PRESENT_TEST);
+                    if (hr==S_OK) {
+                        g_atomic_int_set(&view->occluded,0);
+                        morph_add(&view->stats,MS_OCC_US,morph_us(&view->stats,view->occ_start,morph_tick(&view->stats)));
+                        view->occ_start=0; view->repaint=true;
+                    } else { morph_ui_result(view,hr); }
+                }
+            }
+            if (!view->gpu.dev && !view->deadline && !view->gave_up) {
+                int64_t init=morph_tick(&view->stats);
+                HRESULT hr=morph_d3d_open(&view->gpu,hwnd);
+                morph_time(&view->stats,MT_INIT,init,morph_tick(&view->stats));
+                if (FAILED(hr)) { morph_ui_result(view,hr); }
+                else {
+                    if (view->recoveries) { morph_add(&view->stats,MS_RECOVER,1); }
+                    view->repaint=true;
+                }
+            }
+            if (view->deadline) {
+                now=GetTickCount64();
+                delay=(DWORD)(view->deadline>now ? view->deadline-now : 0);
+            } else if (view->repaint && view->gpu.latency && !view->gave_up) {
+                events[n++]=view->gpu.latency;
+            }
+        }
+        if (view->gave_up) { break; }
+        DWORD result=WaitForMultipleObjects(n,events,FALSE,delay);
+        if (result==WAIT_OBJECT_0) { break; }
+        if (result==WAIT_OBJECT_0+1) { view->repaint=true; }
+        if (n==3 && result==WAIT_OBJECT_0+2 && g_atomic_int_get(&view->visible)) {
+            morph_ui_render(view,hwnd);
+        }
+        if (result==WAIT_FAILED) { morph_ui_result(view,E_FAIL); break; }
+    }
+    morph_d3d_close(&view->gpu);
+    if (view->occ_start) {
+        morph_add(&view->stats,MS_OCC_US,morph_us(&view->stats,view->occ_start,morph_tick(&view->stats)));
+    }
+    SetEvent(view->render_done); /* last access to view; no blocking UI join */
+    return NULL;
+}
+#endif
+
 static gpointer morph_window_thread(gpointer opaque)
 {
     MorphView *view = opaque;
-    HANDLE events[3] = { view->stop, view->changed, NULL };
+    bool gpu_started=false, closing=false;
     WNDCLASSW wc = {
         .lpfnWndProc = morph_window_proc,
         .hInstance = GetModuleHandleW(NULL),
@@ -271,87 +343,56 @@ static gpointer morph_window_thread(gpointer opaque)
     if (!hwnd) {
         goto failed;
     }
-    ShowWindow(hwnd, SW_SHOWNORMAL);
-    view->repaint=true;
-    fprintf(stderr, "MORPH: native ramfb window created\n");
-    fflush(stderr);
-    for (;;) {
-        DWORD n=2, delay=INFINITE;
+    view->render_hwnd=hwnd;
 #ifdef MORPH_WITH_D3D11
-        if (view->d3d && !view->gave_up && g_atomic_int_get(&view->visible)) {
-            ULONGLONG now=GetTickCount64();
-            if (view->deadline && now >= view->deadline) {
-                view->deadline=0;
-                if (g_atomic_int_get(&view->occluded) && view->gpu.swap) {
-                    HRESULT hr=MC(view->gpu.swap,Present,0,DXGI_PRESENT_TEST);
-                    if (hr==S_OK) {
-                        g_atomic_int_set(&view->occluded,0);
-                        morph_add(&view->stats,MS_OCC_US,morph_us(&view->stats,view->occ_start,morph_tick(&view->stats)));
-                        view->occ_start=0; view->repaint=true;
-                    } else { morph_ui_result(view,hr); }
-                }
-            }
-            if (!view->gpu.dev && !view->deadline) {
-                int64_t init=morph_tick(&view->stats);
-                HRESULT hr=morph_d3d_open(&view->gpu,hwnd);
-                morph_time(&view->stats,MT_INIT,init,morph_tick(&view->stats));
-                if (FAILED(hr)) { morph_ui_result(view,hr); }
-                else {
-                    if (view->recoveries) { morph_add(&view->stats,MS_RECOVER,1); }
-                    view->repaint=true;
-                }
-            }
-            if (view->deadline) {
-                now=GetTickCount64();
-                delay=(DWORD)(view->deadline>now ? view->deadline-now : 0);
-            } else if (view->repaint && view->gpu.latency && !view->gave_up) {
-                events[n++]=view->gpu.latency;
-            }
+    if (view->d3d) {
+        GError *why=NULL;
+        GThread *gpu=g_thread_try_new("morph-dxgi",morph_gpu_worker,view,&why);
+        if (!gpu) {
+            fprintf(stderr,"MORPH: cannot start D3D11 render worker\n");
+            g_clear_error(&why); DestroyWindow(hwnd); goto failed;
         }
+        gpu_started=true; g_thread_unref(gpu);
+    }
 #endif
-        DWORD result=MsgWaitForMultipleObjectsEx(n,events,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-        bool render=n==3 && result==WAIT_OBJECT_0+2;
-        if (result == WAIT_FAILED) {
-            DestroyWindow(hwnd);
-            goto failed;
+    ShowWindow(hwnd,SW_SHOWNORMAL);
+    fprintf(stderr,"MORPH: native ramfb window created\n"); fflush(stderr);
+    for (;;) {
+        HANDLE events[2]={view->stop,view->changed};
+        DWORD n=2;
+        if (closing) {
+            if (!gpu_started || WaitForSingleObject(view->render_done,0)==WAIT_OBJECT_0) { break; }
+            events[0]=view->render_done; n=1;
         }
-        if (result == WAIT_OBJECT_0) {
-            DestroyWindow(hwnd);
-            break;
-        }
-        if (result == WAIT_OBJECT_0 + 1) {
-            if (ready != g_atomic_int_get(&view->input.ready)) {
-                ready = !ready;
-                SendMessageW(hwnd, MORPH_INPUT_STATE, 0, 0);
+        DWORD result=MsgWaitForMultipleObjectsEx(n,events,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if (result==WAIT_OBJECT_0 || result==WAIT_FAILED) {
+            if (!closing) {
+                closing=true;
+                SetEvent(view->stop);
+                if (IsWindow(hwnd)) { morph_cancel_capture(hwnd,&view->input); ShowWindow(hwnd,SW_HIDE); }
             }
-            InvalidateRect(hwnd, NULL, FALSE);
+        } else if (!closing && result==WAIT_OBJECT_0+1) {
+            if (ready != !!g_atomic_int_get(&view->input.ready)) {
+                ready=!!g_atomic_int_get(&view->input.ready);
+                SendMessageW(hwnd,MORPH_INPUT_STATE,0,0);
+            }
+            if (view->d3d) { SetEvent(view->render_kick); }
+            else { InvalidateRect(hwnd,NULL,FALSE); }
         }
         for (unsigned i=0;i<64 && PeekMessageW(&msg,NULL,0,0,PM_REMOVE);i++) {
-            if (msg.message == WM_QUIT) {
-                goto done;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if (msg.message==WM_QUIT) { closing=true; SetEvent(view->stop); continue; }
+            TranslateMessage(&msg); DispatchMessageW(&msg);
         }
-#ifdef MORPH_WITH_D3D11
-        if (render && g_atomic_int_get(&view->visible) && !view->gave_up) {
-            morph_ui_render(view,hwnd);
-        }
-#else
-        (void)render;
-#endif
     }
+    if (IsWindow(hwnd)) { DestroyWindow(hwnd); }
     goto done;
 failed:
-    fprintf(stderr, "MORPH: native ramfb window unavailable\n");
-    fflush(stderr);
+    fprintf(stderr,"MORPH: native ramfb window unavailable\n"); fflush(stderr);
 done:
-#ifdef MORPH_WITH_D3D11
-    morph_d3d_close(&view->gpu);
-#endif
-    if (view->occ_start) { morph_add(&view->stats,MS_OCC_US,morph_us(&view->stats,view->occ_start,morph_tick(&view->stats))); }
-    if (view->min_start) { morph_add(&view->stats, MS_MIN_US, morph_us(&view->stats,view->min_start,morph_tick(&view->stats))); }
-    g_atomic_int_set(&view->visible, 0);
+    if (view->min_start) {
+        morph_add(&view->stats,MS_MIN_US,morph_us(&view->stats,view->min_start,morph_tick(&view->stats)));
+    }
+    g_atomic_int_set(&view->visible,0);
     if (prior_dpi) { morph_thread_dpi(prior_dpi); }
     morph_view_unref(view);
     return NULL;
@@ -454,7 +495,11 @@ static MorphView *morph_view_start(QemuConsole *con, bool stats, bool d3d, Error
     InitializeSRWLock(&view->input.lock);
     view->changed = CreateEventW(NULL, FALSE, FALSE, NULL);
     view->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!view->changed || !view->stop) {
+    if (d3d) {
+        view->render_kick=CreateEventW(NULL,FALSE,FALSE,NULL);
+        view->render_done=CreateEventW(NULL,TRUE,FALSE,NULL);
+    }
+    if (!view->changed || !view->stop || (d3d && (!view->render_kick || !view->render_done))) {
         error_setg(errp, "Cannot create MORPH display events");
         morph_view_unref(view);
         return NULL;

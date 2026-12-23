@@ -31,7 +31,7 @@ def _shader(root, name, stage):
     if not found:
         raise ValueError('No SM4 shader program: ' + name)
     rows = [','.join(str(b) for b in data[i:i+24]) for i in range(0, len(data), 24)]
-    return 'static const unsigned char ' + name + '[] = {\\n' + ',\\n'.join(rows) + '\\n};'
+    return 'static const unsigned char ' + name + '[] = {\n' + ',\n'.join(rows) + '\n};'
 
 
 def patch(root, shader_dir=None):
@@ -52,8 +52,8 @@ def patch(root, shader_dir=None):
                        for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'morph_graphics_surface.inc',
                                     'morph_graphics_window.h', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
     if shader_dir:
-        viewer = ('#define MORPH_WITH_D3D11 1\\n' + _shader(shader_dir,'morph_vs',1) +
-                  '\\n' + _shader(shader_dir,'morph_ps',0) + '\\n' + viewer)
+        viewer = ('#define MORPH_WITH_D3D11 1\n' + _shader(shader_dir,'morph_vs',1) +
+                  '\n' + _shader(shader_dir,'morph_ps',0) + '\n' + viewer)
     viewer = viewer.replace('#include "morph_frame_stats.h"', '')
     replace('#include "qom/object.h"', '''#include "qom/object.h"
 #include "ui/kbd-state.h"
@@ -90,6 +90,17 @@ static void morph_set_input(Object *obj, bool enabled, Error **errp)
 }
 
 static void ramfb_realizefn(DeviceState *dev, Error **errp)''')
+    replace('    ramfb->con = qemu_graphic_console_create', '''    if ((ramfb->morph_d3d11 || ramfb->morph_stats) && !ramfb->morph_view) {
+        error_setg(errp, "MORPH graphics options require x-morph-view=on");
+        return;
+    }
+#ifndef MORPH_WITH_D3D11
+    if (ramfb->morph_d3d11) {
+        error_setg(errp, "This build does not include the D3D11 presenter");
+        return;
+    }
+#endif
+    ramfb->con = qemu_graphic_console_create''')
     replace('    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);\n}', '''    ramfb->state = ramfb_setup(ramfb->use_legacy_x86_rom, errp);
     if (ramfb->state && ramfb->morph_view) {
         ramfb->view = morph_view_start(ramfb->con, ramfb->morph_stats, ramfb->morph_d3d11, errp);

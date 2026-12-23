@@ -185,7 +185,7 @@ static bool morph_key(MorphInput *input, UINT msg, WPARAM vk, LPARAM flags)
     return true;
 }
 
-static bool morph_pointer(HWND hwnd, MorphInput *input, const MorphSnapshot *frame,
+static bool morph_pointer(HWND hwnd, MorphInput *input, int display_w, int display_h,
                           UINT msg, WPARAM wp, LPARAM lp)
 {
     POINT point = { (short)LOWORD(lp), (short)HIWORD(lp) };
@@ -197,7 +197,7 @@ static bool morph_pointer(HWND hwnd, MorphInput *input, const MorphSnapshot *fra
     if (!GetClientRect(hwnd, &client)) {
         return false;
     }
-    RECT r = morph_viewport(frame->width, frame->height, client.right, client.bottom);
+    RECT r = morph_viewport(display_w, display_h, client.right, client.bottom);
     if (r.right - r.left < 2 || r.bottom - r.top < 2) {
         morph_cancel_capture(hwnd, input);
         return false;
