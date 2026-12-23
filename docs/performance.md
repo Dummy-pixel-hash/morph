@@ -35,9 +35,17 @@ The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py`
 
 **Do not replace a bound VM's package.** Its TPM identity includes the QEMU manifest. A future live trial requires a separately qualified fixture with its own reviewed Setup handoff and the same viewer-capable package throughout. No migration or pin override is provided.
 
-`hw/display/ramfb.c` reports whole-screen updates even for identical pixels. The listener requests a 33 ms refresh when visible and backs off when minimized. It compares active rows, excluding padding, and copies changes into a single private buffer. Contention with the Win32 paint thread drops a refresh rather than blocking emulation. An auto-reset event coalesces notifications; only the paint thread accesses GDI. The GUI scales the latest frame with letterboxing; resizing does not change guest resolution. No network endpoint, shared guest memory handle or extra process is needed.
+`hw/display/ramfb.c` reports whole-screen updates even for identical pixels. The listener compares active rows, accumulates damage in a private buffer and transfers changes to a presenter-owned snapshot. It drops a refresh rather than blocking emulation on a busy mailbox. The visible refresh request is 33 ms for GDI or 16 ms for D3D11, with backoff on quiet or hidden windows. These are polling targets, not measured frame rates. Host scaling preserves aspect ratio; resizing does not change guest resolution. No network endpoint, shared guest memory handle or extra process is needed.
 
-Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride up to 15,360 bytes are displayed. Unsupported surfaces clear the view. Pixel storage commits the largest frame seen so far (about 1.83 MiB at 800×600, at most 31.64 MiB), inside the existing job cap. The profiler still samples process and disk counters; capture and dispatch timings are empty in preview mode. No live frame rate, responsiveness or compatibility claim has been verified.
+Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride and a source span up to 64 MiB are displayed. Unsupported surfaces clear the view. Two CPU buffers can commit about 63.3 MiB combined at 4K; GPU assets and driver overhead cost additional shared memory and are not fully covered by the job's private commit cap. No live frame rate, responsiveness or guest compatibility claim has been verified.
+
+### D3D11 and host counters
+
+The manual workflow variants `sp804-dual-d3d11` and `sp804-dual-network-d3d11` compile SM4 shaders with the ARM64 Windows SDK FXC, embed DXBC in the QEMU display unit, and link graphics libraries to the system emulator. The latter also includes the [network lab](network-lab.md); runtime networking stays off by default. The SDK version and build input hashes are recorded in `shaders.json`.
+
+On a separately authorized disk-only trial, `--native-view` selects GDI. Adding `--native-d3d11` requests hardware-only presentation. The controller waits for the HWND and the first successful nonempty D3D submission before arming requested input or networking. Window creation alone is insufficient. Missing startup markers or permanent renderer failure stop the session without automatic fallback. `Ctrl+Alt+Enter` toggles borderless fullscreen in the focused viewer.
+
+`--graphics-stats` is independent of `--profile` and works with either native backend. `result.json` identifies the presenter and whether the controller observed readiness. When requested it also records report status (`saved`, `missing`, `invalid`, `write-failed`). A single valid [host counter report](graphics/performance.md) is stored as `graphics.json` in that boot's private capture. Missing reports are not zero counters. These metrics do not measure guest FPS.
 
 Host GPU presentation of this framebuffer and guest 3D acceleration are different projects. The pinned tree's `hw/display/meson.build` checks for both virglrenderer and OpenGL for the virgl backend. A successful host build alone does not establish a signed Windows ARM64 graphics driver or accelerated guest rendering.
 
@@ -47,7 +55,7 @@ For an explicitly authorized **manual** trial on a compatible test fixture, `--n
 
 Only the focused viewer handles Win32 key and pointer messages. Scan codes preserve physical keys and extended modifiers; the guest handles its own layout and repeat. Windows keys and host shortcuts such as Alt+F4 are not grabbed. Mouse coordinates use the same letterboxed viewport as rendering. Presses outside it are ignored; captured drags clamp to the guest edge. Left, middle and right buttons use separate reports, and partial vertical wheel deltas accumulate.
 
-The UI thread coalesces adjacent pointer motion in a bounded queue. QEMU drains at most six events per refresh, with no lifetime input quota. Focus or capture loss, minimize, guest mode changes and overflow discard pending input and request releases. Paused guests defer releases until running. Guest keyboard layouts, USB queue behavior and live input latency remain unverified.
+The UI thread coalesces adjacent pointer motion in a bounded queue. QEMU drains at most six events per main-loop callback, independently of frame refresh, with no lifetime input quota. Focus or capture loss, minimize, guest mode changes and overflow discard pending input and request releases. Paused guests defer releases until running. Guest keyboard layouts, USB queue behavior and live input latency remain unverified.
 
 ## A3: separate long VP runs from slow device handling
 

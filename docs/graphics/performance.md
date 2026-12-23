@@ -1,6 +1,6 @@
 # Graphics counters: version 1
 
-Statistics are **off by default**. A stats-enabled native view emits one aggregate JSON line on stderr when its last reference is released. A kill/crash may produce no line. The outer supervisor owns persistent storage; graphics code writes no file. No pixels, app/window titles, character codes, key counts by type, device serials or per-event logs. QPC is used only when enabled; no telemetry IPC.
+Statistics are **off by default**. A stats-enabled native view emits one aggregate JSON line on stderr at final release, or from a QEMU process exit notifier when the device has not been unrealized. At process exit the atomic values are sampled individually; the final presenter frame can still be in flight. A kill/crash may produce no line. The outer supervisor owns persistent storage; graphics code writes no file. No pixels, app/window titles, character codes, key counts by type, device serials or per-event logs. QPC is used only when enabled; no telemetry IPC.
 
 Top-level keys: `morph_graphics: 1`, `scope: "host"`, `counters` (object), `bounds_us` (seven upper bounds), `hist` (object). Values are nonnegative counts. The eight buckets are ≤100, ≤500, ≤1000, ≤4000, ≤8333, ≤16667, ≤33333 and >33333 microseconds, applied in order. No wall timestamps or guest-clock subtraction.
 

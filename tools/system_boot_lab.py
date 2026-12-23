@@ -19,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import system_graphics
 import system_network
 from enroll_lab_keys import CODE, ENROLLED, verify_image
 from firmware_probe import available_mib
@@ -221,9 +222,14 @@ def binary_recipe(a, handles, binding):
         '--experimental-vars-template', str(a.vars), ENROLLED,
         '--experimental-tpm-pipes', *map(str, handles), *binding,
     ])
+    d3d, stats = system_graphics.options(a)
     if getattr(a, 'native_view', False):
         require(not a.iso, 'Native display preview requires disk-only boot')
         command.append('--experimental-native-view')
+        if d3d:
+            command.append('--experimental-native-d3d11')
+        if stats:
+            command.append('--experimental-graphics-stats')
     return command
 
 
@@ -346,6 +352,8 @@ def run_qmp(a, process, expected_start, performance=None):
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
     native_view = getattr(a, 'native_view', False)
+    d3d, stats = system_graphics.options(a)
+    display_ready = False
     interactive = getattr(a, 'interactive', False)
     native_input = getattr(a, 'native_input', False)
     require(not native_input or (native_view and not a.iso), 'Native input requires disk-only native view')
@@ -396,13 +404,11 @@ def run_qmp(a, process, expected_start, performance=None):
             break
         if native_view:
             lines = stderr.splitlines()
-            if (b'MORPH: native ramfb window unavailable' in lines or
-                    (time.monotonic() - started > 10 and b'MORPH: native ramfb window created' not in lines)):
-                reason = 'display-unavailable'
+            state = system_graphics.display_status(lines, time.monotonic() - started, d3d)
+            if state not in ('ready', 'waiting'):
+                reason = state
                 break
-            if b'MORPH: native ramfb close requested' in lines:
-                reason = 'operator-stop'
-                break
+            display_ready = state == 'ready'
         try:
             was_paused = storage_paused or ram_paused
             need_ram = interactive and memory_pause(free_ram, ram_paused)
@@ -433,7 +439,8 @@ def run_qmp(a, process, expected_start, performance=None):
                 print('Resources recovered: resumed the same guest.', flush=True)
             # The launcher always starts with -nic none. Only this explicitly
             # requested disk session may add a NIC, before presenting input.
-            if network != 'off' and not dhcp_ack_observed and time.monotonic() >= next_network_check:
+            if (network != 'off' and not dhcp_ack_observed and time.monotonic() >= next_network_check
+                    and (not native_view or display_ready)):
                 if low_memory:
                     time.sleep(1)
                     continue
@@ -469,7 +476,7 @@ def run_qmp(a, process, expected_start, performance=None):
                 # Drain QMP events and detect transport closure without a frame dump.
                 status = execute('query-status')
                 if (native_input and not armed and not low_memory and status.get('running') is True
-                        and b'MORPH: native ramfb window created' in lines):
+                        and display_ready and (network == 'off' or network_attached)):
                     arm_native_input(execute)
                     armed = True
                 time.sleep(1)
@@ -597,14 +604,21 @@ def run_qmp(a, process, expected_start, performance=None):
         data=messages.get_nowait()
         if data and 'event' in data:
             remember(data)
-    if GUARD_FAILURE in (a.capture_dir/'launcher-stderr.log').read_bytes():
+    final_stderr = (a.capture_dir/'launcher-stderr.log').read_bytes()
+    if GUARD_FAILURE in final_stderr:
         reason = 'storage-write-blocked'
+    elif d3d and any(line.startswith(system_graphics.FAILURE) for line in final_stderr.splitlines()):
+        reason = 'display-failed'
+    elif d3d and reason == 'guest-exited' and not display_ready:
+        reason = 'display-unconfirmed'
     elif ram_paused and reason == 'deadline':
         reason = 'memory-pause-timeout'
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
     return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
+            'presentation':'d3d11' if d3d else 'gdi' if native_view else 'screenshot',
+            'display_ready_observed':display_ready, 'graphics_stats_requested':stats,
             'network_mode':network, 'network_attached':network_attached,
             'rndis_data_observed':rndis_observed, 'dhcp_ack_observed':dhcp_ack_observed,
             'minimum_available_mib':minimum,'events':list(recent_events),
@@ -624,6 +638,7 @@ def boot_once(a, previous=None):
     require(sha(a.morph) == a.morph_pin, 'Launcher does not match the expected build')
     arm64(a.morph);arm64(a.qemu);arm64(a.worker)
     require(sha(a.qemu.parent/'SHA256SUMS') == a.manifest, 'Manifest does not match pin')
+    system_graphics.check_build(a.qemu, *system_graphics.options(a))
     network = getattr(a, 'network', 'off')
     if network != 'off':
         require(network in system_network.MODES and not a.iso and a.handoff,
@@ -701,6 +716,9 @@ def boot_once(a, previous=None):
                                    == record['gate_attempt'])
     except RuntimeError:
         record['gate_verified'] = False
+    if record['graphics_stats_requested']:
+        record['graphics_report'] = system_graphics.save_report(
+            a.capture_dir, (a.capture_dir/'launcher-stderr.log').read_bytes())
     (a.capture_dir/'result.json').write_text(json.dumps(record, indent=2))
     if performance is not None:
         try:
@@ -713,6 +731,8 @@ def boot_once(a, previous=None):
     if a.iso:
         check_handoff(record, binding_digest)
     else:
+        if record['reason'].startswith('display-'):
+            raise RuntimeError('Native presentation stopped without fallback: ' + record['reason'])
         if record['reason'] == 'network-setup-failed':
             raise RuntimeError('Network setup failed; VM stopped without fallback')
         if record['reason'] == 'resource-guard':
@@ -723,6 +743,7 @@ def boot_once(a, previous=None):
 
 
 def run(a):
+    system_graphics.options(a)
     require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
     require(not getattr(a, 'interactive', False) or not (a.iso or a.native_view),
@@ -785,6 +806,8 @@ if __name__ == '__main__':
     p.add_argument('--interactive', action='store_true', help='Adaptive disk-only PPM viewer with early RAM pause')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
+    p.add_argument('--native-d3d11', action='store_true', help='Hardware D3D11 host presentation with --native-view; no fallback')
+    p.add_argument('--graphics-stats', action='store_true', help='Save native host presentation counters in graphics.json')
     a=p.parse_args()
     try:
         result = run(a)

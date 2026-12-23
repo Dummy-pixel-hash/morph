@@ -1,6 +1,6 @@
 # Main-agent integration: experimental native graphics
 
-**Nothing is packaged or installed by this change.** The launcher, controller, CI and both pre-existing ARM64 QEMU packages are unmodified. Source started on main at aa453ab. Apply these instructions only in an approved fresh build/fixture, never on the installed VM or existing QEMU output. The previous pinned RAMFB package doesn't know the new properties.
+**Handoff status:** The original graphics source handoff started at aa453ab. The launcher, controller and manual CI variants are now integrated; see [current runtime options and report behavior](../performance.md#d3d11-and-host-counters). A combined ARM64 image was linked separately. This does not establish live GPU or networking support. Apply these instructions only in an approved fresh build/fixture, never on the installed VM or existing QEMU output. The previous pinned RAMFB package doesn't know the new properties.
 
 ## Runtime switches and ownership
 
@@ -13,7 +13,7 @@
 | Host keyboard shortcut | Focused Ctrl+Alt+Enter toggles borderless presentation; it does not grant guest input |
 | Example device string | `ramfb,id=morph-ramfb,x-morph-view=on,x-morph-d3d11=on,x-morph-stats=on` (not a standalone launch command) |
 
-**Proposed, NOT implemented launcher plumbing:** in src/main.rs extend the existing disk-only native-view selection (Media::framebuffer or equivalent) with `--experimental-native-d3d11` and `--experimental-graphics-stats`; reject each without existing `--experimental-native-view`, reject duplicates/unknown values and ISO paths, and check a package capability/manifest before adding properties. In tools/system_boot_lab.py add `--native-d3d11` and `--graphics-stats`, require `--native-view` and the native disk profile; pass the matching Rust flags. Keep `--native-input` independent. No new runtime file path, network or GPU permission is required. Leave sparse I/O, WHPX, QMP arming, TPM identity, job caps, guest RAM, watchdogs and offline privileges unchanged. Do not silently switch backends when opt-in fails.
+**Original launcher integration requirements (now implemented):** in src/main.rs extend the existing disk-only native-view selection (Media::framebuffer or equivalent) with `--experimental-native-d3d11` and `--experimental-graphics-stats`; reject each without existing `--experimental-native-view`, reject duplicates/unknown values and ISO paths, and check a package capability/manifest before adding properties. In tools/system_boot_lab.py add `--native-d3d11` and `--graphics-stats`, require `--native-view` and the native disk profile; pass the matching Rust flags. Keep `--native-input` independent. No new runtime file path, network or GPU permission is required. Leave sparse I/O, WHPX, QMP arming, TPM identity, job caps, guest RAM, watchdogs and offline privileges unchanged. Do not silently switch backends when opt-in fails.
 
 ## Build contract (not run)
 
@@ -35,7 +35,7 @@ if ($LASTEXITCODE) { throw 'Viewer patch failed' }
 Shader inputs are pinned source and known build products, never user/guest paths or untrusted downloads. The patcher bounds blob size to 64 KiB, checks DXBC offsets and the SM4 program type before encoding bytes into the QEMU translation unit. This is a structural check, **not** authenticity, shader verification or signing. Pin tool versions and source/object hashes in CI. No generated blobs are tracked here. **DXC SM6/DXIL is not a replacement for FXC SM4.**
 
 4. Link D3D variant with **d3d11, dxgi, dxguid, uuid, dwmapi, user32, gdi32** (clang/MinGW: `-ld3d11 -ldxgi -ldxguid -luuid -ldwmapi -luser32 -lgdi32`; MSVC equivalents .lib if using a supported toolchain). Attach to the ARM64 QEMU system target's link dependencies after objects, not to Rust or all host tools. Validate exact import-library layout in the main agent's SDK; keep libs/versioned headers from the same architecture. No runtime d3dcompiler, SDL, Electron, Chromium or Rust dependency. Windows 10/11 supplies D3D11/DXGI/DWM/User32/GDI; hardware driver and required flip/FL10+ path must be available at runtime.
-5. Add a separate graphics-only CI package variant alongside, not in place of, sp804-dual-view/profile/network. Use the existing fresh-source patch point in .github/workflows/qemu-lab.yml; select the shader option and graphics link dependencies **only** for this new variant. CI currently runs tools/check_display.py after patching. Do not trigger this workflow until test execution is authorized. Preserve package hashes/paths and don't update any installed manifest automatically.
+5. The separate `sp804-dual-d3d11` and `sp804-dual-network-d3d11` CI variants sit alongside, not in place of, sp804-dual-view/profile/network. Use the existing fresh-source patch point in .github/workflows/qemu-lab.yml; select the shader option and graphics link dependencies **only** for this new variant. CI currently runs tools/check_display.py after patching. Do not trigger this workflow until test execution is authorized. Preserve package hashes/paths and don't update any installed manifest automatically.
 
 ## Memory, errors, observations and rollback
 
@@ -43,7 +43,7 @@ Only little-endian 32-bit XRGB/ARGB pixman surfaces, max 3840×2160, positive pa
 
 Rollback requires no driver removal: omit the D3D property for GDI, omit native view to return to the pinned screenshot path, and if needed select the existing authorized package/manifest unchanged. Do not reset main, remove unrelated work or modify the guest just to try a display backend.
 
-## Validation commands for later, not executed
+## Validation commands and scope
 
 From a clean checkout, after explicit approval for each execution scope:
 
@@ -54,4 +54,4 @@ python -B tools/check_display.py --native-only
 python -B tools/check_display.py
 ```
 
-The two C fixtures now target the snapshot API and an explicitly dispatched fake main loop. The hidden-window harness uses a mock DXGI backend, injected fallback/recovery results and offscreen GDI paints; it neither creates a D3D device nor validates production shader/COM behavior. No compile or execution has been performed. Treat compilation, passing assertions, actual driver compatibility and live performance as separate open gates. Before any real-device run specify fixture, permitted window interactions, resource limits, and stop conditions. No full QEMU build, host probe, driver install, guest driver, VM launch, physical passthrough, network change or guest GPU acceleration is implied. [Validation matrix](validation-plan.md), [guest 3D assessment](guest-3d-feasibility.md).
+The two C fixtures now target the snapshot API and an explicitly dispatched fake main loop. The hidden-window harness uses a mock DXGI backend, injected fallback/recovery results and offscreen GDI paints; it neither creates a D3D device nor validates production shader/COM behavior. The offline fixtures compiled and passed after aligning the producer and window thread DPI contexts. Treat compilation, passing assertions, actual driver compatibility and live performance as separate open gates. Before any real-device run specify fixture, permitted window interactions, resource limits, and stop conditions. No full QEMU build, host probe, driver install, guest driver, VM launch, physical passthrough, network change or guest GPU acceleration is implied. [Validation matrix](validation-plan.md), [guest 3D assessment](guest-3d-feasibility.md).

@@ -179,6 +179,13 @@ fn boot_machine(tcg: bool, experimental: bool, memory_mib: u64) -> &'static str 
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct NativeDisplay {
+    view: bool,
+    d3d11: bool,
+    stats: bool,
+}
+
 #[derive(Clone, Copy)]
 enum BootMedia<'a> {
     Smoke(&'a Path),
@@ -198,12 +205,24 @@ impl<'a> BootMedia<'a> {
         !matches!(self, Self::Smoke(_))
     }
 
-    fn framebuffer(self, native_view: bool) -> Result<&'static str, String> {
-        match (self, native_view) {
-            (_, false) => Ok("ramfb"),
-            (Self::InstalledDisk, true) => Ok("ramfb,id=morph-ramfb,x-morph-view=on"),
-            _ => Err("Native display preview requires disk-boot".into()),
+    fn framebuffer(self, display: NativeDisplay) -> Result<String, String> {
+        if !display.view {
+            if display.d3d11 || display.stats {
+                return Err("Graphics options require --experimental-native-view".into());
+            }
+            return Ok("ramfb".into());
         }
+        if !matches!(self, Self::InstalledDisk) {
+            return Err("Native display preview requires disk-boot".into());
+        }
+        let mut device = String::from("ramfb,id=morph-ramfb,x-morph-view=on");
+        if display.d3d11 {
+            device.push_str(",x-morph-d3d11=on");
+        }
+        if display.stats {
+            device.push_str(",x-morph-stats=on");
+        }
+        Ok(device)
     }
 
     fn label(self) -> &'static str {
@@ -251,7 +270,7 @@ fn boot_test(
     dir: &Path,
     tcg: bool,
     headless: bool,
-    native_view: bool,
+    display: NativeDisplay,
     resources: &BootResources,
     experimental_firmware: Option<&Path>,
     private_disk: bool,
@@ -261,7 +280,7 @@ fn boot_test(
     tpm: Option<process::TpmPipes>,
     binding: Option<storage::TpmBinding<'_>>,
 ) -> Result<(), String> {
-    let framebuffer = media.framebuffer(native_view)?;
+    let framebuffer = media.framebuffer(display)?;
     // Installing or booting a populated disk is reserved for an already
     // bound, direct managed system-lab VM on the checked WHPX profile.
     if media.system()
@@ -334,6 +353,9 @@ fn boot_test(
         let (manifest, firmware_digest) = experimental_hashes
             .unwrap_or((artifacts::DEFAULT_MANIFEST, artifacts::DEFAULT_FIRMWARE));
         artifacts::verify(&qemu, &firmware, manifest, firmware_digest)?;
+        if display.d3d11 || display.stats {
+            artifacts::verify_graphics(&qemu, display.d3d11, display.stats)?;
+        }
     } else if experimental_hashes.is_some() {
         return Err("--experimental-hashes requires --experimental-firmware".into());
     }
@@ -448,7 +470,7 @@ fn boot_test(
     }
     cmd.args([
         "-device",
-        framebuffer,
+        &framebuffer,
         "-device",
         if experimental_firmware.is_some() {
             "nec-usb-xhci"
@@ -645,7 +667,7 @@ fn run() -> Result<(), String> {
             };
             let mut tcg = false;
             let mut headless = false;
-            let mut native_view = false;
+            let mut display = NativeDisplay::default();
             let mut cpus = None;
             let mut memory = None;
             let mut experimental_firmware = None;
@@ -660,7 +682,9 @@ fn run() -> Result<(), String> {
                 match flag.to_str() {
                     Some("--diagnostic-tcg") if !tcg => tcg = true,
                     Some("--headless") if !headless => headless = true,
-                    Some("--experimental-native-view") if !native_view => native_view = true,
+                    Some("--experimental-native-view") if !display.view => display.view = true,
+                    Some("--experimental-native-d3d11") if !display.d3d11 => display.d3d11 = true,
+                    Some("--experimental-graphics-stats") if !display.stats => display.stats = true,
                     Some("--private-disk") if !private_disk => private_disk = true,
                     Some("--dynamic-disk") if !private_disk => {
                         dynamic = true;
@@ -771,7 +795,7 @@ fn run() -> Result<(), String> {
                 Path::new(&args[vm_index]),
                 tcg,
                 headless,
-                native_view,
+                display,
                 &resources,
                 experimental_firmware,
                 private_disk,
@@ -840,18 +864,27 @@ mod tests {
     #[test]
     fn native_view_is_explicit_and_disk_only() {
         let iso = Path::new("sample.iso");
-        for media in [BootMedia::Smoke(iso), BootMedia::Install(iso)] {
-            assert_eq!(media.framebuffer(false).unwrap(), "ramfb");
-            assert!(media.framebuffer(true).is_err());
+        for flags in 0..8 {
+            let display = NativeDisplay {
+                view: flags & 1 != 0,
+                d3d11: flags & 2 != 0,
+                stats: flags & 4 != 0,
+            };
+            for media in [BootMedia::Smoke(iso), BootMedia::Install(iso)] {
+                assert_eq!(media.framebuffer(display).is_ok(), flags == 0);
+            }
+            let device = BootMedia::InstalledDisk.framebuffer(display);
+            if flags == 0 {
+                assert_eq!(device.unwrap(), "ramfb");
+            } else if !display.view {
+                assert!(device.is_err());
+            } else {
+                let device = device.unwrap();
+                assert!(device.starts_with("ramfb,id=morph-ramfb,x-morph-view=on"));
+                assert_eq!(device.contains(",x-morph-d3d11=on"), display.d3d11);
+                assert_eq!(device.contains(",x-morph-stats=on"), display.stats);
+            }
         }
-        assert_eq!(
-            BootMedia::InstalledDisk.framebuffer(false).unwrap(),
-            "ramfb"
-        );
-        assert_eq!(
-            BootMedia::InstalledDisk.framebuffer(true).unwrap(),
-            "ramfb,id=morph-ramfb,x-morph-view=on"
-        );
     }
 
     #[test]

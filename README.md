@@ -25,6 +25,10 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 - Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims. See the [optimization priorities and opt-in system profiler](docs/performance.md).
 - Keep VM storage out of the source repository and cloud-sync folders.
 
+## Experimental native display
+
+The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performance.md#d3d11-and-host-counters) on compatible builds. This presents existing framebuffer pixels on the host, not a virtual 3D adapter for the guest. Input, graphics counters and networking are independent opt-ins.
+
 ## Experimental networking
 
 Networking is off by default. The [disk-only network lab](docs/network-lab.md) adds a separate QEMU build for virtual USB Ethernet and opt-in IPv4 NAT. It is not yet validated on Windows. Do not swap packages on an existing bound VM.

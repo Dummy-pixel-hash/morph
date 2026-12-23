@@ -126,6 +126,32 @@ pub fn verify_file(path: &Path, expected: &str) -> Result<(), String> {
     )
 }
 
+/// Compatibility check only, after the independent package hash check. GDI-only
+/// builds also advertise x-morph-d3d11, but cannot submit a D3D frame.
+pub fn verify_graphics(qemu: &Path, d3d11: bool, stats: bool) -> Result<(), String> {
+    let mut file = fs::File::open(qemu).map_err(|e| e.to_string())?;
+    let mut required: Vec<&[u8]> = Vec::new();
+    if d3d11 {
+        required.push(b"MORPH: D3D11 first frame submitted");
+    }
+    if stats {
+        required.push(b"x-morph-stats\0");
+    }
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut carry = 0;
+    while !required.is_empty() {
+        let n = file.read(&mut buffer[carry..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("Pinned QEMU lacks requested graphics capabilities".into());
+        }
+        let end = carry + n;
+        required.retain(|marker| !buffer[..end].windows(marker.len()).any(|w| w == *marker));
+        carry = end.min(64);
+        buffer.copy_within(end - carry..end, 0);
+    }
+    Ok(())
+}
+
 fn parse_manifest(contents: &str) -> Result<BTreeMap<String, String>, String> {
     let mut entries = BTreeMap::new();
     for line in contents.lines() {
