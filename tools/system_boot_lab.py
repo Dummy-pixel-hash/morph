@@ -439,11 +439,12 @@ def run_qmp(a, process, expected_start, performance=None):
                     continue
                 try:
                     if not network_attached:
-                        system_network.attach(execute, network, a.network_identity)
+                        system_network.attach(execute, network, a.network_identity, deadline)
                         network_attached = True
                         print(f'Network attached: {network} (guest driver unverified)', flush=True)
                     else:
-                        ready, ack = system_network.observations(execute)
+                        ready, ack = system_network.observations(
+                            lambda name, args: execute(name, args, timeout=.5))
                         if ready and not rndis_observed:
                             rndis_observed = True
                             print('Guest enabled RNDIS data', flush=True)
@@ -454,7 +455,9 @@ def run_qmp(a, process, expected_start, performance=None):
                             announced = None
                     next_network_check = time.monotonic() + 2
                 except (RuntimeError, TimeoutError, queue.Empty) as error:
-                    print(f'Network setup failed: {error}', flush=True)
+                    # Keep dynamic device details and guest identifiers out of the log.
+                    stop_detail = 'network-timeout' if isinstance(error, (TimeoutError, queue.Empty)) else 'network-inventory'
+                    print(f'Network setup failed: {stop_detail}', flush=True)
                     reason = 'network-setup-failed'
                     break
             # Native mode has no screenshot or file-driven input channel.
@@ -625,7 +628,7 @@ def boot_once(a, previous=None):
     if network != 'off':
         require(network in system_network.MODES and not a.iso and a.handoff,
                 'Networking requires a reviewed disk-only handoff')
-        system_network.check_package(a.qemu)
+        system_network.check_network_bundle(a.qemu, a.manifest)
     require(worker_digest(a.worker) == a.worker_pin, 'Worker does not match pin')
     verify_image(a.firmware,CODE);verify_image(a.vars,ENROLLED)
     require(not a.optical_ref or a.iso, 'Optical reference requires installer media')
