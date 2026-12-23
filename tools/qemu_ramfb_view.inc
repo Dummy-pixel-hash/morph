@@ -6,7 +6,7 @@ typedef struct MorphView {
     MorphFrame frame;
     MorphStats stats;
     int64_t last_present, min_start, occ_start;
-    MorphSnapshot snapshot; /* UI owns; never held by QEMU. */
+    MorphSnapshot snapshot; /* One presenter owns it: GDI UI or D3D worker. */
     MorphInput input;
     HANDLE changed, render_kick, render_done;
     HWND render_hwnd; /* immutable for the render worker lifetime */
@@ -24,7 +24,7 @@ typedef struct MorphView {
     MorphWindowMode mode;
     bool d3d, repaint, gave_up;
     gint occluded;
-    volatile LONG64 displayed_generation;
+    volatile LONG geometry_epoch;
     ULONGLONG deadline, close_armed;
 #ifdef MORPH_WITH_D3D11
     MorphD3D gpu;
@@ -58,7 +58,7 @@ static void morph_displayed(MorphView *v, uint64_t generation)
     v->display_w = generation ? v->snapshot.width : 0;
     v->display_h = generation ? v->snapshot.height : 0;
     ReleaseSRWLockExclusive(&v->geometry_lock);
-    if ((uint64_t)InterlockedExchange64(&v->displayed_generation,(LONG64)generation)
+    if ((uint64_t)InterlockedExchange64(&v->input.displayed_generation,(LONG64)generation)
         != generation) {
         AcquireSRWLockExclusive(&v->input.lock);
         morph_input_kick_locked(&v->input);
@@ -80,10 +80,10 @@ static void morph_view_paint(HWND hwnd, MorphView *view)
             FillRect(dc, &client, GetStockObject(BLACK_BRUSH));
             morph_displayed(view, 0);
         } else {
-            morph_snapshot_draw(dc, &client, &view->snapshot);
-            morph_displayed(view, view->snapshot.generation);
+            bool painted=morph_snapshot_draw(dc, &client, &view->snapshot);
+            morph_displayed(view, painted ? view->snapshot.generation : 0);
             int64_t end = morph_tick(&view->stats);
-            morph_add(&view->stats, MS_PRESENT, 1);
+            if (painted) { morph_add(&view->stats, MS_PRESENT, 1); }
             morph_time(&view->stats, MT_PRESENT, start, end);
             morph_time(&view->stats, MT_PACE, view->last_present, end);
             view->last_present = end;
@@ -155,12 +155,16 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             if (g_atomic_int_get(&input->ready) && GetFocus()==hwnd) {
                 AcquireSRWLockShared(&view->geometry_lock);
                 int w=view->display_w, h=view->display_h;
+                uint64_t gen=(uint64_t)InterlockedCompareExchange64(&input->displayed_generation,0,0);
                 ReleaseSRWLockShared(&view->geometry_lock);
-                if (!morph_pointer(hwnd,input,w,h,msg,wp,lp)) { break; }
+                if (!morph_pointer(hwnd,input,w,h,gen,msg,wp,lp)) { break; }
                 return 0;
             }
             break;
         case WM_SIZE:
+            InterlockedIncrement(&view->geometry_epoch);
+            InterlockedExchange64(&input->displayed_generation,0);
+            g_atomic_int_set(&input->ready,0);
             if (wp != SIZE_MINIMIZED && view->min_start) {
                 morph_add(&view->stats, MS_MIN_US, morph_us(&view->stats, view->min_start, morph_tick(&view->stats)));
                 view->min_start = 0;
@@ -235,6 +239,7 @@ static void morph_ui_result(MorphView *v, HRESULT hr)
 static void morph_ui_render(MorphView *v, HWND hwnd)
 {
     RECT r;
+    LONG epoch=InterlockedCompareExchange(&v->geometry_epoch,0,0);
     if (!GetClientRect(hwnd,&r) || !r.right || !r.bottom) { v->repaint=false; return; }
     if (r.right>MORPH_FRAME_WIDTH || r.bottom>MORPH_FRAME_WIDTH ||
         (uint64_t)r.right*r.bottom>(uint64_t)MORPH_FRAME_WIDTH*MORPH_FRAME_HEIGHT) {
@@ -252,8 +257,10 @@ static void morph_ui_render(MorphView *v, HWND hwnd)
     morph_time(&v->stats,MT_PRESENT,start,end);
     morph_time(&v->stats,MT_PACE,v->last_present,end);
     v->last_present=end;
-    morph_displayed(v,v->snapshot.generation);
-    v->repaint=false;
+    morph_displayed(v, v->snapshot.generation);
+    if (InterlockedCompareExchange(&v->geometry_epoch,0,0)!=epoch) {
+        morph_displayed(v,0); v->repaint=true;
+    } else { v->repaint=false; }
 }
 #endif
 
@@ -405,7 +412,8 @@ static void morph_input_dispatch(void *opaque)
     if (morph_input_pump(&v->input, v->console,
                          v->surface_ok && g_atomic_int_get(&v->visible) &&
                          !g_atomic_int_get(&v->occluded) &&
-                         (uint64_t)InterlockedCompareExchange64(&v->displayed_generation,0,0)==v->frame.generation)) {
+                         (uint64_t)InterlockedCompareExchange64(&v->input.displayed_generation,0,0)==v->frame.generation,
+                         v->frame.generation)) {
         /* A single timer for contention/bursts; no idle polling. */
         timer_mod(v->input_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
     }

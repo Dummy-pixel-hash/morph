@@ -193,15 +193,14 @@ static RECT morph_viewport(int width, int height, int client_w, int client_h)
 
 /* Paint only the current clip, including letterbox bars. Never retain the
  * caller's DC or change its clip or scaling settings after returning. */
-static void morph_snapshot_draw(HDC dc, const RECT *client, const MorphSnapshot *frame)
+static bool morph_snapshot_draw(HDC dc, const RECT *client, const MorphSnapshot *frame)
 {
     BITMAPINFO bitmap = { 0 };
     BITMAPINFOHEADER *header = &bitmap.bmiHeader;
     int saved = SaveDC(dc);
+    bool painted = frame->width == 0;
 
-    if (!saved) {
-        return;
-    }
+    if (!saved) { return false; }
     RECT dest = morph_viewport(frame->width, frame->height,
                                client->right, client->bottom);
     if (dest.right > dest.left && dest.bottom > dest.top) {
@@ -217,11 +216,12 @@ static void morph_snapshot_draw(HDC dc, const RECT *client, const MorphSnapshot 
                                   0, 0, frame->width, frame->height, frame->pixels,
                                   &bitmap, DIB_RGB_COLORS, SRCCOPY);
         if (lines > 0) {
+            painted = true;
             ExcludeClipRect(dc, dest.left, dest.top, dest.right, dest.bottom);
         }
     }
-    FillRect(dc, client, GetStockObject(BLACK_BRUSH));
-    RestoreDC(dc, saved);
+    bool bars = FillRect(dc, client, GetStockObject(BLACK_BRUSH)) != 0;
+    return RestoreDC(dc, saved) && painted && bars;
 }
 
 #endif

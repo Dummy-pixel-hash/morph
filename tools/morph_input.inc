@@ -10,11 +10,13 @@ typedef struct MorphInputEvent {
     int code, x, y;
     bool down;
     int64_t enqueued;
+    uint64_t generation;
 } MorphInputEvent;
 
 typedef struct MorphInput {
     SRWLOCK lock;
     MorphStats *stats;
+    volatile LONG64 displayed_generation;
     MorphInputEvent events[128];
     unsigned count;
     bool reset;
@@ -54,6 +56,9 @@ static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
     bool accepted = false;
     AcquireSRWLockExclusive(&input->lock);
     if (g_atomic_int_get(&input->ready)) {
+        if (event.kind==MORPH_KEY) {
+            event.generation=(uint64_t)InterlockedCompareExchange64(&input->displayed_generation,0,0);
+        }
         if (event.kind == MORPH_MOVE && input->count &&
             input->events[input->count - 1].kind == MORPH_MOVE) {
             input->count--;
@@ -113,7 +118,7 @@ static void morph_send_event(MorphInput *input, QemuConsole *con,
     qemu_input_event_sync();
 }
 
-static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
+static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable, uint64_t generation)
 {
     /* Keep bursts smaller than the HID device queue. */
     MorphInputEvent batch[6];
@@ -143,6 +148,10 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable)
         morph_release(input, con);
     }
     for (unsigned i = 0; i < n; i++) {
+        if (batch[i].generation != generation || !generation) {
+            morph_release(input,con);
+            continue;
+        }
         morph_time(input->stats, MT_INPUT, batch[i].enqueued, morph_tick(input->stats));
         morph_send_event(input, con, &batch[i]);
     }
@@ -185,12 +194,12 @@ static bool morph_key(MorphInput *input, UINT msg, WPARAM vk, LPARAM flags)
     return true;
 }
 
-static bool morph_pointer(HWND hwnd, MorphInput *input, int display_w, int display_h,
+static bool morph_pointer(HWND hwnd, MorphInput *input, int display_w, int display_h, uint64_t generation,
                           UINT msg, WPARAM wp, LPARAM lp)
 {
     POINT point = { (short)LOWORD(lp), (short)HIWORD(lp) };
     RECT client;
-    MorphInputEvent event = { .kind = MORPH_MOVE };
+    MorphInputEvent event = { .kind = MORPH_MOVE, .generation=generation };
     if (msg == WM_MOUSEWHEEL && !ScreenToClient(hwnd, &point)) {
         return false;
     }
