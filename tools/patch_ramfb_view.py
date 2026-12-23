@@ -52,12 +52,22 @@ def patch(root, shader_dir=None):
                        for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'morph_graphics_surface.inc',
                                     'morph_graphics_window.h', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
     if shader_dir:
+        # Limit graphics imports to the system emulator, not host tools or Rust.
+        meson = Path(root) / 'meson.build'
+        build = meson.read_text(encoding='utf-8')
+        link = '               link_args: link_args,\n               win_subsystem: exe[\'win_subsystem\'])'
+        if build.count(link) != 1:
+            raise ValueError('Unexpected QEMU emulator link target')
+        build = build.replace(link, '''               link_args: link_args + (exe_name == 'qemu-system-aarch64' ?
+                  ['-ld3d11', '-ldxgi', '-ldxguid', '-luuid', '-ldwmapi', '-luser32', '-lgdi32'] : []),
+               win_subsystem: exe['win_subsystem'])''')
         viewer = ('#define MORPH_WITH_D3D11 1\n' + _shader(shader_dir,'morph_vs',1) +
                   '\n' + _shader(shader_dir,'morph_ps',0) + '\n' + viewer)
     viewer = viewer.replace('#include "morph_frame_stats.h"', '')
     replace('#include "qom/object.h"', '''#include "qom/object.h"
 #include "ui/kbd-state.h"
 #include "system/runstate.h"
+#include "system/system.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 
@@ -66,8 +76,16 @@ def patch(root, shader_dir=None):
     bool morph_view;
     bool morph_stats;
     bool morph_d3d11;
+    Notifier morph_exit;
     MorphView *view;''')
-    replace('static void ramfb_realizefn(DeviceState *dev, Error **errp)', '''static bool morph_get_input(Object *obj, Error **errp)
+    replace('static void ramfb_realizefn(DeviceState *dev, Error **errp)', '''/* QEMU may exit without unrealizing the machine's devices. */
+static void morph_on_exit(Notifier *notifier, void *opaque)
+{
+    RAMFBStandaloneState *ramfb = container_of(notifier, RAMFBStandaloneState, morph_exit);
+    morph_stats_report(&ramfb->view->stats);
+}
+
+static bool morph_get_input(Object *obj, Error **errp)
 {
     MorphView *view = RAMFB(obj)->view;
     return view && g_atomic_int_get(&view->input.enabled);
@@ -105,6 +123,10 @@ static void ramfb_realizefn(DeviceState *dev, Error **errp)''')
     if (ramfb->state && ramfb->morph_view) {
         ramfb->view = morph_view_start(ramfb->con, ramfb->morph_stats, ramfb->morph_d3d11, errp);
         if (ramfb->view) {
+            if (ramfb->morph_stats) {
+                ramfb->morph_exit.notify = morph_on_exit;
+                qemu_add_exit_notifier(&ramfb->morph_exit);
+            }
             object_property_add_bool(OBJECT(dev), "x-morph-input",
                                      morph_get_input, morph_set_input);
         }
@@ -116,6 +138,9 @@ static void ramfb_unrealizefn(DeviceState *dev)
     RAMFBStandaloneState *ramfb = RAMFB(dev);
 
     if (ramfb->view) {
+        if (ramfb->morph_stats) {
+            qemu_remove_exit_notifier(&ramfb->morph_exit);
+        }
         object_property_del(OBJECT(dev), "x-morph-input");
     }
     morph_view_stop(ramfb->view);
@@ -128,6 +153,8 @@ static void ramfb_unrealizefn(DeviceState *dev)
     replace('    dc->realize = ramfb_realizefn;', '''    dc->realize = ramfb_realizefn;
     dc->unrealize = ramfb_unrealizefn;''')
     path.write_text(source, encoding='utf-8', newline='\n')
+    if shader_dir:
+        meson.write_text(build, encoding='utf-8', newline='\n')
 
 
 if __name__ == '__main__':

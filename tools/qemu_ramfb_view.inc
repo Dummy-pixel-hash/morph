@@ -30,6 +30,7 @@ typedef struct MorphView {
 #ifdef MORPH_WITH_D3D11
     MorphD3D gpu;
     unsigned recoveries;
+    bool reported_present;
     bool window_occluded;
     ULONGLONG next_visibility;
 #endif
@@ -248,6 +249,7 @@ static void morph_ui_result(MorphView *v, HRESULT hr)
     PostMessageW(v->render_hwnd,MORPH_PRESENT_FAILED,0,0);
     fprintf(stderr,"MORPH: D3D11 presentation stopped (HRESULT 0x%08lx); restart with GDI\n",
             (unsigned long)hr);
+    fflush(stderr);
     morph_d3d_close(&v->gpu);
 }
 static void morph_ui_render(MorphView *v, HWND hwnd)
@@ -274,7 +276,15 @@ static void morph_ui_render(MorphView *v, HWND hwnd)
     morph_displayed(v, v->snapshot.generation);
     if (InterlockedCompareExchange(&v->geometry_epoch,0,0)!=epoch) {
         morph_displayed(v,0); v->repaint=true;
-    } else { v->repaint=false; }
+    } else {
+        v->repaint=false;
+        /* A window or an empty swap-chain clear is not proof of scanout. */
+        if (!v->reported_present && v->snapshot.width > 0 && v->snapshot.height > 0) {
+            v->reported_present = true;
+            fprintf(stderr, "MORPH: D3D11 first frame submitted\n");
+            fflush(stderr);
+        }
+    }
 }
 #endif
 
@@ -307,6 +317,8 @@ static gpointer morph_gpu_worker(gpointer opaque)
 {
     MorphView *view=opaque;
     HWND hwnd=view->render_hwnd;
+    /* GetClientRect and the input viewport must agree on physical pixels. */
+    HANDLE prior_dpi = morph_thread_dpi((HANDLE)(LONG_PTR)-4);
     HANDLE events[3]={view->stop,view->render_kick,NULL};
     view->repaint=true;
     for (;;) {
@@ -357,6 +369,7 @@ static gpointer morph_gpu_worker(gpointer opaque)
     if (view->occ_start) {
         morph_add(&view->stats,MS_OCC_US,morph_us(&view->stats,view->occ_start,morph_tick(&view->stats)));
     }
+    if (prior_dpi) { morph_thread_dpi(prior_dpi); }
     SetEvent(view->render_done); /* last access to view; no blocking UI join */
     return NULL;
 }
@@ -451,6 +464,7 @@ static void morph_input_dispatch(void *opaque)
     if (morph_input_pump(&v->input, v->console,
                          v->surface_ok && g_atomic_int_get(&v->visible) &&
                          !g_atomic_int_get(&v->occluded) &&
+                         !g_atomic_int_get(&v->presentation_failed) &&
                          (uint64_t)InterlockedCompareExchange64(&v->input.displayed_generation,0,0)==v->frame.generation,
                          v->frame.generation)) {
         /* A single timer for contention/bursts; no idle polling. */

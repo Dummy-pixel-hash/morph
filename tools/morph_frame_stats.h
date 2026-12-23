@@ -53,8 +53,9 @@ static inline void morph_time(MorphStats *s, MorphTiming k, int64_t a, int64_t b
     while (i < 7 && us > edges[i]) { i++; }
     InterlockedIncrement64(&s->hist[k][i]);
 }
-/* Only after both producer/consumer have released their references. */
-static inline void morph_stats_report(const MorphStats *s)
+/* Normal teardown or the process exit notifier. In the latter case the
+ * presenter may still be finishing a frame: sample counters atomically. */
+static inline void morph_stats_report(MorphStats *s)
 {
     if (!s->enabled) { return; }
     static const char *const names[MS_N] = {"frames_requested","frames_received",
@@ -69,17 +70,17 @@ static inline void morph_stats_report(const MorphStats *s)
     if (z < 0 || (size_t)z >= sizeof(json)-n) { return; } n+=(size_t)z; } while(0)
     MORPH_APPEND("{\"morph_graphics\":1,\"scope\":\"host\",\"counters\":{");
     for (unsigned i=0;i<MS_N;i++) {
-        MORPH_APPEND("%s\"%s\":%" PRIu64,i?",":"",names[i],(uint64_t)s->counter[i]);
+        MORPH_APPEND("%s\"%s\":%" PRIu64,i?",":"",names[i],(uint64_t)InterlockedCompareExchange64(&s->counter[i],0,0));
     }
     MORPH_APPEND("},\"bounds_us\":[100,500,1000,4000,8333,16667,33333],\"hist\":{");
     for (unsigned i=0;i<MT_N;i++) {
         MORPH_APPEND("%s\"%s\":[",i?",":"",hn[i]);
         for (unsigned j=0;j<8;j++) {
-            MORPH_APPEND("%s%" PRIu64,j?",":"",(uint64_t)s->hist[i][j]);
+            MORPH_APPEND("%s%" PRIu64,j?",":"",(uint64_t)InterlockedCompareExchange64(&s->hist[i][j],0,0));
         }
         MORPH_APPEND("]");
     }
-    MORPH_APPEND("}}\n"); fputs(json,stderr);
+    MORPH_APPEND("}}\n"); fputs(json,stderr); fflush(stderr);
 #undef MORPH_APPEND
 }
 #endif

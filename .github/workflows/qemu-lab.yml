@@ -39,8 +39,12 @@ jobs:
             mingw-w64-clang-aarch64-python-setuptools
             mingw-w64-clang-aarch64-meson
             mingw-w64-clang-aarch64-ninja
-      - name: Install user-mode networking dependency for the network variant only
-        if: matrix.variant == 'sp804-dual-network'
+      - name: Compile the host presentation shaders with Windows SDK FXC
+        if: matrix.variant == 'sp804-dual-d3d11' || matrix.variant == 'sp804-dual-network-d3d11'
+        shell: pwsh
+        run: ./tools/build_graphics_shaders.ps1 -OutputDirectory ./morph-dxbc
+      - name: Install user-mode networking dependency for network variants only
+        if: matrix.variant == 'sp804-dual-network' || matrix.variant == 'sp804-dual-network-d3d11'
         shell: msys2 {0}
         run: pacman -S --needed --noconfirm mingw-w64-clang-aarch64-libslirp
       - name: Retrieve pinned QEMU source
@@ -64,17 +68,19 @@ jobs:
             sp804-profile) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_mmio.py qemu && python tools/patch_whpx_profile.py qemu ;;
             host-origin) python tools/patch_whpx_host_origin.py qemu ;;
             sp804-host-origin) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_host_origin.py qemu ;;
-            sp804-dual-gate|sp804-dual-tpm|sp804-dual-view|sp804-dual-profile|sp804-dual-network)
+            sp804-dual-gate|sp804-dual-tpm|sp804-dual-view|sp804-dual-profile|sp804-dual-network|sp804-dual-d3d11|sp804-dual-network-d3d11)
               python tools/patch_sp804_qemu.py qemu
               python tools/patch_whpx_dual_gate.py qemu
               if [[ "$VARIANT" == sp804-dual-profile ]]; then
                 python tools/patch_whpx_profile.py qemu
               fi
-              if [[ "$VARIANT" == sp804-dual-network ]]; then
+              if [[ "$VARIANT" == sp804-dual-network* ]]; then
                 python tools/patch_qemu_network.py qemu
               fi
-              if [[ "$VARIANT" == sp804-dual-view || "$VARIANT" == sp804-dual-profile || "$VARIANT" == sp804-dual-network ]]; then
-                python tools/patch_ramfb_view.py qemu
+              if [[ "$VARIANT" != sp804-dual-gate && "$VARIANT" != sp804-dual-tpm ]]; then
+                shaders=()
+                if [[ "$VARIANT" == *-d3d11 ]]; then shaders+=(--shader-dir morph-dxbc); fi
+                python tools/patch_ramfb_view.py qemu "${shaders[@]}"
                 python -B tools/check_display.py --native-only
               fi
               if [[ "$VARIANT" != sp804-dual-gate ]]; then
@@ -97,7 +103,8 @@ jobs:
           cd build
           extra=()
           case "$VARIANT" in
-            sp804-dual-network) extra+=(--enable-tpm --enable-slirp --disable-slirp-smbd) ;;
+            sp804-dual-network|sp804-dual-network-d3d11) extra+=(--enable-tpm --enable-slirp --disable-slirp-smbd) ;;
+            sp804-dual-d3d11) extra+=(--enable-tpm --disable-slirp) ;;
             sp804-dual-tpm|sp804-dual-view|sp804-dual-profile) extra+=(--enable-tpm) ;;
           esac
           ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --enable-tools --disable-sdl --disable-gtk --disable-werror "${extra[@]}"
@@ -141,7 +148,10 @@ jobs:
                       files.append(dest)
           print('Packaged runtime DLLs:', sorted(seen))
           PY
-          if [[ "$VARIANT" == sp804-dual-network ]]; then
+          if [[ "$VARIANT" == *-d3d11 ]]; then
+            cp morph-dxbc/shaders.json tools/shaders/morph_present.hlsl tools/build_graphics_shaders.ps1 output/
+          fi
+          if [[ "$VARIANT" == sp804-dual-network* ]]; then
             pkgconf --modversion slirp > output/libslirp-version.txt
             cp "$MINGW_PREFIX/share/licenses/libslirp/COPYRIGHT" output/libslirp-COPYRIGHT
           fi

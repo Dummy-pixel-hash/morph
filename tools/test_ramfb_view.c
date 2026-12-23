@@ -423,6 +423,9 @@ static void mock_gpu_case(QemuConsole *c)
 
 int main(void)
 {
+    /* Synthetic client coordinates must use the same physical pixel space
+     * as the window thread, even on a host with non-100% display scaling. */
+    HANDLE prior_dpi = morph_thread_dpi((HANDLE)(LONG_PTR)-4);
     consumer=GetCurrentThreadId();
     uint8_t px[60]={0};
     DisplaySurface surface={PIXMAN_x8r8g8b8,4,3,20,px};
@@ -462,6 +465,7 @@ int main(void)
     console.surface=&surface; surface.width=4; surface.format=PIXMAN_x8r8g8b8;
     mock_gpu_case(&console);
     CloseHandle(ready);
+    if (prior_dpi) { morph_thread_dpi(prior_dpi); }
     puts("PASS: synthetic main-loop dispatch, input/geometry safety, mocked DXGI pacing, delayed uploads and failure teardown");
     return 0;
 }
