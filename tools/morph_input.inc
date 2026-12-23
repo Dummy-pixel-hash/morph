@@ -96,12 +96,18 @@ static void morph_send_event(MorphInput *input, QemuConsole *con,
                              const MorphInputEvent *event)
 {
     if (event->kind == MORPH_KEY) {
+        if (event->code <= 0 || event->code > 255) { return; }
         unsigned key = qemu_input_key_number_to_linux(event->code);
         if (key) {
             qkbd_state_key_event(input->kbd, key, event->down);
         }
         return;
     }
+    if (event->x < 0 || event->x > INPUT_EVENT_ABS_MAX ||
+        event->y < 0 || event->y > INPUT_EVENT_ABS_MAX ||
+        (event->kind != MORPH_MOVE && event->kind != MORPH_BUTTON && event->kind != MORPH_WHEEL) ||
+        (event->kind == MORPH_BUTTON && (event->code < 0 || (unsigned)event->code >= G_N_ELEMENTS(morph_buttons))) ||
+        (event->kind == MORPH_WHEEL && (event->code < -12 || event->code > 12))) { return; }
     qemu_input_queue_abs(con, INPUT_AXIS_X, event->x, 0, INPUT_EVENT_ABS_MAX);
     qemu_input_queue_abs(con, INPUT_AXIS_Y, event->y, 0, INPUT_EVENT_ABS_MAX);
     if (event->kind == MORPH_BUTTON) {

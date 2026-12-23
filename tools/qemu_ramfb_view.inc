@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Local Win32 output for standalone ramfb. Input starts disarmed. */
 #define MORPH_INPUT_STATE (WM_APP + 1)
+#define MORPH_PRESENT_FAILED (WM_APP + 2)
 typedef struct MorphView {
     DisplayChangeListener listener;
     MorphFrame frame;
@@ -23,7 +24,7 @@ typedef struct MorphView {
     unsigned quiet;
     MorphWindowMode mode;
     bool d3d, repaint, gave_up;
-    gint occluded;
+    gint occluded, presentation_failed;
     volatile LONG geometry_epoch;
     ULONGLONG deadline, close_armed;
 #ifdef MORPH_WITH_D3D11
@@ -57,9 +58,9 @@ static void morph_displayed(MorphView *v, uint64_t generation)
     AcquireSRWLockExclusive(&v->geometry_lock);
     v->display_w = generation ? v->snapshot.width : 0;
     v->display_h = generation ? v->snapshot.height : 0;
+    uint64_t previous=(uint64_t)InterlockedExchange64(&v->input.displayed_generation,(LONG64)generation);
     ReleaseSRWLockExclusive(&v->geometry_lock);
-    if ((uint64_t)InterlockedExchange64(&v->input.displayed_generation,(LONG64)generation)
-        != generation) {
+    if (previous != generation) {
         AcquireSRWLockExclusive(&v->input.lock);
         morph_input_kick_locked(&v->input);
         ReleaseSRWLockExclusive(&v->input.lock);
@@ -103,10 +104,14 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
     if (view) {
         MorphInput *input = &view->input;
         switch (msg) {
+        case MORPH_PRESENT_FAILED:
+            SetWindowTextW(hwnd,L"MORPH - D3D11 unavailable (restart with GDI)");
+            return 0;
         case MORPH_INPUT_STATE:
             if (!g_atomic_int_get(&input->ready)) {
                 morph_cancel_capture(hwnd, input);
             }
+            if (g_atomic_int_get(&view->presentation_failed)) { return 0; }
             SetWindowTextW(hwnd, g_atomic_int_get(&input->ready) ?
                            L"MORPH - ARM64 (local input)" : L"MORPH - ARM64 (view only)");
             return 0;
@@ -232,6 +237,8 @@ static void morph_ui_result(MorphView *v, HRESULT hr)
     /* Unknown status or failed recovery: fail closed, never switch to WARP. */
     morph_displayed(v,0); morph_input_reset(&v->input);
     v->gave_up=true; v->repaint=false;
+    g_atomic_int_set(&v->presentation_failed,1);
+    PostMessageW(v->render_hwnd,MORPH_PRESENT_FAILED,0,0);
     fprintf(stderr,"MORPH: D3D11 presentation stopped (HRESULT 0x%08lx); restart with GDI\n",
             (unsigned long)hr);
     morph_d3d_close(&v->gpu);
@@ -443,7 +450,8 @@ static void morph_refresh(DisplayChangeListener *listener)
 
     uint64_t generation = view->frame.generation;
 
-    if (!g_atomic_int_get(&view->visible) || g_atomic_int_get(&view->occluded)) {
+    if (!g_atomic_int_get(&view->visible) || g_atomic_int_get(&view->occluded) ||
+        g_atomic_int_get(&view->presentation_failed)) {
         view->surface_ok = false;
         qemu_console_listener_set_refresh(listener, 250);
         return;
