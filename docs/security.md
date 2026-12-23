@@ -22,7 +22,7 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 | RAM | Dedicated guest memory with allocation bounds | [4096 MiB QMP inventory and WinPE physical ranges above 4 GiB verified](secure-boot-lab.md#four-gib-cold-boots) |
 | Storage | Private virtual NVMe disk | [WinPE file persistence](nvme-lab.md) verified across cold boots on fixed and sparse raw test disks; crash safety and installation unverified |
 | Graphics | Linear virtual framebuffer | TCG and experimental WHPX installer framebuffer observed |
-| Network | Off by default; explicit restricted virtual networking | Off in current launcher |
+| Network | Off at launch; explicit [disk-only USB Ethernet lab](network-lab.md) | Optional restricted or outbound IPv4 NAT on a separate build. Untested; NAT can reach LAN destinations. |
 | USB | Virtual keyboard and tablet; opt-in physical-device access later | Guest keyboard response observed; physical passthrough unverified |
 | Audio | Optional virtual output device | Not implemented |
 | TPM and Secure Boot | Per-VM TPM state and validated signed boot chain | [WinPE driver and encrypted TPM restore with the same NVMe and flash verified](tpm-lab.md#combined-4-gib-cold-boots); [enrolled firmware rejected unsigned code and the old installer; WinPE reported Secure Boot enabled with the updated optical copy](secure-boot-lab.md#enrolled-winpe-cold-boot). No measured boot or installed guest verified. |

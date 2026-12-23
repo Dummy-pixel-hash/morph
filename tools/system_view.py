@@ -8,7 +8,11 @@ import re
 from system_boot_lab import validate_action
 
 
-FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3]))?( low-ram)?')
+FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3]))?'
+                   r'(?: network=(?P<network>isolated|nat):(?P<stage>attached|rndis|dhcp-ack))?'
+                   r'(?P<low_ram> low-ram)?')
+NETWORK_LABEL = {None: 'Offline setup', 'isolated': 'Isolated Ethernet', 'nat': 'IPv4 NAT'}
+NETWORK_STAGE = {'attached': 'adapter attached', 'rndis': 'RNDIS observed', 'dhcp-ack': 'DHCP ACK observed'}
 
 
 def current(root):
@@ -29,6 +33,8 @@ def current(root):
         return None, 'VM stopped — host storage reserve reached.'
     if last.startswith('Session ended:') or (last.startswith('{"reason":') and (root/'result.json').exists()):
         return None, 'VM stopped. This is the last captured screen.'
+    if last.endswith('Network setup failed; VM stopped without fallback'):
+        return None, 'VM stopped — could not configure the requested network adapter.'
     if last.startswith(('RuntimeError:', 'ValueError:', 'OSError:', 'Session failed')):
         return None, 'Session failed. Check the controller log.'
     match = FRAME.fullmatch(last)
@@ -39,8 +45,11 @@ def current(root):
         return None, 'Finishing boot session…'
     if (directory/match[2]).exists():
         return None, 'Waiting for Windows…'
-    text = ('Low host RAM — close unused apps to avoid a pause or stop.' if match[4] else
-            'Click, scroll, arrows, Tab or Enter  •  Offline setup  •  No sign-in')
+    network = NETWORK_LABEL[match['network']]
+    if match['stage']:
+        network += ' — ' + NETWORK_STAGE[match['stage']]
+    text = ('Low host RAM — close unused apps to avoid a pause or stop.' if match['low_ram'] else
+            f'Click, scroll, arrows, Tab or Enter  •  {network}  •  No sign-in')
     return (directory, match[1], match[2]), text
 
 
@@ -70,7 +79,7 @@ def show(root):
     import tkinter as tk
 
     window = tk.Tk()
-    window.title('MORPH  |  Windows 11 ARM64  •  Offline setup')
+    window.title('MORPH  |  Windows 11 ARM64  •  Setup')
     window.resizable(False, False)
     photo = tk.PhotoImage(width=800, height=600)
     displayed = None

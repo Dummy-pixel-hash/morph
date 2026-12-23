@@ -9,7 +9,7 @@ The installed disk reached Windows first-run setup and the network prompt. That 
 | 1 · A1 | Separate host CPU, memory, NVMe, display and input costs | Repeatable baseline on the pinned profile; compare with profiling off |
 | 2–4 · B1, B2, B3 | Direct display, keyboard, then pointer | Frame pacing, interaction latency, correct key/button releases on focus loss |
 | 5 · A3 | Investigate clock and interrupt stalls | Correlate slow intervals with the [timer diagnostics](native-timer-investigation.md); keep clock admission intact |
-| 6–7 · C2, C1 | Signed ARM64 virtual Ethernet driver, then opt-in NAT | Driver loads under Secure Boot; no listener or network in the default profile |
+| 6–7 · C2, C1 | [Virtual USB Ethernet and opt-in IPv4 NAT](network-lab.md), implementation pending validation | Confirm inbox ARM64 driver with Secure Boot, DHCP and DNS separately; keep the default offline |
 | 8 · C3 | GPU acceleration research | Establish host API, QEMU backend and signed guest-driver compatibility before promising guest 3D |
 | 9–12 · D1, A4, A2, A5 | [Bounded restart handling](system-boot-lab.md#following-windows-restarts-d1) implemented early; then memory, CPU, storage | Compare one change at a time; retain guard, TPM and persistence checks |
 

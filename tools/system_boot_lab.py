@@ -1,4 +1,4 @@
-"""Interactive, offline Windows ARM64 Setup/disk-only lab for a bound MORPH VM.
+"""Interactive Windows ARM64 Setup/disk-only lab for a bound MORPH VM. Offline by default.
 
 Every guest input requires a fresh, exact screenshot hash and one bounded
 navigation action. No account, key, license, bypass or shell input is sent
@@ -19,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import system_network
 from enroll_lab_keys import CODE, ENROLLED, verify_image
 from firmware_probe import available_mib
 from launcher_smoke import (SYSTEM_RESERVE, check_dual_gate, check_dynamic_disk,
@@ -337,6 +338,11 @@ def run_qmp(a, process, expected_start, performance=None):
     cpus = execute('query-cpus-fast')
     require(len(cpus) == 2 and all(x['target']=='aarch64' for x in cpus), 'Wrong CPU profile')
     gate = check_dual_gate((a.capture_dir/'launcher-stderr.log').read_bytes())
+    network = getattr(a, 'network', 'off')
+    network_attached = False
+    rndis_observed = False
+    dhcp_ack_observed = False
+    next_network_check = 0
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
     native_view = getattr(a, 'native_view', False)
@@ -425,6 +431,32 @@ def run_qmp(a, process, expected_start, performance=None):
                     action_index += 1
                 announced = None
                 print('Resources recovered: resumed the same guest.', flush=True)
+            # The launcher always starts with -nic none. Only this explicitly
+            # requested disk session may add a NIC, before presenting input.
+            if network != 'off' and not dhcp_ack_observed and time.monotonic() >= next_network_check:
+                if low_memory:
+                    time.sleep(1)
+                    continue
+                try:
+                    if not network_attached:
+                        system_network.attach(execute, network, a.network_identity)
+                        network_attached = True
+                        print(f'Network attached: {network} (guest driver unverified)', flush=True)
+                    else:
+                        ready, ack = system_network.observations(execute)
+                        if ready and not rndis_observed:
+                            rndis_observed = True
+                            print('Guest enabled RNDIS data', flush=True)
+                            announced = None
+                        if ack:
+                            dhcp_ack_observed = True
+                            print('DHCP acknowledgement reached the adapter; connectivity unverified', flush=True)
+                            announced = None
+                    next_network_check = time.monotonic() + 2
+                except (RuntimeError, TimeoutError, queue.Empty) as error:
+                    print(f'Network setup failed: {error}', flush=True)
+                    reason = 'network-setup-failed'
+                    break
             # Native mode has no screenshot or file-driven input channel.
             # Arm local input once, only with a running VM and a ready window.
             if performance is not None and not low_memory:
@@ -483,6 +515,9 @@ def run_qmp(a, process, expected_start, performance=None):
         if announced != (raw_hash, action_index, memory_warning):
             index = getattr(a, 'restart_index', 0)
             suffix = f' boot={index}' if index else ''
+            if network_attached:
+                stage = 'dhcp-ack' if dhcp_ack_observed else 'rndis' if rndis_observed else 'attached'
+                suffix += f' network={network}:{stage}'
             if memory_warning:
                 suffix += ' low-ram'
             print(f'frame {width}x{height} {raw_hash} next={control.name}{suffix}', flush=True)
@@ -567,6 +602,8 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'storage-pause-timeout'
     return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
+            'network_mode':network, 'network_attached':network_attached,
+            'rndis_data_observed':rndis_observed, 'dhcp_ack_observed':dhcp_ack_observed,
             'minimum_available_mib':minimum,'events':list(recent_events),
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
             'ram_pauses':ram_pauses, 'stop_detail':stop_detail, 'captures':captures,
@@ -584,6 +621,11 @@ def boot_once(a, previous=None):
     require(sha(a.morph) == a.morph_pin, 'Launcher does not match the expected build')
     arm64(a.morph);arm64(a.qemu);arm64(a.worker)
     require(sha(a.qemu.parent/'SHA256SUMS') == a.manifest, 'Manifest does not match pin')
+    network = getattr(a, 'network', 'off')
+    if network != 'off':
+        require(network in system_network.MODES and not a.iso and a.handoff,
+                'Networking requires a reviewed disk-only handoff')
+        system_network.check_package(a.qemu)
     require(worker_digest(a.worker) == a.worker_pin, 'Worker does not match pin')
     verify_image(a.firmware,CODE);verify_image(a.vars,ENROLLED)
     require(not a.optical_ref or a.iso, 'Optical reference requires installer media')
@@ -603,7 +645,12 @@ def boot_once(a, previous=None):
         evidence = a.handoff.read_bytes()
         check_handoff(json.loads(evidence), binding_digest)
         handoff_digest = hashlib.sha256(evidence).hexdigest()
+        if network != 'off':
+            a.network_identity = binding_digest
         if previous is not None:
+            require(previous.get('network_mode', 'off') == network and
+                    previous.get('network_attached', False) is (network != 'off'),
+                    'Network mode or attachment changed between boots')
             require(previous['handoff_sha256'] == handoff_digest, 'Setup handoff changed between boots')
             check_disk_restart(previous, binding_digest, a.morph_pin, allocated)
     require(check_resources(a.vm, allocated, interactive=getattr(a, 'interactive', False)),
@@ -663,6 +710,8 @@ def boot_once(a, previous=None):
     if a.iso:
         check_handoff(record, binding_digest)
     else:
+        if record['reason'] == 'network-setup-failed':
+            raise RuntimeError('Network setup failed; VM stopped without fallback')
         if record['reason'] == 'resource-guard':
             raise RuntimeError('Resource guard stopped VM: ' + record['stop_detail'])
         require(record['guest_restart'] or record['reason'] == 'operator-stop',
@@ -675,6 +724,9 @@ def run(a):
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
     require(not getattr(a, 'interactive', False) or not (a.iso or a.native_view),
             'Interactive viewer requires disk-only boot without native view')
+    network = getattr(a, 'network', 'off')
+    require(network in system_network.MODES, 'Unknown network mode')
+    require(network == 'off' or (not a.iso and a.handoff), 'Networking requires disk-only boot')
     limit = a.max_restarts
     require(type(limit) is int and 0 <= limit <= 3, 'Unsupported restart limit')
     require(not limit or (a.handoff and not a.iso), 'Automatic restart requires disk-only boot')
@@ -724,6 +776,8 @@ if __name__ == '__main__':
     p.add_argument('--maximum-seconds',type=int,default=900)
     p.add_argument('--max-restarts', type=int, choices=range(4), default=0,
                    help='Disk-only: follow up to 3 verified guest resets within the same time budget')
+    p.add_argument('--network', choices=system_network.MODES, default='off',
+                   help='Disk-only network lab: off (default), isolated (restricted), or nat (outbound IPv4 including LAN)')
     p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
     p.add_argument('--interactive', action='store_true', help='Adaptive disk-only PPM viewer with early RAM pause')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')

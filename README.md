@@ -25,6 +25,10 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 - Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims. See the [optimization priorities and opt-in system profiler](docs/performance.md).
 - Keep VM storage out of the source repository and cloud-sync folders.
 
+## Experimental networking
+
+Networking is off by default. The [disk-only network lab](docs/network-lab.md) adds a separate QEMU build for virtual USB Ethernet and opt-in IPv4 NAT. It is not yet validated on Windows. Do not swap packages on an existing bound VM.
+
 ## Windows ARM64 installer
 
 [Download Windows 11 ARM64 from Microsoft](https://www.microsoft.com/software-download/windows11arm64). For older media, see [Microsoft's UEFI CA 2023 update instructions](https://support.microsoft.com/help/5053484) or [MORPH's experimental optical ISO patcher](docs/secure-boot-lab.md#optical-iso-patcher). The patcher creates a separate file, never edits the original, and supports only one verified boot-image pair.

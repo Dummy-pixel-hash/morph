@@ -481,7 +481,7 @@ fn boot_test(
             .args(["-device", nvme]);
     }
     eprintln!(
-        "MORPH: {} MiB, {} vCPU(s), {}, {} ({}, no network).",
+        "MORPH: {} MiB, {} vCPU(s), {}, {} ({}, no network at launch).",
         resources.memory_mib,
         resources.cpus,
         media.label(),

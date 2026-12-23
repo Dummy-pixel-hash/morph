@@ -20,6 +20,10 @@ Use a bounded `--maximum-seconds` (60–3600, default 900); only restored system
 
 The December 21 full-growth retry stopped at 12%, with 84,380 MiB free versus the former 84,561 MiB threshold. It had no guest restart. Neither interrupted disk is a valid handoff. The guarded retry used a new VM. A new inventory verified one 64 GB online disk, 64 GB free and zero host data allocation before and after boot. TPM restore succeeded even after a rejected clock admission.
 
+## Optional network variant
+
+All launches start offline. The separate [network lab](network-lab.md) adds an explicit disk-only `--network isolated` or `--network nat` request after admission. The default is `off`. The existing installation's pinned QEMU is incompatible; do not replace its binaries. No networking mode is required for an offline boot.
+
 ## Interactive mode for a pinned screenshot build
 
 For an authorized disk-only run with the original QEMU package, `--interactive` uses the compatible `tools/system_view.py` viewer, not the new native device. Keep unbuffered controller output in the capture directory's sibling `.log`. The viewer reuses a Tk photo and reads the exact 800×600 PPM directly. The controller still checks every input against a fresh capture, but encodes a PNG only to record a reviewed input, not for animation frames. `live.ppm` is private; `latest.png` is not produced in this mode. The controller waits 35 ms after input and 100 ms after changing frames, backing off to 500 ms on idle screens and waking early for actions. These waits exclude QMP and rendering overhead and are not an FPS guarantee. Faster capture can increase temporary I/O, so use `--profile` when measuring.
