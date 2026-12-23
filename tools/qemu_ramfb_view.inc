@@ -30,6 +30,8 @@ typedef struct MorphView {
 #ifdef MORPH_WITH_D3D11
     MorphD3D gpu;
     unsigned recoveries;
+    bool window_occluded;
+    ULONGLONG next_visibility;
 #endif
 } MorphView;
 
@@ -123,6 +125,11 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             if (input->captured) {
                 morph_cancel_capture(hwnd, input);
             }
+            break;
+        case WM_SHOWWINDOW:
+            g_atomic_int_set(&view->visible,wp && !IsIconic(hwnd));
+            if (!wp) { morph_cancel_capture(hwnd,input); }
+            if (view->render_kick) { SetEvent(view->render_kick); }
             break;
         case WM_DPICHANGED: {
             const RECT *r=(const RECT *)lp;
@@ -274,6 +281,28 @@ static void morph_ui_render(MorphView *v, HWND hwnd)
 #ifdef MORPH_WITH_D3D11
 /* DXGI may synchronously message its HWND while resizing or destroying a
  * swap chain. The UI keeps pumping messages until this worker is done. */
+static void morph_check_visibility(MorphView *v, HWND hwnd, ULONGLONG now)
+{
+    if (now < v->next_visibility) { return; }
+    v->next_visibility=now+250;
+    DWORD cloaked=0;
+    HRESULT h=DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
+    RECT r;
+    bool hidden=(!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+        (SUCCEEDED(h) && cloaked) ||
+        (GetWindowRect(hwnd,&r) && !MonitorFromRect(&r,MONITOR_DEFAULTTONULL)));
+    if (hidden==v->window_occluded) { return; }
+    v->window_occluded=hidden;
+    if (hidden) {
+        if (!g_atomic_int_get(&v->occluded)) { v->occ_start=morph_tick(&v->stats); }
+        g_atomic_int_set(&v->occluded,1); morph_displayed(v,0);
+        morph_input_reset(&v->input);
+    } else {
+        g_atomic_int_set(&v->occluded,0);
+        morph_add(&v->stats,MS_OCC_US,morph_us(&v->stats,v->occ_start,morph_tick(&v->stats)));
+        v->occ_start=0; v->deadline=0; v->repaint=true;
+    }
+}
 static gpointer morph_gpu_worker(gpointer opaque)
 {
     MorphView *view=opaque;
@@ -282,8 +311,11 @@ static gpointer morph_gpu_worker(gpointer opaque)
     view->repaint=true;
     for (;;) {
         DWORD n=2, delay=INFINITE;
-        if (!view->gave_up && g_atomic_int_get(&view->visible)) {
-            ULONGLONG now=GetTickCount64();
+        ULONGLONG now=GetTickCount64();
+        if (g_atomic_int_get(&view->visible)) { morph_check_visibility(view,hwnd,now); }
+        if (view->window_occluded && g_atomic_int_get(&view->visible)) {
+            delay=(DWORD)(view->next_visibility>now ? view->next_visibility-now : 0);
+        } else if (!view->gave_up && g_atomic_int_get(&view->visible)) {
             if (view->deadline && now >= view->deadline) {
                 view->deadline=0;
                 if (g_atomic_int_get(&view->occluded) && view->gpu.swap) {

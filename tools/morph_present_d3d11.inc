@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Included only in an explicitly shader-enabled Windows build, after generated
- * morph_vs/morph_ps DXBC arrays. UI thread owns every COM object below. */
+ * morph_vs/morph_ps DXBC arrays. One dedicated render worker owns every COM object below. */
 #ifdef MORPH_WITH_D3D11
 #include <d3d11.h>
 #include <dxgi1_3.h>
+#include <dwmapi.h>
 #define MC(o,m,...) ((o)->lpVtbl->m((o), ##__VA_ARGS__))
 #define MREL(o) do { if (o) { MC(o,Release); (o)=NULL; } } while(0)
 typedef struct MorphD3D {
