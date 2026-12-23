@@ -39,6 +39,10 @@ jobs:
             mingw-w64-clang-aarch64-python-setuptools
             mingw-w64-clang-aarch64-meson
             mingw-w64-clang-aarch64-ninja
+      - name: Install user-mode networking dependency for the network variant only
+        if: matrix.variant == 'sp804-dual-network'
+        shell: msys2 {0}
+        run: pacman -S --needed --noconfirm mingw-w64-clang-aarch64-libslirp
       - name: Retrieve pinned QEMU source
         shell: msys2 {0}
         run: |
@@ -60,13 +64,16 @@ jobs:
             sp804-profile) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_mmio.py qemu && python tools/patch_whpx_profile.py qemu ;;
             host-origin) python tools/patch_whpx_host_origin.py qemu ;;
             sp804-host-origin) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_host_origin.py qemu ;;
-            sp804-dual-gate|sp804-dual-tpm|sp804-dual-view|sp804-dual-profile)
+            sp804-dual-gate|sp804-dual-tpm|sp804-dual-view|sp804-dual-profile|sp804-dual-network)
               python tools/patch_sp804_qemu.py qemu
               python tools/patch_whpx_dual_gate.py qemu
               if [[ "$VARIANT" == sp804-dual-profile ]]; then
                 python tools/patch_whpx_profile.py qemu
               fi
-              if [[ "$VARIANT" == sp804-dual-view || "$VARIANT" == sp804-dual-profile ]]; then
+              if [[ "$VARIANT" == sp804-dual-network ]]; then
+                python tools/patch_qemu_network.py qemu
+              fi
+              if [[ "$VARIANT" == sp804-dual-view || "$VARIANT" == sp804-dual-profile || "$VARIANT" == sp804-dual-network ]]; then
                 python tools/patch_ramfb_view.py qemu
                 python -B tools/check_display.py --native-only
               fi
@@ -90,6 +97,7 @@ jobs:
           cd build
           extra=()
           case "$VARIANT" in
+            sp804-dual-network) extra+=(--enable-tpm --enable-slirp --disable-slirp-smbd) ;;
             sp804-dual-tpm|sp804-dual-view|sp804-dual-profile) extra+=(--enable-tpm) ;;
           esac
           ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --enable-tools --disable-sdl --disable-gtk --disable-werror "${extra[@]}"
@@ -104,6 +112,8 @@ jobs:
             if grep -Eq '^[[:space:]]*(passthrough|emulator)[[:space:]]' tpm.txt; then exit 1; fi
           fi
       - name: Collect binaries and reproducibility information
+        env:
+          VARIANT: ${{ matrix.variant }}
         shell: msys2 {0}
         run: |
           set -euxo pipefail
@@ -131,6 +141,10 @@ jobs:
                       files.append(dest)
           print('Packaged runtime DLLs:', sorted(seen))
           PY
+          if [[ "$VARIANT" == sp804-dual-network ]]; then
+            pkgconf --modversion slirp > output/libslirp-version.txt
+            cp "$MINGW_PREFIX/share/licenses/libslirp/COPYRIGHT" output/libslirp-COPYRIGHT
+          fi
           (cd output && sha256sum *.exe *.dll > SHA256SUMS)
           printf '%s\n' 'Experimental diagnostic binary; not a production release.' > output/NOTICE.txt
           tar --exclude=.git --exclude=build -czf qemu-corresponding-source.tar.gz -C qemu .
