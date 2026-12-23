@@ -4,6 +4,7 @@
 typedef struct MorphView {
     DisplayChangeListener listener;
     MorphFrame frame;
+    MorphSnapshot snapshot; /* UI owns; never held by QEMU. */
     MorphInput input;
     HANDLE changed;
     HANDLE stop;
@@ -21,6 +22,7 @@ static void morph_view_unref(MorphView *view)
 {
     if (g_atomic_int_dec_and_test(&view->refs)) {
         morph_frame_destroy(&view->frame);
+        morph_snapshot_destroy(&view->snapshot);
         if (view->changed) {
             CloseHandle(view->changed);
         }
@@ -31,14 +33,18 @@ static void morph_view_unref(MorphView *view)
     }
 }
 
-static void morph_view_paint(HWND hwnd, MorphFrame *frame)
+static void morph_view_paint(HWND hwnd, MorphView *view)
 {
     PAINTSTRUCT ps;
     RECT client;
     HDC dc = BeginPaint(hwnd, &ps);
 
     if (dc && GetClientRect(hwnd, &client)) {
-        morph_frame_draw(dc, &client, frame);
+        if (morph_frame_take(&view->frame, &view->snapshot) == MORPH_NO_MEMORY) {
+            FillRect(dc, &client, GetStockObject(BLACK_BRUSH));
+        } else {
+            morph_snapshot_draw(dc, &client, &view->snapshot);
+        }
     }
     EndPaint(hwnd, &ps);
 }
@@ -95,7 +101,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_PAINT:
-            morph_view_paint(hwnd, &view->frame);
+            morph_view_paint(hwnd, view);
             return 0;
         case WM_CLOSE:
             morph_cancel_capture(hwnd, input);
@@ -217,8 +223,7 @@ static void morph_refresh(DisplayChangeListener *listener)
     DisplaySurface *surface;
     bool changed;
 
-    int width = view->frame.width;
-    int height = view->frame.height;
+    uint64_t generation = view->frame.generation;
 
     if (!g_atomic_int_get(&view->visible)) {
         view->surface_ok = false;
@@ -230,14 +235,15 @@ static void morph_refresh(DisplayChangeListener *listener)
     surface = qemu_console_surface(listener->con);
     if (surface && (surface_format(surface) == PIXMAN_x8r8g8b8 ||
                     surface_format(surface) == PIXMAN_a8r8g8b8)) {
-        changed = morph_frame_publish(&view->frame, surface_data(surface),
+        changed = morph_frame_publish_format(&view->frame, surface_data(surface),
                                       surface_width(surface), surface_height(surface),
-                                      surface_stride(surface));
+                                      surface_stride(surface),
+                                      surface_format(surface) == PIXMAN_x8r8g8b8 ? MORPH_BGRX : MORPH_BGRA);
     } else {
         changed = morph_frame_publish(&view->frame, NULL, 0, 0, 0);
     }
     /* Never apply queued clicks to a replacement screen geometry. */
-    bool resized = width != view->frame.width || height != view->frame.height;
+    bool resized = generation != view->frame.generation;
     if (resized) {
         g_atomic_int_set(&view->input.ready, 0);
         morph_input_reset(&view->input);

@@ -12,74 +12,146 @@
 #define MORPH_FRAME_HEIGHT 2160
 #define MORPH_FRAME_BYTES (MORPH_FRAME_WIDTH * MORPH_FRAME_HEIGHT * 4u)
 
-typedef struct MorphFrame {
-    SRWLOCK lock;
-    int width;
-    int height;
-    uint8_t *pixels;
-    size_t capacity;
-} MorphFrame;
-
-static void morph_frame_destroy(MorphFrame *frame)
+#define MORPH_DAMAGE_WORDS ((MORPH_FRAME_HEIGHT + 63) / 64)
+#define MORPH_SOURCE_SPAN (64u * 1024u * 1024u)
+typedef struct MorphDamage { uint64_t bits[MORPH_DAMAGE_WORDS]; } MorphDamage;
+static inline bool morph_dirty(const MorphDamage *d, unsigned y)
 {
-    if (frame->pixels) {
-        VirtualFree(frame->pixels, 0, MEM_RELEASE);
-    }
+    return !!(d->bits[y / 64] & (UINT64_C(1) << (y % 64)));
+}
+static inline void morph_mark(MorphDamage *d, unsigned y)
+{
+    d->bits[y / 64] |= UINT64_C(1) << (y % 64);
 }
 
-/* Source and destination are little-endian XRGB/ARGB (B,G,R,unused).
- * The last source row need not have padding. A busy reader costs one tick,
- * never a wait on the emulation thread. False means no repaint is needed. */
-static bool morph_frame_publish(MorphFrame *frame, const uint8_t *source,
-                                int width, int height, int stride)
-{
-    bool changed, resize;
-    size_t row, bytes;
+typedef struct MorphSnapshot {
+    int width, height;
+    uint8_t *pixels;
+    size_t capacity;
+    uint64_t generation, sequence;
+    MorphDamage damage;
+} MorphSnapshot;
 
-    if (!TryAcquireSRWLockExclusive(&frame->lock)) {
+typedef struct MorphFrame {
+    SRWLOCK lock;
+    int width, height;
+    uint8_t *pixels;
+    size_t capacity;
+    unsigned format;
+    uint64_t generation, sequence;
+    MorphDamage damage; /* union of all changed rows since last take */
+} MorphFrame;
+
+/* Reserve a maximum range once; commit only the high-water prefix. */
+static inline bool morph_grow(uint8_t **pixels, size_t *capacity, size_t bytes)
+{
+    if (bytes > MORPH_FRAME_BYTES) {
         return false;
     }
-    if (!source || width < 1 || width > MORPH_FRAME_WIDTH ||
-        height < 1 || height > MORPH_FRAME_HEIGHT ||
-        stride < width * 4 || stride > MORPH_FRAME_WIDTH * 4) {
-        changed = frame->width != 0;
-        frame->width = frame->height = 0;
-        ReleaseSRWLockExclusive(&frame->lock);
+    if (bytes <= *capacity) {
+        return true;
+    }
+    if (!*pixels) {
+        *pixels = VirtualAlloc(NULL, MORPH_FRAME_BYTES, MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (!*pixels || !VirtualAlloc(*pixels, bytes, MEM_COMMIT, PAGE_READWRITE)) {
+        return false;
+    }
+    *capacity = bytes;
+    return true;
+}
+
+static inline void morph_frame_destroy(MorphFrame *f)
+{
+    if (f->pixels) { VirtualFree(f->pixels, 0, MEM_RELEASE); }
+    memset(f, 0, sizeof(*f));
+}
+
+static inline void morph_snapshot_destroy(MorphSnapshot *s)
+{
+    if (s->pixels) { VirtualFree(s->pixels, 0, MEM_RELEASE); }
+    memset(s, 0, sizeof(*s));
+}
+
+enum { MORPH_BGRX = 1, MORPH_BGRA = 2 };
+/* Source borrowed for this call only. Stride is positive; the last row
+ * requires no suffix padding. The caller guarantees the source is a valid,
+ * CPU-readable pixman image for this callback. */
+static bool morph_frame_publish_format(MorphFrame *f, const uint8_t *src,
+                                       int w, int h, int stride, unsigned fmt)
+{
+    if (!TryAcquireSRWLockExclusive(&f->lock)) { return false; }
+    bool valid = src && (fmt == MORPH_BGRX || fmt == MORPH_BGRA) &&
+                 w > 0 && w <= MORPH_FRAME_WIDTH && h > 0 && h <= MORPH_FRAME_HEIGHT &&
+                 stride >= 4 * w && (uint64_t)(h - 1) * (unsigned)stride + 4u * w <= MORPH_SOURCE_SPAN &&
+                 (unsigned)stride <= MORPH_SOURCE_SPAN;
+    if (!valid || !morph_grow(&f->pixels, &f->capacity, valid ? (size_t)w * 4 * h : 0)) {
+        bool changed = f->width != 0;
+        if (changed) {
+            f->width = f->height = 0;
+            f->format = 0;
+            ++f->generation; ++f->sequence;
+            memset(&f->damage, 0, sizeof(f->damage));
+        }
+        ReleaseSRWLockExclusive(&f->lock);
         return changed;
     }
-
-    row = (size_t)width * 4;
-    bytes = row * height;
-    if (bytes > frame->capacity) {
-        /* Reserve once. Commit only the high-water mark for this session. */
-        if (!frame->pixels) {
-            frame->pixels = VirtualAlloc(NULL, MORPH_FRAME_BYTES,
-                                         MEM_RESERVE, PAGE_READWRITE);
-        }
-        if (!frame->pixels || !VirtualAlloc(frame->pixels, bytes,
-                                             MEM_COMMIT, PAGE_READWRITE)) {
-            changed = frame->width != 0;
-            frame->width = frame->height = 0;
-            ReleaseSRWLockExclusive(&frame->lock);
-            return changed;
-        }
-        frame->capacity = bytes;
+    bool mode = w != f->width || h != f->height || fmt != f->format;
+    if (mode) {
+        ++f->generation;
+        memset(&f->damage, 0, sizeof(f->damage));
     }
-    resize = frame->width != width || frame->height != height;
-    changed = resize;
-    for (int y = 0; y < height; y++) {
-        const uint8_t *src = source + (size_t)y * stride;
-        uint8_t *dst = frame->pixels + (size_t)y * row;
-
-        if (resize || memcmp(dst, src, row) != 0) {
-            memcpy(dst, src, row);
+    size_t row = (size_t)w * 4;
+    bool changed = mode;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *p = src + (size_t)y * stride;
+        uint8_t *dst = f->pixels + (size_t)y * row;
+        if (mode || memcmp(dst, p, row) != 0) {
+            memcpy(dst, p, row);
+            morph_mark(&f->damage, y);
             changed = true;
         }
     }
-    frame->width = width;
-    frame->height = height;
-    ReleaseSRWLockExclusive(&frame->lock);
+    f->width = w; f->height = h; f->format = fmt;
+    if (changed) { ++f->sequence; }
+    ReleaseSRWLockExclusive(&f->lock);
     return changed;
+}
+
+static inline bool morph_frame_publish(MorphFrame *f, const uint8_t *src,
+                                       int w, int h, int stride)
+{
+    return morph_frame_publish_format(f, src, w, h, stride, MORPH_BGRX);
+}
+
+typedef enum MorphTake { MORPH_UNCHANGED, MORPH_TAKEN, MORPH_NO_MEMORY } MorphTake;
+/* One UI consumer. Acknowledges only after bytes are in a private snapshot.
+ * A failed allocation leaves damage pending. Never issue graphics calls here. */
+static MorphTake morph_frame_take(MorphFrame *f, MorphSnapshot *s)
+{
+    AcquireSRWLockExclusive(&f->lock);
+    if (s->sequence == f->sequence && s->generation == f->generation) {
+        ReleaseSRWLockExclusive(&f->lock);
+        return MORPH_UNCHANGED;
+    }
+    size_t row = (size_t)f->width * 4;
+    if (!morph_grow(&s->pixels, &s->capacity, row * f->height)) {
+        ReleaseSRWLockExclusive(&f->lock);
+        return MORPH_NO_MEMORY;
+    }
+    bool all = s->generation != f->generation;
+    memset(&s->damage, 0, sizeof(s->damage));
+    for (int y = 0; y < f->height; ++y) {
+        if (all || morph_dirty(&f->damage, y)) {
+            memcpy(s->pixels + row * y, f->pixels + row * y, row);
+            morph_mark(&s->damage, y);
+        }
+    }
+    s->width = f->width; s->height = f->height;
+    s->sequence = f->sequence; s->generation = f->generation;
+    memset(&f->damage, 0, sizeof(f->damage));
+    ReleaseSRWLockExclusive(&f->lock);
+    return MORPH_TAKEN;
 }
 
 /* Keep the guest aspect ratio, including during live window resizing. */
@@ -105,7 +177,7 @@ static RECT morph_viewport(int width, int height, int client_w, int client_h)
 
 /* Paint only the current clip, including letterbox bars. Never retain the
  * caller's DC or change its clip or scaling settings after returning. */
-static void morph_frame_draw(HDC dc, const RECT *client, MorphFrame *frame)
+static void morph_snapshot_draw(HDC dc, const RECT *client, const MorphSnapshot *frame)
 {
     BITMAPINFO bitmap = { 0 };
     BITMAPINFOHEADER *header = &bitmap.bmiHeader;
@@ -114,7 +186,6 @@ static void morph_frame_draw(HDC dc, const RECT *client, MorphFrame *frame)
     if (!saved) {
         return;
     }
-    AcquireSRWLockShared(&frame->lock);
     RECT dest = morph_viewport(frame->width, frame->height,
                                client->right, client->bottom);
     if (dest.right > dest.left && dest.bottom > dest.top) {
@@ -133,7 +204,6 @@ static void morph_frame_draw(HDC dc, const RECT *client, MorphFrame *frame)
             ExcludeClipRect(dc, dest.left, dest.top, dest.right, dest.bottom);
         }
     }
-    ReleaseSRWLockShared(&frame->lock);
     FillRect(dc, client, GetStockObject(BLACK_BRUSH));
     RestoreDC(dc, saved);
 }
