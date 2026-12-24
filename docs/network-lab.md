@@ -1,6 +1,6 @@
 # Windows ARM64 networking lab (C2 / C1)
 
-**Implementation only.** No live driver binding, lease, DNS, internet access or OOBE progress is established. The existing guarded VM's QEMU was built without libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
+**First NAT trial:** the controller confirmed attachment of the user-mode backend and the virtual adapter on a live ARM64 guest. No RNDIS data state or DHCP acknowledgement was observed, and Windows Setup could not advance. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
 
 ## Controller policy
 
@@ -17,6 +17,12 @@ The selection lasts for the bounded disk session, including any admitted cold re
 ## Adapter and package
 
 `sp804-dual-network` is an explicit variant of the manual QEMU workflow. It retains the dual clock gate, TPM, guarded storage and optional native display patches. Its build enables libslirp and disables the SMB helper. The packaging step includes runtime DLLs in the existing hash manifest and records the libslirp version and copyright notice. `tools/patch_qemu_network.py` adds a separate `morph-usb-rndis` subclass rather than modifying the normal `usb-net` descriptor. It exposes only QEMU's first (RNDIS) configuration and advertises `USB\Class_EF&SubClass_04&Prot_01` to match the ARM64 model listed in Microsoft's `rndiscmp.inf`. This is a driver candidate, not proof that a particular Windows image includes the driver or will load it. No host INF, driver, physical MAC or certificate is copied to Windows.
+
+### USB enumeration correction (revision 0101)
+
+During the first NAT trial QEMU reported CDC `SET_LINE_CODING` (0x2120), `GET_LINE_CODING` (0xa121) and `SET_CONTROL_LINE_STATE` (0x2122) requests. This suggests a serial-class driver was probing the adapter; it does not identify the guest driver conclusively. The first model changed the device-level class but left interface zero at CDC ACM `02/02/ff`, which also matches the generic USB serial class.
+
+The revised model copies the RNDIS configuration and interface table, advertises `ef/04/01` on the control interface as well as the device, and retains the original CDC data interface and endpoints. It supplies the alternative Microsoft OS 1.0 ID `USB\\MS_COMP_RNDIS&MS_SUBCOMP_5162001` from the ARM64 `rndiscmp.inf` model list. A new `bcdDevice` and stable USB serial prefix distinguish this revision from the earlier cached instance. The VM-derived Ethernet MAC is unchanged. This is a candidate correction, not proof of a driver match. A live trial requires a separately approved engine change; no host driver installation or Windows requirement bypass is involved.
 
 ## Read-only package preflight
 
@@ -37,4 +43,4 @@ This checks the pinned inventory, hashes, native ARM64 PE headers, packaged `lib
 
 `tools/morph_dhcp.inc` examines only untagged, unfragmented IPv4 UDP server replies for the configured MAC. The observer retains a single boolean for the life of the adapter. It does not retain a lease, packet bytes, addresses or timestamps. An ACK is neither proof of a configured Windows IP address nor proof of successful DNS or internet routing.
 
-The next evidence needed is offline package and policy validation, followed by a separately authorized isolated guest driver and DHCP trial before considering NAT. Keep the existing VM offline and do not bypass a missing driver or Windows network requirement.
+For a new trial, record guest RNDIS initialization and DHCP separately, then confirm connectivity in Windows. A successful QEMU attachment alone is insufficient. Do not bypass a missing driver or Windows network requirement.

@@ -25,10 +25,33 @@ static void morph_rndis_init(Object *obj)
     USB_NET(obj)->morph_observe = true;
 }
 
+/* QEMU emits the MS OS 1.0 compatible ID but has no sub-ID field in
+ * USBDescMSOS. Fill just the first function's 8-byte sub-ID on this model.
+ * A descriptor header probe can request fewer bytes than the full reply. */
+static void morph_rndis_control(USBDevice *dev, USBPacket *p, int request,
+                                int value, int index, int length, uint8_t *data)
+{
+    static const uint8_t sub_id[8] = "5162001";
+    const int offset = 16 + 2 + 8; /* header, interface + reserved, compat */
+
+    usb_net_handle_control(dev, p, request, value, index, length, data);
+    if ((request == (VendorDeviceRequest | 'Q') ||
+         request == (VendorInterfaceRequest | 'Q')) && index == 4 &&
+        p->status == USB_RET_SUCCESS && p->actual_length > offset &&
+        length > offset && !memcmp(data + 18, "RNDIS", 5)) {
+        size_t available = MIN((size_t)length, (size_t)p->actual_length);
+        memcpy(data + offset, sub_id, MIN(sizeof(sub_id), available - offset));
+    }
+}
+
 static void morph_rndis_class_init(ObjectClass *klass, const void *data)
 {
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
     static USBDescDevice device;
+    static USBDescConfig config;
+    static USBDescIface interfaces[2];
+    static USBDescStrings strings;
+    static const USBDescMSOS msos = { .CompatibleID = "RNDIS" };
     static USBDesc desc;
 
     device = desc_device_net;
@@ -36,9 +59,27 @@ static void morph_rndis_class_init(ObjectClass *klass, const void *data)
     device.bDeviceSubClass = 0x04;
     device.bDeviceProtocol = 0x01;
     device.bNumConfigurations = 1;
+    /* Interface zero must not retain QEMU's 02/02/ff CDC ACM serial ID.
+     * Keep the data interface, endpoint layout and CDC union intact. */
+    config = device.confs[0];
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(desc_iface_rndis) != ARRAY_SIZE(interfaces));
+    memcpy(interfaces, desc_iface_rndis, sizeof(interfaces));
+    interfaces[0].bInterfaceClass = device.bDeviceClass;
+    interfaces[0].bInterfaceSubClass = device.bDeviceSubClass;
+    interfaces[0].bInterfaceProtocol = device.bDeviceProtocol;
+    config.ifs = interfaces;
+    device.confs = &config;
     desc = desc_net;
     desc.full = &device;
+    desc.msos = &msos;
+    /* Windows caches OS descriptor support by VID, PID and bcdDevice.
+     * Give the revised adapter a stable, distinct PnP instance as well. */
+    desc.id.bcdDevice = 0x0101;
+    memcpy(strings, usb_net_stringtable, sizeof(strings));
+    strings[STRING_SERIALNUMBER] = "MORPH-RNDIS-2";
+    desc.str = strings;
     uc->usb_desc = &desc;
+    uc->handle_control = morph_rndis_control;
     uc->product_desc = "MORPH USB Ethernet";
     object_class_property_add_bool(klass, "x-morph-rndis-ready",
                                    morph_rndis_data_ready, NULL);
@@ -66,6 +107,8 @@ def patch(root):
     configurations = re.findall(r'\.bConfigurationValue\s*=\s*(\w+),', device)
     if (model.count(anchor) != 1 or 'morph-usb-rndis' in model or
             '    .full = &desc_device_net,' not in model or
+            '.ifs = desc_iface_rndis,' not in device or
+            'static const USBDescIface desc_iface_rndis[]' not in model or
             'static int is_rndis(USBNetState *s)' not in model or
             's->rndis_state = RNDIS_DATA_INITIALIZED;' not in model or
             configurations != ['DEV_RNDIS_CONFIG_VALUE', 'DEV_CONFIG_VALUE']):
