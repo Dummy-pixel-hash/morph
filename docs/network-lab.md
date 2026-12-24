@@ -1,6 +1,6 @@
 # Windows ARM64 networking lab (C2 / C1)
 
-**Implementation only.** No live driver binding, lease, DNS, internet access or OOBE progress is established. The existing guarded VM's QEMU was built without libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it, rewrite that identity, or initialize the existing disk again. The network variant needs a separately authorized fixture, qualified offline from the start with its own package pins and original Setup restart evidence.
+**Implementation only.** No live driver binding, lease, DNS, internet access or OOBE progress is established. The existing guarded VM's QEMU was built without libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
 
 ## Controller policy
 

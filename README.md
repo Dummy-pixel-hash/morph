@@ -31,7 +31,7 @@ The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performanc
 
 ## Experimental networking
 
-Networking is off by default. The [disk-only network lab](docs/network-lab.md) adds a separate QEMU build for virtual USB Ethernet and opt-in IPv4 NAT. It is not yet validated on Windows. Do not swap packages on an existing bound VM.
+Networking is off by default. The [disk-only network lab](docs/network-lab.md) adds a separate QEMU build for virtual USB Ethernet and opt-in IPv4 NAT. It is not yet validated on Windows. Never replace a bound package in place. See the [offline engine upgrade and rollback procedure](docs/engine-upgrade.md) for an existing system lab.
 
 ## Windows ARM64 installer
 

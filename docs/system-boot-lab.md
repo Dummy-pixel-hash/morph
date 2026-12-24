@@ -20,6 +20,10 @@ Use a bounded `--maximum-seconds` (60–3600, default 900); only restored system
 
 The December 21 full-growth retry stopped at 12%, with 84,380 MiB free versus the former 84,561 MiB threshold. It had no guest restart. Neither interrupted disk is a valid handoff. The guarded retry used a new VM. A new inventory verified one 64 GB online disk, 64 GB free and zero host data allocation before and after boot. TPM restore succeeded even after a rejected clock admission.
 
+## Installed VM engine changes
+
+See [offline engine upgrade](engine-upgrade.md) for the read-only plan, separate approval and rollback procedure. An upgraded disk-only boot requires `--engine-receipt` with the exact approved transition digest and the original `--handoff`. This does not authorize a fresh installation, skip TPM restore or change the clock and resource gates.
+
 ## Optional network variant
 
 All launches start offline. The separate [network lab](network-lab.md) adds an explicit disk-only `--network isolated` or `--network nat` request after admission. The default is `off`. The existing installation's pinned QEMU is incompatible; do not replace its binaries. No networking mode is required for an offline boot.
