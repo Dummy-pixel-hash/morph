@@ -28,6 +28,20 @@ The revised model copies the RNDIS configuration and interface table, advertises
 
 The next build accepts the standard zero-length halt clear and two-byte endpoint status query only for those three addresses in the RNDIS configuration. It preserves the USB serial, device revision, MAC, other endpoints and protocol state. An unsupported device-qualifier query on this full-speed-only model is separate from endpoint halt handling. The adapter emits a one-time marker for each RNDIS initialize, query, set or halt command that reaches the dispatcher, without logging command payloads. These markers do not imply successful completion. The synthetic endpoint fixture and static package checks passed; live behavior remains unverified.
 
+## Offline DHCP check
+
+`tools/test_slirp_dhcp.c` sends a synthetic DHCP DISCOVER and REQUEST directly to an in-memory restricted libslirp stack. It checks the OFFER and ACK independently, then checks the production `morph_dhcp_ack` observer against the real replies, a different client MAC and truncated inputs. The fixture has no guest, physical NIC or network peer; DNS and IPv6 are disabled and unexpected poll socket registration fails the test. It does not test Windows, the USB transport, DNS forwarding or internet access.
+
+In the Windows CLANGARM64 development shell, with libslirp 4.9+ available through pkgconf:
+
+```bash
+clang -std=c11 -Wall -Wextra -Werror tools/test_slirp_dhcp.c \
+  $(pkgconf --cflags --libs slirp) -lws2_32 -o target/dhcp-test.exe
+timeout 15 ./target/dhcp-test.exe
+```
+
+The local check with the revision 3 package's libslirp 4.9.8 and the lab subnet passed. Network build variants also run this fixture and the USB endpoint/descriptor checks before compiling QEMU.
+
 ## Read-only package preflight
 
 Before provisioning any fixture, an operator can inspect the package without executing it:
