@@ -1,0 +1,114 @@
+"""Network progress checks using fixed log fragments and synthetic QMP only."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+import network_progress as progress
+import system_boot_lab as lab
+
+
+RECORD = dict(network_mode='nat', network_attached=True,
+              rndis_data_observed=False, dhcp_ack_observed=False)
+
+
+class ProgressTests(unittest.TestCase):
+    def test_control_errors_are_not_driver_identification(self):
+        lines = [b'usbnet: failed control transaction: request ' + text for text in [
+            b'0x8006 value 0x600 index 0x0 length 0xa',
+            b'0xa121 value 0x0 index 0x0 length 0x7',
+            b'0x2120 value 0x0 index 0x0 length 0x7',
+            b'0x2122 value 0x1 index 0x0 length 0x0',
+            b'0x201 value 0x0 index 0x2 length 0x0',
+            b'0x201 value 0x0 index 0x81 length 0x0',
+            b'0x201 value 0x0 index 0x82 length 0x0',
+            b'0x201 value 0x0 index 0x1 length 0x0']]
+        result = progress.evidence(RECORD, b'\r\n'.join(lines))
+        self.assertEqual(result['stage'], 'adapter-attached-only')
+        self.assertEqual(result['failed_usb_controls'], dict(serial=3, endpoint_clear=3,
+                                                            device_qualifier=1, other=1))
+        self.assertIsNone(result['internet_verified'])
+
+    def test_requests_never_infer_success_or_expose_log_data(self):
+        data = (b'private-value MORPH: RNDIS query requested\n'
+                b'MORPH: RNDIS initialize requested\r\r\n'
+                b'MORPH: RNDIS initialize requested\n'
+                b'MORPH: RNDIS set requested\nMORPH: RNDIS halt requested\n')
+        result = progress.evidence(RECORD, data)
+        self.assertEqual(result['requests'], ['initialize', 'set', 'halt'])
+        self.assertEqual(result['stage'], 'set-requested')
+        self.assertFalse(result['rndis_data_observed'])
+        self.assertFalse(result['dhcp_ack_observed'])
+        self.assertNotIn('private-value', json.dumps(result))
+        self.assertEqual(progress.evidence(RECORD | dict(rndis_data_observed=True), data)['stage'],
+                         'data-enabled-no-ack-observed')
+        # A short-lived filter may have cleared between samples.
+        ack = progress.evidence(RECORD | dict(dhcp_ack_observed=True), data)
+        self.assertEqual(ack['stage'], 'dhcp-ack-observed')
+        self.assertFalse(ack['rndis_data_observed'])
+        self.assertIsNone(ack['internet_verified'])
+
+    def test_read_only_summary_of_old_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'launcher-stderr.log').write_bytes(b'MORPH: RNDIS query requested\n')
+            (root/'result.json').write_text(json.dumps(RECORD | {'vm_binding_sha256': 'private-value'}))
+            result = progress.summarize(root)
+            self.assertEqual(result['stage'], 'query-requested')
+            self.assertNotIn('private-value', json.dumps(result))
+            self.assertEqual(len(list(root.iterdir())), 2)
+            (root/'result.json').write_bytes(b' ' * 65537)
+            with self.assertRaisesRegex(ValueError, 'Oversized'):
+                progress.summarize(root)
+
+    def test_missing_or_inconsistent_observations_fail_closed(self):
+        for changes in (dict(network_mode='off'), dict(network_attached=1), dict(rndis_data_observed=None),
+                        dict(network_attached=False, dhcp_ack_observed=True)):
+            with self.assertRaises(ValueError):
+                progress.evidence(RECORD | changes, b'')
+
+    def test_bound_native_session_emits_each_marker_once_and_keeps_final_halt(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            directory = Path(tmp)
+            args = SimpleNamespace(capture_dir=directory, vm=directory, iso=None,
+                                   optical_ref=None, maximum_seconds=60, native_view=True,
+                                   network='isolated', network_identity='a' * 64)
+            log = directory/'launcher-stderr.log'
+            log.write_bytes(b'MORPH: dual clock bounds accepted attempt=1\n'
+                            b'MORPH: dual clock preflight complete\nMORPH: native ramfb window created\n')
+            clock = stack.enter_context(patch.object(lab.time, 'monotonic', return_value=100))
+            def advance(_):
+                clock.return_value += 2
+                with log.open('ab') as output:
+                    if clock.return_value == 102:
+                        output.write(b'MORPH: RNDIS initialize requested\n')
+                    if clock.return_value == 106:
+                        output.write(b'MORPH: RNDIS halt requested\nMORPH: native ramfb close requested\n')
+            stack.enter_context(patch.object(lab.time, 'sleep', side_effect=advance))
+            stack.enter_context(patch.object(lab, 'available_mib', return_value=4096))
+            stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=50<<30)))
+            stack.enter_context(patch.object(lab, 'check_inventory'))
+            stack.enter_context(patch.object(lab, 'validate_blocks', return_value=1))
+            attach = stack.enter_context(patch.object(lab.system_network, 'attach'))
+            observations = stack.enter_context(patch.object(lab.system_network, 'observations',
+                                                             side_effect=[(True, False), (True, True)]))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            process = MagicMock()
+            process.poll.return_value = None
+            process.wait.return_value = 0
+            replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2,
+                       *([{'running': True}] * 3), {}, {}]
+            process.stdout = [json.dumps({'QMP': {}})] + [
+                json.dumps({'id': i, 'return': value}) for i, value in enumerate(replies, 1)]
+            result = lab.run_qmp(args, process, 1)
+            attach.assert_called_once()
+            self.assertEqual(observations.call_count, 2)
+            self.assertEqual(output.getvalue().count('RNDIS request observed: initialize'), 1)
+            self.assertEqual(result['reason'], 'operator-stop')
+            self.assertEqual(result['network_progress']['requests'], ['initialize', 'halt'])
+            self.assertEqual(result['network_progress']['stage'], 'dhcp-ack-observed')
+            self.assertEqual(result['captures'], 0)

@@ -20,6 +20,7 @@ import time
 from types import SimpleNamespace
 
 from engine_transition import reviewed_identity
+import network_progress
 import system_graphics
 import system_network
 from enroll_lab_keys import CODE, ENROLLED, verify_image
@@ -350,6 +351,7 @@ def run_qmp(a, process, expected_start, performance=None):
     rndis_observed = False
     dhcp_ack_observed = False
     next_network_check = 0
+    reported_requests = set()
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
     native_view = getattr(a, 'native_view', False)
@@ -451,6 +453,13 @@ def run_qmp(a, process, expected_start, performance=None):
                         network_attached = True
                         print(f'Network attached: {network} (guest driver unverified)', flush=True)
                     else:
+                        # Revision 3 exposes four one-shot markers. Keep these
+                        # separate from confirmed data and DHCP observations.
+                        for name in network_progress.requests_seen(stderr):
+                            if name not in reported_requests:
+                                reported_requests.add(name)
+                                print(f'RNDIS request observed: {name}', flush=True)
+                                announced = None
                         ready, ack = system_network.observations(
                             lambda name, args: execute(name, args, timeout=.5))
                         if ready and not rndis_observed:
@@ -616,7 +625,7 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'memory-pause-timeout'
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
-    return {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
+    record = {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
             'presentation':'d3d11' if d3d else 'gdi' if native_view else 'screenshot',
             'display_ready_observed':display_ready, 'graphics_stats_requested':stats,
@@ -626,6 +635,9 @@ def run_qmp(a, process, expected_start, performance=None):
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
             'ram_pauses':ram_pauses, 'stop_detail':stop_detail, 'captures':captures,
             'storage_guard_verified':True}
+    if network != 'off':
+        record['network_progress'] = network_progress.evidence(record, final_stderr)
+    return record
 
 
 def boot_once(a, previous=None):

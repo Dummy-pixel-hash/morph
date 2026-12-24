@@ -61,4 +61,22 @@ This checks the pinned inventory, hashes, native ARM64 PE headers, packaged `lib
 
 `tools/morph_dhcp.inc` examines only untagged, unfragmented IPv4 UDP server replies for the configured MAC. The observer retains a single boolean for the life of the adapter. It does not retain a lease, packet bytes, addresses or timestamps. An ACK is neither proof of a configured Windows IP address nor proof of successful DNS or internet routing.
 
-For a new trial, record guest RNDIS initialization and DHCP separately, then confirm connectivity in Windows. A successful QEMU attachment alone is insufficient. Do not bypass a missing driver or Windows network requirement.
+## Diagnosing a network boot without screenshots
+
+Network-enabled runs add `network_progress` to each boot's `result.json`. The controller also prints each observed RNDIS request type once during polling. To summarize one completed capture, including an older capture without the embedded summary:
+
+```powershell
+py -3.14 -B tools/network_progress.py <capture-directory>
+```
+
+The command reads only the selected result and launcher log. It returns fixed labels and counts, never raw log lines. The stage is the strongest evidence observed, **not** a current link indication. Request markers are available only from revision 3 onward. The `requests` list records first occurrences, including `halt`; it is not a complete timeline. An empty list on an old build says nothing about which commands Windows attempted.
+
+| Observation | What to examine next |
+| --- | --- |
+| `attachment-not-confirmed` | Controller admission, package and QMP inventory; do not assume a driver problem. |
+| `adapter-attached-only` | USB enumeration and driver selection. Serial control failures and endpoint clears are counted separately from device-qualifier probes. |
+| `initialize-requested`, `query-requested`, `set-requested` | The USB command reached the dispatcher. Check for a later data-enabled observation; the request is not a successful reply. |
+| `data-enabled-no-ack-observed` | The filter was sampled active. Check DHCP and delivery to the virtual adapter separately. |
+| `dhcp-ack-observed` | Check Windows address configuration, DNS and routing. The observer cannot establish any of them. |
+
+`internet_verified` stays null: no external connectivity probe runs. A successful attachment alone is insufficient. Do not bypass a missing driver or Windows network requirement.
