@@ -52,6 +52,17 @@ class ProgressTests(unittest.TestCase):
         self.assertFalse(ack['rndis_data_observed'])
         self.assertIsNone(ack['internet_verified'])
 
+    def test_oid_outcomes_are_bounded_and_do_not_infer_driver_start(self):
+        data = (b'MORPH: RNDIS set requested\nMORPH: RNDIS set filter accepted\n'
+                b'MORPH: RNDIS set filter accepted\nMORPH: RNDIS set config rejected\n'
+                b'MORPH: RNDIS query multicast accepted\nMORPH: RNDIS query private rejected\n')
+        result = progress.evidence(RECORD, data)
+        self.assertEqual(result['oid_results'], ['set-filter-accepted', 'set-config-rejected',
+                                                 'query-multicast-accepted'])
+        self.assertEqual(result['stage'], 'set-requested')
+        self.assertFalse(result['rndis_data_observed'])
+        self.assertNotIn('private', json.dumps(result))
+
     def test_read_only_summary_of_old_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

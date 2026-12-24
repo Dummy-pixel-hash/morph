@@ -23,6 +23,7 @@ static bool morph_rndis_dhcp_seen(Object *obj, Error **errp)
 static void morph_rndis_init(Object *obj)
 {
     USB_NET(obj)->morph_observe = true;
+    USB_NET(obj)->morph_lookahead = MORPH_MTU;
 }
 
 /* The standalone model has one configuration and exactly three non-control
@@ -130,6 +131,87 @@ static const TypeInfo morph_rndis_info = {
 '''
 
 
+def patch_oid_handlers(model):
+    """Keep upstream usb-net behavior separate from the Windows subclass."""
+    def replace(old, new):
+        nonlocal model
+        if model.count(old) != 1:
+            raise ValueError('Unexpected RNDIS handler: ' + old[:48])
+        model = model.replace(old, new)
+
+    helpers = Path(__file__).with_name('morph_rndis_oid.inc').read_text(encoding='utf-8')
+    replace('    unsigned morph_stages;', '''    unsigned morph_stages;
+    uint32_t morph_oid_seen;
+    uint32_t morph_lookahead;
+    unsigned morph_multicast_bytes;
+    uint8_t morph_multicast[16 * 6];''')
+    anchor = 'static int rndis_get_response(USBNetState *s, uint8_t *buf)'
+    replace(anchor, helpers + '\n' + anchor)
+    replace('    /* oid_supported_list is the largest data reply */\n    uint8_t infobuf[sizeof(oid_supported_list)];',
+            '    uint8_t infobuf[sizeof(oid_supported_list) + 3 * sizeof(le32)];')
+    bounds = '''    bufoffs = le32_to_cpu(buf->InformationBufferOffset) + 8;
+    buflen = le32_to_cpu(buf->InformationBufferLength);
+    if (buflen > length || bufoffs >= length || bufoffs + buflen > length) {
+        return USB_RET_STALL;
+    }'''
+    validated = '''    if (s->morph_observe) {
+        if (!morph_oid_range((const uint8_t *)buf, length, &bufoffs, &buflen)) {
+            return USB_RET_STALL;
+        }
+    } else {
+        bufoffs = le32_to_cpu(buf->InformationBufferOffset) + 8;
+        buflen = le32_to_cpu(buf->InformationBufferLength);
+        if (buflen > length || bufoffs >= length || bufoffs + buflen > length) {
+            return USB_RET_STALL;
+        }
+    }'''
+    replace(bounds + '''
+
+    infobuflen = ndis_query(s, le32_to_cpu(buf->OID),
+                            bufoffs + (uint8_t *) buf, buflen, infobuf,
+                            sizeof(infobuf));''', validated + '''
+
+    uint32_t oid = le32_to_cpu(buf->OID);
+    uint8_t *input = (uint8_t *)buf + bufoffs;
+    if (s->morph_observe) {
+        infobuflen = morph_oid_query(s, oid, input, buflen, infobuf, sizeof(infobuf));
+        morph_oid_result(s, oid, false, infobuflen >= 0);
+    } else {
+        infobuflen = ndis_query(s, oid, input, buflen, infobuf, sizeof(oid_supported_list));
+    }''')
+    # Validate before queueing a SET reply, so a stalled command cannot leave
+    # an uninitialized completion in front of the next response.
+    replace('''    rndis_set_cmplt_type *resp =
+            rndis_queue_response(s, sizeof(rndis_set_cmplt_type));
+    uint32_t bufoffs, buflen;
+    int ret;
+
+    if (!resp)
+        return USB_RET_STALL;
+
+''' + bounds + '''
+
+    ret = ndis_set(s, le32_to_cpu(buf->OID),
+                    bufoffs + (uint8_t *) buf, buflen);''', '''    rndis_set_cmplt_type *resp;
+    uint32_t bufoffs, buflen;
+    int ret;
+
+''' + validated + '''
+    resp = rndis_queue_response(s, sizeof(*resp));
+    if (!resp) {
+        return USB_RET_STALL;
+    }
+    uint32_t oid = le32_to_cpu(buf->OID);
+    uint8_t *input = (uint8_t *)buf + bufoffs;
+    if (s->morph_observe) {
+        ret = morph_oid_set(s, oid, input, buflen);
+        morph_oid_result(s, oid, true, ret >= 0);
+    } else {
+        ret = ndis_set(s, oid, input, buflen);
+    }''')
+    return model
+
+
 def patch(root):
     usb = Path(root)/'hw/usb/dev-network.c'
     slirp = Path(root)/'net/slirp.c'
@@ -154,6 +236,7 @@ def patch(root):
     observer = Path(__file__).with_name('morph_dhcp.inc').read_text(encoding='utf-8')
     model = model.replace('#include "qemu/osdep.h"', '#include "qemu/osdep.h"\n#include "qemu/bswap.h"')
     model = model.replace(state, state + '\n    bool morph_observe;\n    bool morph_dhcp_seen;\n    unsigned morph_stages;')
+    model = patch_oid_handlers(model)
     # These fixed, once-per-device messages distinguish a failed driver bind
     # from a stalled control exchange without logging guest data or addresses.
     stages = [('INITIALIZE', 'initialize'), ('QUERY', 'query'), ('SET', 'set'), ('HALT', 'halt')]

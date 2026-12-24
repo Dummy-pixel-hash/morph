@@ -28,6 +28,14 @@ The revised model copies the RNDIS configuration and interface table, advertises
 
 The next build accepts the standard zero-length halt clear and two-byte endpoint status query only for those three addresses in the RNDIS configuration. It preserves the USB serial, device revision, MAC, other endpoints and protocol state. An unsupported device-qualifier query on this full-speed-only model is separate from endpoint halt handling. The adapter emits a one-time marker for each RNDIS initialize, query, set or halt command that reaches the dispatcher, without logging command payloads. These markers do not imply successful completion. The synthetic endpoint fixture and static package checks passed; live behavior remains unverified.
 
+## Revision 3 guest evidence and revision 4 candidate
+
+In the revision 3 NAT trial the previous endpoint clear failures disappeared. The guest issued RNDIS initialize, query and set commands, including after a guest-requested restart. Windows `pnputil` showed a Microsoft **Remote NDIS Compatible Device**, `rndiscmp.inf`, Code 10 (`CM_PROB_FAILED_START`), status `0xC0000001`. This establishes driver selection, not successful startup. The status is generic. Neither data activation nor DHCP ACK was observed. The Setup prompt does not establish a missing driver.
+
+Revision 4 addresses candidate interoperability problems in the MORPH-only OID path. The pinned upstream path rejected a zero-length buffer positioned at the end of a request, including an empty multicast list, and could queue a SET completion before validation. The candidate validates against the declared message length first, uses a 1500-byte maximum Ethernet payload, implements lookahead, returns a four-byte MAC options value, and round-trips multicast lists in six-byte entries. It does not report success for unsupported configuration requests. Whether any of these caused the guest failure is unknown.
+
+`oid_results` reports fixed query/set categories and handler decisions once per category and outcome. An accepted packet filter may be zero (disabled); only the separate data-state observation means the filter was sampled enabled. No raw values or multicast addresses are recorded. The candidate requires an approved engine change and live driver check before any claim of a fix.
+
 ## Offline DHCP check
 
 `tools/test_slirp_dhcp.c` sends a synthetic DHCP DISCOVER and REQUEST directly to an in-memory restricted libslirp stack. It checks the OFFER and ACK independently, then checks the production `morph_dhcp_ack` observer against the real replies, a different client MAC and truncated inputs. The fixture has no guest, physical NIC or network peer; DNS and IPv6 are disabled and unexpected poll socket registration fails the test. It does not test Windows, the USB transport, DNS forwarding or internet access.

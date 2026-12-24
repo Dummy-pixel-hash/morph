@@ -11,6 +11,8 @@ import re
 
 REQUESTS = {f'MORPH: RNDIS {name} requested'.encode('ascii'): name
             for name in ('initialize', 'query', 'set', 'halt')}
+OID_RESULT = re.compile(rb'MORPH: RNDIS (query|set) (filter|multicast|lookahead|config|frame-size|other) '
+                        rb'(accepted|rejected)')
 CONTROL = re.compile(rb'usbnet: failed control transaction: request 0x([0-9a-f]{1,4}) '
                      rb'value 0x([0-9a-f]{1,4}) index 0x([0-9a-f]{1,4}) length 0x([0-9a-f]{1,4})')
 
@@ -18,6 +20,18 @@ CONTROL = re.compile(rb'usbnet: failed control transaction: request 0x([0-9a-f]{
 def requests_seen(stderr):
     """Keep first-seen order; the markers are not per-command counters."""
     return list(dict.fromkeys(REQUESTS[line] for line in stderr.splitlines() if line in REQUESTS))
+
+
+def oid_results(stderr):
+    """Only fixed handler outcomes, not guest-provided identifiers or buffers."""
+    outcomes = []
+    for line in stderr.splitlines():
+        match = OID_RESULT.fullmatch(line)
+        if match:
+            label = '-'.join(field.decode('ascii') for field in match.groups())
+            if label not in outcomes:
+                outcomes.append(label)
+    return outcomes
 
 
 def failed_controls(stderr):
@@ -64,6 +78,7 @@ def evidence(record, stderr):
     else:
         stage = 'adapter-attached-only'
     return {'mode': mode, 'stage': stage, 'requests': requests,
+            'oid_results': oid_results(stderr),
             'failed_usb_controls': failures, 'rndis_data_observed': ready,
             'dhcp_ack_observed': ack, 'internet_verified': None}
 
