@@ -19,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from engine_transition import reviewed_identity
 import system_graphics
 import system_network
 from enroll_lab_keys import CODE, ENROLLED, verify_image
@@ -656,19 +657,29 @@ def boot_once(a, previous=None):
     allocated = disk_allocation(a)
     require((allocated == 0) == bool(a.iso), 'Install requires a blank disk; disk-only requires disk content')
     binding_digest = sha(a.vm / 'tpm.identity')
+    setup_binding = binding_digest
+    receipt = getattr(a, 'engine_receipt', None)
     handoff_digest = None
     if not a.iso:
         require(a.handoff and a.handoff.name == 'result.json' and a.handoff.stat().st_size <= 65536,
                 'Disk-only boot requires the reviewed Setup result.json')
         evidence = a.handoff.read_bytes()
-        check_handoff(json.loads(evidence), binding_digest)
+        if receipt is not None:
+            identity = a.vm/'tpm.identity'
+            require(identity.stat().st_size <= 512, 'Oversized engine binding')
+            current = identity.read_bytes()
+            require(hashlib.sha256(current).hexdigest() == binding_digest, 'Engine binding changed')
+            setup_binding = reviewed_identity(a.vm, current, a.manifest, a.worker_pin,
+                                              a.morph_pin, evidence, receipt)
+        check_handoff(json.loads(evidence), setup_binding)
         handoff_digest = hashlib.sha256(evidence).hexdigest()
         if network != 'off':
-            a.network_identity = binding_digest
+            a.network_identity = setup_binding
         if previous is not None:
             require(previous.get('network_mode', 'off') == network and
                     previous.get('network_attached', False) is (network != 'off'),
                     'Network mode or attachment changed between boots')
+            require(previous.get('engine_receipt') == receipt, 'Engine receipt changed between boots')
             require(previous['handoff_sha256'] == handoff_digest, 'Setup handoff changed between boots')
             check_disk_restart(previous, binding_digest, a.morph_pin, allocated)
     require(check_resources(a.vm, allocated, interactive=getattr(a, 'interactive', False)),
@@ -702,7 +713,8 @@ def boot_once(a, previous=None):
                 record=run_qmp(a,proc,allocated,performance)
                 record.update(iso_attached=bool(a.iso), initial_allocated=allocated,
                               vm_binding_sha256=binding_digest, launcher_sha256=a.morph_pin,
-                              handoff_sha256=handoff_digest, restart_index=getattr(a, 'restart_index', 0))
+                              engine_receipt=receipt, handoff_sha256=handoff_digest,
+                              restart_index=getattr(a, 'restart_index', 0))
                 (a.capture_dir/'result-before-tpm.json').write_text(json.dumps(record,indent=2))
             finally:
                 if proc.poll() is None:
@@ -743,6 +755,9 @@ def boot_once(a, previous=None):
 
 
 def run(a):
+    if getattr(a, 'engine_receipt', None) is not None:
+        require(not a.iso and a.handoff and re.fullmatch('[0-9a-f]{64}', a.engine_receipt),
+                'Engine receipt requires a disk-only handoff and reviewed digest')
     system_graphics.options(a)
     require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
@@ -792,6 +807,7 @@ if __name__ == '__main__':
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--iso', type=Path, help='Read-only Setup ISO; requires a blank bound disk')
     mode.add_argument('--handoff', type=Path, help='Disk-only boot: reviewed Setup result.json for this VM')
+    p.add_argument('--engine-receipt', help='Exact approved upgrade digest for the original disk-only Setup handoff')
     p.add_argument('--morph-pin', required=True, help='SHA256 of the trusted system-reserve launcher')
     p.add_argument('--optical-ref',type=Path)
     p.add_argument('--optical-pin')
