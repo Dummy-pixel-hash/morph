@@ -25,6 +25,34 @@ static void morph_rndis_init(Object *obj)
     USB_NET(obj)->morph_observe = true;
 }
 
+/* The standalone model has one configuration and exactly three non-control
+ * endpoints. Do not pass unchecked setup indices to usb_ep_get(). */
+static void morph_endpoint_control(USBDevice *dev, USBPacket *p, int request,
+                                   int value, int index, int length, uint8_t *data)
+{
+    int pid = index & USB_DIR_IN ? USB_TOKEN_IN : USB_TOKEN_OUT;
+    int number = index & 0x0f;
+
+    p->actual_length = 0;
+    if (value != 0 || !is_rndis(USB_NET(dev)) ||
+        (index != 0x81 && index != 0x82 && index != 0x02)) {
+        p->status = USB_RET_STALL;
+        return;
+    }
+    if (request == (EndpointOutRequest | USB_REQ_CLEAR_FEATURE) && length == 0) {
+        /* Feature selector zero is ENDPOINT_HALT, not a device reset. */
+        usb_ep_set_halted(dev, pid, number, false);
+    } else if (request == (EndpointRequest | USB_REQ_GET_STATUS) && length == 2) {
+        data[0] = usb_ep_get(dev, pid, number)->halted ? 1 : 0;
+        data[1] = 0;
+        p->actual_length = 2;
+    } else {
+        p->status = USB_RET_STALL;
+        return;
+    }
+    p->status = USB_RET_SUCCESS;
+}
+
 /* QEMU emits the MS OS 1.0 compatible ID but has no sub-ID field in
  * USBDescMSOS. Fill just the first function's 8-byte sub-ID on this model.
  * A descriptor header probe can request fewer bytes than the full reply. */
@@ -34,6 +62,11 @@ static void morph_rndis_control(USBDevice *dev, USBPacket *p, int request,
     static const uint8_t sub_id[8] = "5162001";
     const int offset = 16 + 2 + 8; /* header, interface + reserved, compat */
 
+    if (request == (EndpointOutRequest | USB_REQ_CLEAR_FEATURE) ||
+        request == (EndpointRequest | USB_REQ_GET_STATUS)) {
+        morph_endpoint_control(dev, p, request, value, index, length, data);
+        return;
+    }
     usb_net_handle_control(dev, p, request, value, index, length, data);
     if ((request == (VendorDeviceRequest | 'Q') ||
          request == (VendorInterfaceRequest | 'Q')) && index == 4 &&
@@ -120,7 +153,19 @@ def patch(root):
         raise ValueError('Unexpected USB network receive path')
     observer = Path(__file__).with_name('morph_dhcp.inc').read_text(encoding='utf-8')
     model = model.replace('#include "qemu/osdep.h"', '#include "qemu/osdep.h"\n#include "qemu/bswap.h"')
-    model = model.replace(state, state + '\n    bool morph_observe;\n    bool morph_dhcp_seen;')
+    model = model.replace(state, state + '\n    bool morph_observe;\n    bool morph_dhcp_seen;\n    unsigned morph_stages;')
+    # These fixed, once-per-device messages distinguish a failed driver bind
+    # from a stalled control exchange without logging guest data or addresses.
+    stages = [('INITIALIZE', 'initialize'), ('QUERY', 'query'), ('SET', 'set'), ('HALT', 'halt')]
+    for bit, (kind, label) in enumerate(stages):
+        case = f'    case RNDIS_{kind}_MSG:'
+        if model.count(case) != 1:
+            raise ValueError('Unexpected RNDIS command dispatch')
+        model = model.replace(case, case + f'''
+        if (s->morph_observe && !(s->morph_stages & (1u << {bit}))) {{
+            s->morph_stages |= 1u << {bit};
+            fprintf(stderr, "MORPH: RNDIS {label} requested\\n");
+        }}''')
     model = model.replace(receiver, observer + '\n' + receiver)
     model = model.replace(accept, '''    if (s->morph_observe && !s->morph_dhcp_seen && is_rndis(s)) {
         s->morph_dhcp_seen = morph_dhcp_ack(buf, size, s->conf.macaddr.a);
