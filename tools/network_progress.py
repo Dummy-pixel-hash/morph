@@ -70,12 +70,18 @@ def failed_controls(stderr):
 def evidence(record, stderr):
     mode = record.get('network_mode')
     attached = record.get('network_attached')
-    ready = record.get('rndis_data_observed')
+    adapter = record.get('network_adapter', 'rndis')
+    if adapter not in ('rndis', 'ncm'):
+        raise ValueError('Unexpected network adapter')
+    ready = record.get(adapter + '_data_observed')
+    other = 'ncm' if adapter == 'rndis' else 'rndis'
+    if record.get(other + '_data_observed', False) is not False:
+        raise ValueError('Conflicting USB network evidence')
     ack = record.get('dhcp_ack_observed')
     if (mode not in ('isolated', 'nat') or not all(type(v) is bool for v in (attached, ready, ack))
             or (not attached and (ready or ack))):
         raise ValueError('Expected consistent network-enabled boot evidence')
-    requests = requests_seen(stderr)
+    requests = requests_seen(stderr) if adapter == 'rndis' else []
     failures = failed_controls(stderr)
     if not attached:
         stage = 'attachment-not-confirmed'
@@ -91,9 +97,9 @@ def evidence(record, stderr):
         stage = 'initialize-requested'
     else:
         stage = 'adapter-attached-only'
-    return {'mode': mode, 'stage': stage, 'requests': requests,
-            'oid_results': oid_results(stderr), 'data_path': data_path(stderr),
-            'failed_usb_controls': failures, 'rndis_data_observed': ready,
+    return {'mode': mode, 'adapter': adapter, 'stage': stage, 'requests': requests,
+            'oid_results': oid_results(stderr) if adapter == 'rndis' else [], 'data_path': data_path(stderr),
+            'failed_usb_controls': failures, adapter + '_data_observed': ready,
             'dhcp_ack_observed': ack, 'internet_verified': None}
 
 

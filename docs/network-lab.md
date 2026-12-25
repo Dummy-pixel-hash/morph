@@ -12,7 +12,7 @@
 | `isolated` | A USB Ethernet adapter with restricted libslirp. Local DHCP stays enabled; the DNS proxy is disabled. Intended for examining driver and lease behavior without external connectivity. |
 | `nat` | The same adapter with explicit outbound IPv4 NAT and DNS proxying. This is **not** an internet-only firewall. The guest can contact destinations reachable from the host, potentially including LAN, VPN and host interface addresses. |
 
-The selection lasts for the bounded disk session, including any admitted cold restarts. Subsequent independent sessions default to off. No physical NIC is assigned. Neither mode configures inbound port forwarding, SMB, a TAP interface, bridging, a host network listener, IPv6 or USB passthrough. The patched user-mode backend disables the host loopback mapping and libslirp's legacy protocol emulation. These controls are not an OS sandbox. Use only trusted guests. NAT can allow Windows to download updates, consume host bandwidth and contact external services. It does not authorize sign-in, activation, acceptance of agreements or changes to the host network.
+With `isolated` or `nat`, select one USB model: `--adapter rndis` (default for compatibility) or `--adapter ncm` (revision 6 experimental). Specifying an adapter alone does not grant network access; it is rejected with `off` or ISO Setup. The selection lasts for the bounded disk session, including any admitted cold restarts. Subsequent independent sessions default to off. No physical NIC is assigned. Neither mode configures inbound port forwarding, SMB, a TAP interface, bridging, a host network listener, IPv6 or USB passthrough. The patched user-mode backend disables the host loopback mapping and libslirp's legacy protocol emulation. These controls are not an OS sandbox. Use only trusted guests. NAT can allow Windows to download updates, consume host bandwidth and contact external services. It does not authorize sign-in, activation, acceptance of agreements or changes to the host network.
 
 ## Adapter and package
 
@@ -50,13 +50,23 @@ Guest `netsh` reported a connected Ethernet interface, MTU 1500 and a preferred 
 
 The next adapter adds independent `post-dhcp-{gateway,resolver}-{out,in,read}-{matched,unmatched}` markers after the adapter has seen a DHCP ACK. Matched means the local ARP address is within the fixed DHCP pool, the local Ethernet and ARP hardware addresses match the virtual NIC, and, on a reply, the sender hardware address is unicast and matches the Ethernet source. Unmatched can include a legitimate address probe. This records only category bits, not the addresses themselves. It cannot prove that Windows accepted a reply or that separate markers came from the same exchange.
 
+## Revision 6: alternative CDC-NCM adapter
+
+The network build includes `morph-usb-ncm` as a separate USB model. Its communication interface advertises `USB\Class_02&SubClass_0D&Prot_00` and the MS OS compatible ID `WINNCM`, both listed in the inspected Windows ARM64 `usbncm.inf`. This is a driver candidate, not confirmation of binding in the guest. The virtual USB serial differs from RNDIS. The MAC, protected VM identity and fixed libslirp policy do not change with adapter choice. No host driver is copied or installed.
+
+The implementation uses CDC-NCM 1.0 NTB16 without CRC, with full-speed and high-speed USB descriptors. The alternate data interface starts inactive. `x-morph-ncm-ready` means Windows selected data alternate setting 1, not that it has an IP address. Each direction has a separate bounded 16 KiB buffer. Guest submissions may contain up to 16 Ethernet datagrams in a single pointer table. The decoder validates the complete table, bounds and overlap before sending any frame. Host replies use one datagram per block with a short-transfer terminator when needed. These are packet sizes and protocol capabilities, not throughput measurements.
+
+Revision 6 is staged separately, not installed. Its ARM64 binary and model markers were checked without executing QEMU. For a separately approved trial, start with `--network isolated --adapter ncm` on an eligible package, then check `ncm_data_observed` and `dhcp_ack_observed`. Restricted mode is not an internet test. NAT requires its own explicit choice. Failed model checks never select RNDIS as a fallback. The current revision 5 installation still requires an approved engine change before using this adapter.
+
 ## Offline DHCP and ARP check
 
-`tools/test_slirp_dhcp.c` sends a synthetic DHCP DISCOVER and REQUEST directly to an in-memory restricted libslirp stack. It checks the OFFER and ACK independently, then checks the production `morph_dhcp_ack` observer against the real replies, a different client MAC and truncated inputs. It then recreates the stack with the lab's IPv4 NAT settings and submits synthetic gateway and resolver ARP requests through the production RNDIS OUT helper with stubbed USB and queue interfaces. The test checks both libslirp replies, including the second request after a padded transfer. It sends no routable IP packets in NAT mode. Unexpected poll socket registration fails the test. This does not test Windows, the actual USB controller, DNS forwarding or internet access.
+`tools/test_slirp_dhcp.c` sends a synthetic DHCP DISCOVER and REQUEST directly to an in-memory restricted libslirp stack. It checks the OFFER and ACK independently, then checks the production `morph_dhcp_ack` observer against the real replies, a different client MAC and truncated inputs. It then recreates the stack with the lab's IPv4 NAT settings and submits synthetic gateway and resolver ARP requests through the production RNDIS OUT helper with stubbed USB and queue interfaces. The test checks both libslirp replies, including the second request after a padded transfer. It also runs synthetic DHCP and post-lease gateway/resolver ARP through the CDC-NCM codec with 64- and 512-byte USB packet sizes. It sends no routable IP packets in NAT mode. Unexpected poll socket registration fails the test. This does not test Windows, the actual USB controller, DNS forwarding or internet access.
 
 In the Windows CLANGARM64 development shell, with libslirp 4.9+ available through pkgconf:
 
 ```bash
+clang -std=c11 -Wall -Wextra -Werror tools/test_ncm.c -o target/ncm-test.exe
+timeout 15 ./target/ncm-test.exe
 clang -std=c11 -Wall -Wextra -Werror tools/test_slirp_dhcp.c \
   $(pkgconf --cflags --libs slirp) -lws2_32 -o target/dhcp-test.exe
 timeout 15 ./target/dhcp-test.exe
@@ -69,7 +79,7 @@ The local checks with libslirp 4.9.8 and the lab subnet passed. Network build va
 Before provisioning any fixture, an operator can inspect the package without executing it:
 
 ```powershell
-py -3.14 -B tools/system_network.py --qemu <package>\qemu-system-aarch64.exe --manifest <independent-SHA256SUMS-pin>
+py -3.14 -B tools/system_network.py --qemu <package>\qemu-system-aarch64.exe --manifest <independent-SHA256SUMS-pin> --adapter ncm
 ```
 
 This checks the pinned inventory, hashes, native ARM64 PE headers, packaged `libslirp-0.dll` and model/QMP markers. The markers are not proof of functionality. Record the digest from a trusted build, not by hashing a package you are about to trust. This command does not open a VM or change its binding.
@@ -79,7 +89,7 @@ This checks the pinned inventory, hashes, native ARM64 PE headers, packaged `lib
 1. A network request requires a disk-only handoff. A read-only package compatibility check rejects binaries without the expected model and QMP markers before starting the VM. These markers are not a trust check; the regular hash, binding, TPM, storage and resource checks still apply.
 2. After the boot inventory and clock gate, the controller pauses a running guest before accepting input. It requires an empty virtual network, adds exactly one user-mode backend and one USB NIC, checks both peer directions, filters, MAC, realization and USB attachment, then confirms the guest resumed. The sequence has a five-second QMP budget bounded by the session deadline. A failed request must stop the session, not silently fall back to a different NIC or a more permissive network.
 3. The private IPv4 subnet is `10.0.2.0/24`, with gateway `.2`, DNS `.3` when enabled and DHCP leases starting at `.15`. The locally administered unicast MAC is derived from the VM binding and remains stable across cold boots. The controller does not store packets, DNS names or connection tables.
-4. The result fields `network_mode` and `network_attached` describe the requested network and completed QEMU attachment. `rndis_data_observed` records whether the controller sampled an active RNDIS packet filter. `dhcp_ack_observed` records whether a DHCPv4 acknowledgement for this adapter reached its inbound buffer. The compatible viewer shows these milestones, not a claim of internet access. The controller samples the two read-only properties every two seconds until it observes an ACK. It can miss brief RNDIS transitions. No automated network probes are sent.
+4. The result fields `network_mode`, `network_adapter` and `network_attached` describe the request and completed QEMU attachment. Older captures without an adapter field are treated as RNDIS. `rndis_data_observed` records an active RNDIS packet filter; `ncm_data_observed` records an active NCM data interface. `dhcp_ack_observed` records whether a DHCPv4 acknowledgement for this adapter reached its inbound buffer. The compatible viewer shows these milestones, not a claim of internet access. The controller samples the two read-only properties every two seconds until it observes an ACK. It can miss brief RNDIS transitions. No automated network probes are sent.
 
 `tools/morph_dhcp.inc` examines only untagged, unfragmented IPv4 UDP server replies for the configured MAC. The observer retains a single boolean for the life of the adapter. It does not retain a lease, packet bytes, addresses or timestamps. An ACK is neither proof of a configured Windows IP address nor proof of successful DNS or internet routing.
 
@@ -98,7 +108,7 @@ The command reads only the selected result and launcher log. It returns fixed la
 | `attachment-not-confirmed` | Controller admission, package and QMP inventory; do not assume a driver problem. |
 | `adapter-attached-only` | USB enumeration and driver selection. Serial control failures and endpoint clears are counted separately from device-qualifier probes. |
 | `initialize-requested`, `query-requested`, `set-requested` | The USB command reached the dispatcher. Check for a later data-enabled observation; the request is not a successful reply. |
-| `data-enabled-no-ack-observed` | The filter was sampled active. Check DHCP and delivery to the virtual adapter separately. |
+| `data-enabled-no-ack-observed` | The RNDIS filter or NCM data interface was sampled active. Check DHCP and delivery to the virtual adapter separately. |
 | `dhcp-ack-observed` | Check Windows address configuration, DNS and routing. The observer cannot establish any of them. |
 
 For revision 5, `data_path` includes at most one marker per category and direction. `gateway-arp` and `resolver-arp` refer only to the two virtual services. `dns` means UDP to or from the virtual DNS port; `tcp` means an IPv4 TCP packet. `out` means offered to the backend, `in` means buffered by the adapter, and `read` means copied into USB IN requests. These are independent milestones, not matched request/response pairs or proof of guest receipt. `framing-padding` and `framing-discard` indicate that a terminator or invalid transfer was observed. Live controller output continues to report these events after DHCP without additional QMP requests. Older captures have no data-path markers.

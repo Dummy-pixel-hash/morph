@@ -14,9 +14,9 @@ import system_view
 IDENTITY = 'a' * 64
 
 
-def topology(mac, restricted):
+def topology(mac, restricted, model='morph-usb-rndis'):
     nic = {'name': 'morph-ethernet', 'type': 'nic', 'queue-index': 0, 'filters': [],
-           'info-str': f'model=morph-usb-rndis,macaddr={mac}'}
+           'info-str': f'model={model},macaddr={mac}'}
     backend = {'name': 'morph-user', 'type': 'user', 'queue-index': 0, 'filters': [],
                'info-str': 'net=10.0.2.0,restrict=' + ('on' if restricted else 'off')}
     return {'hubs': [], 'clients': [dict(backend, peer=nic), dict(nic, peer=backend)]}
@@ -41,6 +41,32 @@ class NetworkPolicyTests(unittest.TestCase):
                     lab.run(args)
             start.assert_not_called()
 
+    def test_ncm_never_enables_network_or_falls_back_to_rndis(self):
+        args = SimpleNamespace(iso=None, native_view=False, native_input=False, handoff=Path('result.json'),
+                               network='off', adapter='ncm')
+        with self.assertRaisesRegex(RuntimeError, 'explicit network'):
+            lab.run(args)
+        for invalid in ('', 'tap', 'ncm,hostfwd=', 'usb-net', None):
+            qmp = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'Unknown USB'):
+                network.attach(qmp, 'nat', IDENTITY, 101, invalid)
+            qmp.assert_not_called()
+        with patch.object(network.time, 'monotonic', return_value=100):
+            qmp = Mock(side_effect=self.replies())
+            with self.assertRaisesRegex(RuntimeError, 'USB Ethernet adapter'):
+                network.attach(qmp, 'isolated', IDENTITY, 101, 'ncm')
+            self.assertNotIn('cont', [call.args[0] for call in qmp.call_args_list])
+            for mode in ('isolated', 'nat'):
+                replies = self.replies(mode == 'isolated')
+                replies[7] = topology(network.guest_mac(IDENTITY), mode == 'isolated', 'morph-usb-ncm')
+                qmp = Mock(side_effect=replies)
+                network.attach(qmp, mode, IDENTITY, 101, 'ncm')
+                calls = qmp.call_args_list
+                self.assertEqual(calls[6].args[1]['driver'], 'morph-usb-ncm')
+                self.assertEqual(calls[12].args[1]['property'], 'x-morph-ncm-ready')
+                self.assertEqual(calls[13].args[1]['property'], 'x-morph-dhcp-ack')
+                self.assertEqual(calls[14].args[0], 'cont')
+
     def test_identity_derived_unicast_mac(self):
         mac = network.guest_mac(IDENTITY)
         self.assertRegex(mac, r'^02(:[0-9a-f]{2}){5}$')
@@ -57,6 +83,10 @@ class NetworkPolicyTests(unittest.TestCase):
                        b'x-query-network', b'x-query-usernet']
             image.write_bytes(b'\0'.join(markers) + b'\0')
             network.check_package(image)
+            with self.assertRaisesRegex(RuntimeError, 'lacks'):
+                network.check_package(image, 'ncm')
+            image.write_bytes(image.read_bytes() + b'morph-usb-ncm\0x-morph-ncm-ready\0')
+            network.check_package(image, 'ncm')
             for omitted in markers:
                 image.write_bytes(b'\0'.join(m for m in markers if m != omitted) + b'\0')
                 with self.assertRaisesRegex(RuntimeError, 'pinned QEMU'):
@@ -162,7 +192,7 @@ class NetworkPolicyTests(unittest.TestCase):
             root = Path(tmp)/'capture'
             digest = hashlib.sha256(b'synthetic').hexdigest()
             for mode in ('nat', 'isolated'):
-                for stage, label in [('attached', 'adapter attached'), ('rndis', 'RNDIS'),
+                for stage, label in [('attached', 'adapter attached'), ('rndis', 'RNDIS'), ('ncm', 'NCM'),
                                      ('dhcp-ack', 'DHCP ACK')]:
                     root.with_suffix('.log').write_text(
                         f'frame 800x600 {digest} next=action-0001.json boot=1 network={mode}:{stage}\n')

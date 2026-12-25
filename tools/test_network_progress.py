@@ -101,6 +101,19 @@ class ProgressTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Oversized'):
                 progress.summarize(root)
 
+    def test_ncm_interface_does_not_imply_a_lease_or_rndis(self):
+        row = RECORD | dict(network_adapter='ncm', ncm_data_observed=True)
+        result = progress.evidence(row, b'MORPH: RNDIS set requested\nMORPH: Ethernet gateway-arp out\n')
+        self.assertEqual(result['adapter'], 'ncm')
+        self.assertEqual(result['requests'], [])
+        self.assertEqual(result['stage'], 'data-enabled-no-ack-observed')
+        self.assertEqual(result['data_path'], ['gateway-arp-out'])
+        self.assertNotIn('rndis_data_observed', result)
+        self.assertTrue(result['ncm_data_observed'])
+        self.assertFalse(result['dhcp_ack_observed'])
+        with self.assertRaises(ValueError):
+            progress.evidence(row | dict(rndis_data_observed=True), b'')
+
     def test_missing_or_inconsistent_observations_fail_closed(self):
         for changes in (dict(network_mode='off'), dict(network_attached=1), dict(rndis_data_observed=None),
                         dict(network_attached=False, dhcp_ack_observed=True)):

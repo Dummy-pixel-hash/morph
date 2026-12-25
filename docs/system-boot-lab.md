@@ -26,7 +26,7 @@ See [offline engine upgrade](engine-upgrade.md) for the read-only plan, separate
 
 ## Optional network variant
 
-All launches start offline. The separate [network lab](network-lab.md) adds an explicit disk-only `--network isolated` or `--network nat` request after admission. The default is `off`. The existing installation's pinned QEMU is incompatible; do not replace its binaries. No networking mode is required for an offline boot.
+All launches start offline. The separate [network lab](network-lab.md) adds an explicit disk-only `--network isolated` or `--network nat` request after admission. The default is `off`. RNDIS is the default when networking is requested. The experimental `--adapter ncm` requires a package built with the NCM model. Do not replace pinned binaries in place. No networking mode is required for an offline boot.
 
 ## Interactive mode for a pinned screenshot build
 

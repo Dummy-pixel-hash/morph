@@ -9,10 +9,11 @@ from system_boot_lab import validate_action
 
 
 FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3]))?'
-                   r'(?: network=(?P<network>isolated|nat):(?P<stage>attached|rndis|dhcp-ack))?'
+                   r'(?: network=(?P<network>isolated|nat):(?P<stage>attached|rndis|ncm|dhcp-ack))?'
                    r'(?P<low_ram> low-ram)?')
 NETWORK_LABEL = {None: 'Offline setup', 'isolated': 'Isolated Ethernet', 'nat': 'IPv4 NAT'}
-NETWORK_STAGE = {'attached': 'adapter attached', 'rndis': 'RNDIS observed', 'dhcp-ack': 'DHCP ACK observed'}
+NETWORK_STAGE = {'attached': 'adapter attached', 'rndis': 'RNDIS observed', 'ncm': 'NCM interface active',
+                 'dhcp-ack': 'DHCP ACK observed'}
 
 
 def current(root):

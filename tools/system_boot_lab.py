@@ -347,8 +347,9 @@ def run_qmp(a, process, expected_start, performance=None):
     require(len(cpus) == 2 and all(x['target']=='aarch64' for x in cpus), 'Wrong CPU profile')
     gate = check_dual_gate((a.capture_dir/'launcher-stderr.log').read_bytes())
     network = getattr(a, 'network', 'off')
+    adapter = getattr(a, 'adapter', None) or 'rndis'
     network_attached = False
-    rndis_observed = False
+    data_observed = False
     dhcp_ack_observed = False
     next_network_check = 0
     reported_requests = set()
@@ -460,9 +461,9 @@ def run_qmp(a, process, expected_start, performance=None):
                     continue
                 try:
                     if not network_attached:
-                        system_network.attach(execute, network, a.network_identity, deadline)
+                        system_network.attach(execute, network, a.network_identity, deadline, adapter)
                         network_attached = True
-                        print(f'Network attached: {network} (guest driver unverified)', flush=True)
+                        print(f'Network attached: {network} ({adapter}, guest driver unverified)', flush=True)
                     else:
                         # Revision 3 exposes four one-shot markers. Keep these
                         # separate from confirmed data and DHCP observations.
@@ -472,10 +473,10 @@ def run_qmp(a, process, expected_start, performance=None):
                                 print(f'RNDIS request observed: {name}', flush=True)
                                 announced = None
                         ready, ack = system_network.observations(
-                            lambda name, args: execute(name, args, timeout=.5))
-                        if ready and not rndis_observed:
-                            rndis_observed = True
-                            print('Guest enabled RNDIS data', flush=True)
+                            lambda name, args: execute(name, args, timeout=.5), adapter)
+                        if ready and not data_observed:
+                            data_observed = True
+                            print(f'Guest enabled {adapter.upper()} data', flush=True)
                             announced = None
                         if ack:
                             dhcp_ack_observed = True
@@ -547,7 +548,7 @@ def run_qmp(a, process, expected_start, performance=None):
             index = getattr(a, 'restart_index', 0)
             suffix = f' boot={index}' if index else ''
             if network_attached:
-                stage = 'dhcp-ack' if dhcp_ack_observed else 'rndis' if rndis_observed else 'attached'
+                stage = 'dhcp-ack' if dhcp_ack_observed else adapter if data_observed else 'attached'
                 suffix += f' network={network}:{stage}'
             if memory_warning:
                 suffix += ' low-ram'
@@ -641,7 +642,9 @@ def run_qmp(a, process, expected_start, performance=None):
             'presentation':'d3d11' if d3d else 'gdi' if native_view else 'screenshot',
             'display_ready_observed':display_ready, 'graphics_stats_requested':stats,
             'network_mode':network, 'network_attached':network_attached,
-            'rndis_data_observed':rndis_observed, 'dhcp_ack_observed':dhcp_ack_observed,
+            'network_adapter':adapter if network != 'off' else None,
+            'rndis_data_observed':adapter == 'rndis' and data_observed,
+            'ncm_data_observed':adapter == 'ncm' and data_observed, 'dhcp_ack_observed':dhcp_ack_observed,
             'minimum_available_mib':minimum,'events':list(recent_events),
             'storage_pauses':storage_pauses, 'minimum_free_bytes':minimum_free,
             'ram_pauses':ram_pauses, 'stop_detail':stop_detail, 'captures':captures,
@@ -667,7 +670,7 @@ def boot_once(a, previous=None):
     if network != 'off':
         require(network in system_network.MODES and not a.iso and a.handoff,
                 'Networking requires a reviewed disk-only handoff')
-        system_network.check_network_bundle(a.qemu, a.manifest)
+        system_network.check_network_bundle(a.qemu, a.manifest, getattr(a, 'adapter', None) or 'rndis')
     require(worker_digest(a.worker) == a.worker_pin, 'Worker does not match pin')
     verify_image(a.firmware,CODE);verify_image(a.vars,ENROLLED)
     require(not a.optical_ref or a.iso, 'Optical reference requires installer media')
@@ -699,7 +702,9 @@ def boot_once(a, previous=None):
         if network != 'off':
             a.network_identity = setup_binding
         if previous is not None:
+            expected_adapter = (getattr(a, 'adapter', None) or 'rndis') if network != 'off' else None
             require(previous.get('network_mode', 'off') == network and
+                    previous.get('network_adapter') == expected_adapter and
                     previous.get('network_attached', False) is (network != 'off'),
                     'Network mode or attachment changed between boots')
             require(previous.get('engine_receipt') == receipt, 'Engine receipt changed between boots')
@@ -789,6 +794,9 @@ def run(a):
     network = getattr(a, 'network', 'off')
     require(network in system_network.MODES, 'Unknown network mode')
     require(network == 'off' or (not a.iso and a.handoff), 'Networking requires disk-only boot')
+    if getattr(a, 'adapter', None) is not None:
+        require(network != 'off', '--adapter requires an explicit network mode')
+        system_network.adapter_name(a.adapter)
     limit = a.max_restarts
     require(type(limit) is int and 0 <= limit <= 3, 'Unsupported restart limit')
     require(not limit or (a.handoff and not a.iso), 'Automatic restart requires disk-only boot')
@@ -839,6 +847,8 @@ if __name__ == '__main__':
     p.add_argument('--maximum-seconds',type=int,default=900)
     p.add_argument('--max-restarts', type=int, choices=range(4), default=0,
                    help='Disk-only: follow up to 3 verified guest resets within the same time budget')
+    p.add_argument('--adapter', choices=system_network.ADAPTERS,
+                   help='With --network isolated or nat only: rndis (default) or experimental ncm')
     p.add_argument('--network', choices=system_network.MODES, default='off',
                    help='Disk-only network lab: off (default), isolated (restricted), or nat (outbound IPv4 including LAN)')
     p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
