@@ -79,6 +79,8 @@ jobs:
                 python -B -m unittest discover -s tools -p 'test_rndis_descriptor.py'
                 clang -std=c11 -Wall -Wextra -Werror tools/test_rndis_oid.c -o oid-test.exe
                 timeout 15 ./oid-test.exe
+                clang -std=c11 -Wall -Wextra -Werror tools/test_ncm.c -o ncm-test.exe
+                timeout 15 ./ncm-test.exe
                 clang -std=c11 -Wall -Wextra -Werror tools/test_slirp_dhcp.c \
                   $(pkgconf --cflags --libs slirp) -lws2_32 -o dhcp-test.exe
                 timeout 15 ./dhcp-test.exe

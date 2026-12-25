@@ -265,6 +265,23 @@ def patch_data_handlers(model):
     return model
 
 
+def patch_ncm(model):
+    realize = 'static void usb_net_realize(USBDevice *dev, Error **errp)'
+    client = 's->nic = qemu_new_nic(&net_usbnet_info, &s->conf,'
+    init = 'static void usb_net_instance_init(Object *obj)'
+    if any(model.count(anchor) != 1 for anchor in (realize, client, init,
+            'static const USBDescIface desc_iface_cdc[]', '.ifs = desc_iface_cdc,')):
+        raise ValueError('Unexpected USB Ethernet realization or CDC layout')
+    model = model.replace(realize, 'static void morph_usb_net_realize(USBDevice *dev, NetClientInfo *info)')
+    model = model.replace(client, 's->nic = qemu_new_nic(info, &s->conf,')
+    return model.replace(init, realize + '''
+{
+    morph_usb_net_realize(dev, &net_usbnet_info);
+}
+
+''' + init)
+
+
 def patch(root):
     usb = Path(root)/'hw/usb/dev-network.c'
     slirp = Path(root)/'net/slirp.c'
@@ -307,13 +324,16 @@ def patch(root):
         s->morph_dhcp_seen = morph_dhcp_ack(buf, size, s->conf.macaddr.a);
     }
 ''' + accept)
-    model = patch_data_handlers(model)
+    model = patch_ncm(patch_data_handlers(model))
     config = '    cfg.restricted = restricted;'
     if backend.count(config) != 1 or 'cfg.disable_host_loopback' in backend:
         raise ValueError('Unexpected or already patched slirp configuration')
     register = anchor.replace('    type_register_static(&net_info);', '''    type_register_static(&net_info);
-    type_register_static(&morph_rndis_info);''')
-    model = model.replace(anchor, ADAPTER + register)
+    type_register_static(&morph_rndis_info);
+    type_register_static(&morph_ncm_info);''')
+    ncm = '\n'.join(Path(__file__).with_name(name).read_text(encoding='utf-8')
+                    for name in ('morph_ncm.h', 'qemu_usb_ncm.inc'))
+    model = model.replace(anchor, ADAPTER + ncm + '\n' + register)
     backend = backend.replace(config, '''#if !SLIRP_CHECK_VERSION(4, 9, 0)
 #error MORPH network lab requires libslirp 4.9 or newer
 #endif
