@@ -188,6 +188,18 @@ static void check_arp(USBNetState *adapter, Reply *reply, uint8_t last)
     unsigned stage = last == 2 ? MORPH_GATEWAY_ARP : MORPH_RESOLVER_ARP;
     assert(adapter->morph_data_seen & (1u << stage));
     assert(adapter->morph_data_seen & (1u << (MORPH_DATA_KINDS + stage)));
+    unsigned first = 14 + stage * 6;
+    if (!adapter->morph_dhcp_seen) {
+        assert(!(adapter->morph_data_seen & (0x3fu << first)));
+        return;
+    }
+    /* Simulate an IN read, then distinguish an unrelated target MAC without
+     * submitting the modified fixture to the stack. */
+    morph_data_stage(adapter, reply->data, reply->size, MORPH_READ);
+    assert(((adapter->morph_data_seen >> first) & 0x3f) == 0x2a);
+    reply->data[ETHER + 18] ^= 1;
+    morph_data_stage(adapter, reply->data, reply->size, MORPH_READ);
+    assert(((adapter->morph_data_seen >> first) & 0x3f) == 0x3a);
 }
 
 int main(void)
@@ -232,9 +244,12 @@ int main(void)
     check_framing();
     check_data_markers();
     USBNetState adapter = { .nic.stack = stack };
+    memcpy(adapter.conf.macaddr.a, client, sizeof(client));
+    check_arp(&adapter, &reply, 2);
+    adapter.morph_dhcp_seen = true;
     check_arp(&adapter, &reply, 2);
     check_arp(&adapter, &reply, 3);
-    assert(adapter.nic.sent == 2);
+    assert(adapter.nic.sent == 3);
     slirp_cleanup(stack);
     puts("PASS: RNDIS transfer boundaries and in-memory NAT gateway and DNS proxy ARP replies");
     return 0;

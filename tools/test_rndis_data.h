@@ -20,6 +20,8 @@ typedef struct NetQueue {
 typedef struct USBNetState {
     uint8_t out_buf[2048];
     unsigned out_ptr, morph_data_seen;
+    bool morph_dhcp_seen;
+    struct { struct { uint8_t a[6]; } macaddr; } conf;
     NetQueue nic;
 } USBNetState;
 

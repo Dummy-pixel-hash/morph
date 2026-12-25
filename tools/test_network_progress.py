@@ -52,6 +52,18 @@ class ProgressTests(unittest.TestCase):
         self.assertFalse(ack['rndis_data_observed'])
         self.assertIsNone(ack['internet_verified'])
 
+    def test_before_and_after_dhcp_are_independent_and_do_not_log_addresses(self):
+        lines = (b'MORPH: Ethernet gateway-arp read\n'
+                 b'MORPH: post-DHCP gateway out matched\n'
+                 b'MORPH: post-DHCP gateway out matched\n'
+                 b'MORPH: post-DHCP gateway read unmatched\n'
+                 b'MORPH: post-DHCP resolver in matched\n'
+                 b'MORPH: post-DHCP gateway read matched private\n')
+        self.assertEqual(progress.data_path(lines), [
+            'gateway-arp-read', 'post-dhcp-gateway-out-matched',
+            'post-dhcp-gateway-read-unmatched', 'post-dhcp-resolver-in-matched'])
+        self.assertIsNone(progress.evidence(RECORD, lines)['internet_verified'])
+
     def test_oid_outcomes_are_bounded_and_do_not_infer_driver_start(self):
         data = (b'MORPH: RNDIS set requested\nMORPH: RNDIS set filter accepted\n'
                 b'MORPH: RNDIS set filter accepted\nMORPH: RNDIS set config rejected\n'

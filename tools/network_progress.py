@@ -14,6 +14,10 @@ REQUESTS = {f'MORPH: RNDIS {name} requested'.encode('ascii'): name
 DATA_MARKERS = {f'MORPH: Ethernet {kind} {direction}'.encode('ascii'): f'{kind}-{direction}'
                 for kind in ('gateway-arp', 'resolver-arp', 'dns', 'tcp')
                 for direction in ('out', 'in', 'read')}
+DATA_MARKERS.update({f'MORPH: post-DHCP {service} {direction} {status}'.encode('ascii'):
+                     f'post-dhcp-{service}-{direction}-{status}'
+                     for service in ('gateway', 'resolver') for direction in ('out', 'in', 'read')
+                     for status in ('matched', 'unmatched')})
 DATA_MARKERS.update({b'MORPH: Ethernet framing padding': 'framing-padding',
                      b'MORPH: Ethernet framing discard': 'framing-discard'})
 OID_RESULT = re.compile(rb'MORPH: RNDIS (query|set) (filter|multicast|lookahead|config|frame-size|other) '

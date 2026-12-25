@@ -13,6 +13,37 @@ typedef enum MorphDirection {
     MORPH_OUT, MORPH_IN, MORPH_READ
 } MorphDirection;
 
+/* Compare ARP with the lab pool and NIC without retaining any addresses. A
+ * gateway probe made before the lease must not mask later resolution attempts.
+ * Bits 14..25 are separate from the original traffic and framing markers. */
+static void morph_arp_evidence(USBNetState *s, const uint8_t *arp, const uint8_t *ether,
+                               MorphDataStage stage, MorphDirection direction)
+{
+    if (!s->morph_dhcp_seen || stage > MORPH_RESOLVER_ARP || direction > MORPH_READ) {
+        return;
+    }
+    const bool out = direction == MORPH_OUT;
+    const uint8_t *local = arp + (out ? 8 : 18);
+    const uint8_t *peer = arp + (out ? 18 : 8);
+    const uint8_t *mac = s->conf.macaddr.a;
+    /* The fixed libslirp DHCP pool has 16 slots starting at 10.0.2.15.
+     * This is a consistency check, not a per-transaction correlation. */
+    uint32_t address = ldl_be_p(local + 6);
+    bool matches = address >= 0x0a00020f && address <= 0x0a00021e &&
+                   !memcmp(local, mac, 6) && !memcmp(ether + (out ? 6 : 0), mac, 6);
+    if (!out) {
+        matches = matches && !(peer[0] & 1) && !memcmp(peer, ether + 6, 6);
+    }
+    unsigned bit = 1u << (14 + stage * 6 + direction * 2 + matches);
+    if (!(s->morph_data_seen & bit)) {
+        static const char *const paths[] = { "out", "in", "read" };
+        s->morph_data_seen |= bit;
+        fprintf(stderr, "MORPH: post-DHCP %s %s %s\n",
+                stage == MORPH_GATEWAY_ARP ? "gateway" : "resolver",
+                paths[direction], matches ? "matched" : "unmatched");
+    }
+}
+
 /* Only retain fixed categories, never addresses, ports or packet contents.
  * OUT: submitted to the net queue, IN: accepted by the adapter, READ: last
  * payload bytes copied into a USB IN request. None proves Windows accepted it. */
@@ -42,6 +73,7 @@ static void morph_data_stage(USBNetState *s, const uint8_t *frame, size_t size,
         } else {
             return;
         }
+        morph_arp_evidence(s, arp, frame, stage, direction);
     } else if (type == 0x0800 && size >= 34) {
         const uint8_t *ip = frame + 14;
         size_t hdr = (ip[0] & 15) * 4;

@@ -1,6 +1,6 @@
 # Windows ARM64 networking lab (C2 / C1)
 
-**Current evidence:** the revision 4 ARM64 guest enabled RNDIS and acquired an IPv4 lease. DNS timed out and external connectivity remains unverified. Revision 5 fixes a USB framing failure reproduced offline; it has not been booted. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
+**Current evidence:** the revision 5 ARM64 guest acquired an IPv4 lease. Its gateway neighbor was incomplete, the resolver neighbor unreachable and DNS timed out. External connectivity remains unverified. Revision 5 fixes a USB framing failure reproduced offline, but that change alone did not resolve the live problem. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
 
 ## Controller policy
 
@@ -43,6 +43,12 @@ On revision 4 the controller observed a nonzero packet filter and DHCP ACK. Gues
 The previous bulk OUT path retained a USB termination byte after a packet-aligned RNDIS message. In an offline replay of a 128-byte message with a zero terminator followed by a 104-byte gateway ARP message, revision 4 delivered only the first message and retained 105 bytes. Without the terminator both messages passed. The revision 5 handler delivered both in either case, with no residue. This reproduces a specific interoperability issue; whether the Windows guest exercised that exact sequence is unknown.
 
 The MORPH-only handler now accounts for the 64-byte endpoint size, handles a trailing USB byte separately from RNDIS lengths, bounds message and payload offsets, and drops partial state on reset. The single-packet limit follows the advertised transfer model. The receive path appends a terminator for aligned messages without increasing the RNDIS message or Ethernet payload length.
+
+## Revision 5 guest evidence and the next diagnostic build
+
+Guest `netsh` reported a connected Ethernet interface, MTU 1500 and a preferred DHCP IPv4 address. The neighbor table lacked a usable link-layer address for both the gateway and resolver. The live log recorded `gateway-arp-out`, `gateway-arp-in`, `gateway-arp-read` and DHCP ACK, but no resolver ARP, DNS or TCP markers. The one-time gateway markers do not distinguish a pre-lease probe from resolution after configuration. The controller's polling order is not necessarily the guest's packet order.
+
+The next adapter adds independent `post-dhcp-{gateway,resolver}-{out,in,read}-{matched,unmatched}` markers after the adapter has seen a DHCP ACK. Matched means the local ARP address is within the fixed DHCP pool, the local Ethernet and ARP hardware addresses match the virtual NIC, and, on a reply, the sender hardware address is unicast and matches the Ethernet source. Unmatched can include a legitimate address probe. This records only category bits, not the addresses themselves. It cannot prove that Windows accepted a reply or that separate markers came from the same exchange.
 
 ## Offline DHCP and ARP check
 
