@@ -212,6 +212,59 @@ def patch_oid_handlers(model):
     return model
 
 
+def patch_data_handlers(model):
+    """Isolate full-speed USB transfer boundaries from RNDIS message lengths."""
+    def replace(old, new):
+        nonlocal model
+        if model.count(old) != 1:
+            raise ValueError('Unexpected RNDIS data handler: ' + old[:48])
+        model = model.replace(old, new)
+
+    helper = Path(__file__).with_name('morph_rndis_data.inc').read_text(encoding='utf-8')
+    replace('    unsigned morph_stages;', '    unsigned morph_stages;\n    unsigned morph_data_seen;')
+    anchor = 'static void usb_net_handle_datain(USBNetState *s, USBPacket *p)'
+    replace(anchor, helper + '\n' + anchor)
+    replace('''static void usb_net_handle_dataout(USBNetState *s, USBPacket *p)
+{''', '''static void usb_net_handle_dataout(USBNetState *s, USBPacket *p)
+{
+    if (s->morph_observe && is_rndis(s)) {
+        QEMU_BUILD_BUG_ON(sizeof(struct rndis_packet_msg_type) != MORPH_RNDIS_HEADER);
+        morph_rndis_out(s, p);
+        return;
+    }''')
+    replace('''    case RNDIS_INITIALIZE_MSG:''', '''    case RNDIS_INITIALIZE_MSG:
+        if (s->morph_observe) {
+            s->out_ptr = 0;
+        }''')
+    replace('''    case RNDIS_HALT_MSG:''', '''    case RNDIS_HALT_MSG:
+        if (s->morph_observe) {
+            s->out_ptr = 0;
+        }''')
+    replace('''static void usb_net_handle_reset(USBDevice *dev)
+{
+}''', '''static void usb_net_handle_reset(USBDevice *dev)
+{
+    USBNetState *s = USB_NET(dev);
+    if (s->morph_observe) {
+        s->out_ptr = s->in_ptr = s->in_len = 0;
+    }
+}''')
+    replace('''        /* no short packet necessary */
+        usb_net_reset_in_buf(s);''', '''        if (s->morph_observe && is_rndis(s) && s->in_len >= MORPH_RNDIS_HEADER) {
+            morph_data_stage(s, s->in_buf + MORPH_RNDIS_HEADER,
+                             s->in_len - MORPH_RNDIS_HEADER, MORPH_READ);
+        }
+        usb_net_reset_in_buf(s);''')
+    replace('''    memcpy(in_buf, buf, size);
+    s->in_len = total_size;''', '''    memcpy(in_buf, buf, size);
+    if (s->morph_observe && is_rndis(s)) {
+        morph_data_stage(s, buf, size, MORPH_IN);
+        total_size = morph_rndis_in_size(s->in_buf, sizeof(s->in_buf), total_size);
+    }
+    s->in_len = total_size;''')
+    return model
+
+
 def patch(root):
     usb = Path(root)/'hw/usb/dev-network.c'
     slirp = Path(root)/'net/slirp.c'
@@ -254,6 +307,7 @@ def patch(root):
         s->morph_dhcp_seen = morph_dhcp_ack(buf, size, s->conf.macaddr.a);
     }
 ''' + accept)
+    model = patch_data_handlers(model)
     config = '    cfg.restricted = restricted;'
     if backend.count(config) != 1 or 'cfg.disable_host_loopback' in backend:
         raise ValueError('Unexpected or already patched slirp configuration')

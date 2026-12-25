@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* In-memory DHCP exchange only. No QEMU, NIC, DNS requests or external peer. */
+/* In-memory DHCP and ARP only. No QEMU, NIC, DNS requests or external peer. */
 #include <libslirp.h>
 #include <assert.h>
 #include <stdio.h>
@@ -17,6 +17,7 @@ static uint32_t ldl_be_p(const uint8_t *p)
 }
 
 #include "morph_dhcp.inc"
+#include "test_rndis_data.h"
 
 static const uint8_t client[6] = { 2, 0, 0, 0, 0, 1 };
 static const uint8_t xid[4] = { 0x41, 0x52, 0x4d, 0x36 };
@@ -35,7 +36,7 @@ static slirp_ssize_t receive_frame(const void *data, size_t size, void *opaque)
     Reply *reply = opaque;
     assert(size >= ETHER && size <= sizeof(reply->data));
     const uint8_t *frame = data;
-    if (lduw_be_p(frame + 12) == 0x0800) {
+    if (lduw_be_p(frame + 12) == 0x0800 || lduw_be_p(frame + 12) == 0x0806) {
         assert(!reply->size);
         memcpy(reply->data, data, size);
         reply->size = size;
@@ -147,6 +148,48 @@ static void check_reply(const Reply *reply, int kind)
     assert(type && identifier);
 }
 
+/* Windows needs link-layer addresses for the two on-link virtual services.
+ * Exercise the actual NAT profile but never send a routable IP packet. */
+static void check_arp(USBNetState *adapter, Reply *reply, uint8_t last)
+{
+    /* A 128-byte message + USB terminator, then an ordinary 104-byte
+     * message on the same adapter. No padding may leak into the next header. */
+    uint8_t wire[129] = { 0 };
+    size_t length = last == 2 ? 128 : 104;
+    make_message(wire, length);
+    uint8_t *frame = wire + MORPH_RNDIS_HEADER;
+    uint8_t target[] = { 10, 0, 2, last };
+    uint8_t *arp = frame + ETHER;
+    memset(frame, 0xff, 6);
+    memcpy(frame + 6, client, 6);
+    put16(frame + 12, 0x0806);
+    put16(arp, 1);
+    put16(arp + 2, 0x0800);
+    arp[4] = 6;
+    arp[5] = 4;
+    put16(arp + 6, 1);
+    memcpy(arp + 8, client, 6);
+    memcpy(arp + 14, lease, 4);
+    memcpy(arp + 24, target, 4);
+    reply->size = 0;
+    submit_bulk(adapter, wire, length == 128 ? 129 : length);
+    assert(!adapter->out_ptr && adapter->nic.last_size == length - MORPH_RNDIS_HEADER);
+    assert(reply->size >= ETHER + 28);
+    morph_data_stage(adapter, reply->data, reply->size, MORPH_IN);
+    assert(lduw_be_p(reply->data + 12) == 0x0806);
+    assert(!memcmp(reply->data, client, 6));
+    const uint8_t *answer = reply->data + ETHER;
+    assert(!memcmp(answer, arp, 6) && lduw_be_p(answer + 6) == 2);
+    assert(!memcmp(answer + 8, reply->data + 6, 6));
+    assert(!memcmp(answer + 14, target, 4));
+    assert(!memcmp(answer + 18, client, 6));
+    assert(!memcmp(answer + 24, lease, 4));
+    assert(!morph_dhcp_ack(reply->data, reply->size, client));
+    unsigned stage = last == 2 ? MORPH_GATEWAY_ARP : MORPH_RESOLVER_ARP;
+    assert(adapter->morph_data_seen & (1u << stage));
+    assert(adapter->morph_data_seen & (1u << (MORPH_DATA_KINDS + stage)));
+}
+
 int main(void)
 {
     Reply reply = { 0 };
@@ -182,5 +225,17 @@ int main(void)
     slirp_cleanup(stack);
     printf("PASS: libslirp %s isolated DHCP discover/offer/request/ACK and MORPH observer\n",
            slirp_version_string());
+    cfg.restricted = 0;
+    cfg.disable_dns = false;
+    stack = slirp_new(&cfg, &callbacks, &reply);
+    assert(stack);
+    check_framing();
+    check_data_markers();
+    USBNetState adapter = { .nic.stack = stack };
+    check_arp(&adapter, &reply, 2);
+    check_arp(&adapter, &reply, 3);
+    assert(adapter.nic.sent == 2);
+    slirp_cleanup(stack);
+    puts("PASS: RNDIS transfer boundaries and in-memory NAT gateway and DNS proxy ARP replies");
     return 0;
 }
