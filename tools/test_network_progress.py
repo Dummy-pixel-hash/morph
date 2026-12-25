@@ -63,6 +63,19 @@ class ProgressTests(unittest.TestCase):
         self.assertFalse(result['rndis_data_observed'])
         self.assertNotIn('private', json.dumps(result))
 
+    def test_only_fixed_data_categories_are_emitted(self):
+        data = (b'MORPH: Ethernet framing padding\r\nMORPH: Ethernet gateway-arp out\n'
+                b'MORPH: Ethernet gateway-arp in\nMORPH: Ethernet gateway-arp read\n'
+                b'MORPH: Ethernet dns out\nMORPH: Ethernet dns out\n'
+                b'MORPH: Ethernet dns in private\nMORPH: Ethernet unknown read\n'
+                b'MORPH: Ethernet framing discard\nMORPH: Ethernet tcp read\n')
+        result = progress.evidence(RECORD | dict(rndis_data_observed=True, dhcp_ack_observed=True), data)
+        self.assertEqual(result['data_path'], ['framing-padding', 'gateway-arp-out', 'gateway-arp-in',
+                                               'gateway-arp-read', 'dns-out', 'framing-discard', 'tcp-read'])
+        self.assertNotIn('private', json.dumps(result))
+        self.assertIsNone(result['internet_verified'])
+        self.assertEqual(progress.data_path(b''), [])
+
     def test_read_only_summary_of_old_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -98,7 +111,12 @@ class ProgressTests(unittest.TestCase):
                     if clock.return_value == 102:
                         output.write(b'MORPH: RNDIS initialize requested\n')
                     if clock.return_value == 106:
-                        output.write(b'MORPH: RNDIS halt requested\nMORPH: native ramfb close requested\n')
+                        output.write(b'MORPH: Ethernet resolver-arp out\n')
+                    if clock.return_value == 108:
+                        output.write(b'MORPH: Ethernet resolver-arp in\n')
+                    if clock.return_value == 110:
+                        output.write(b'MORPH: Ethernet resolver-arp read\n'
+                                     b'MORPH: RNDIS halt requested\nMORPH: native ramfb close requested\n')
             stack.enter_context(patch.object(lab.time, 'sleep', side_effect=advance))
             stack.enter_context(patch.object(lab, 'available_mib', return_value=4096))
             stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=50<<30)))
@@ -112,7 +130,7 @@ class ProgressTests(unittest.TestCase):
             process.poll.return_value = None
             process.wait.return_value = 0
             replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2,
-                       *([{'running': True}] * 3), {}, {}]
+                       *([{'running': True}] * 5), {}, {}]
             process.stdout = [json.dumps({'QMP': {}})] + [
                 json.dumps({'id': i, 'return': value}) for i, value in enumerate(replies, 1)]
             result = lab.run_qmp(args, process, 1)
@@ -121,5 +139,9 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(output.getvalue().count('RNDIS request observed: initialize'), 1)
             self.assertEqual(result['reason'], 'operator-stop')
             self.assertEqual(result['network_progress']['requests'], ['initialize', 'halt'])
+            self.assertEqual(output.getvalue().count('Ethernet observed: resolver-arp-out'), 1)
+            self.assertIn('Ethernet observed: resolver-arp-in', output.getvalue())
+            self.assertEqual(result['network_progress']['data_path'],
+                             ['resolver-arp-out', 'resolver-arp-in', 'resolver-arp-read'])
             self.assertEqual(result['network_progress']['stage'], 'dhcp-ack-observed')
             self.assertEqual(result['captures'], 0)

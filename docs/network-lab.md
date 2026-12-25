@@ -1,6 +1,6 @@
 # Windows ARM64 networking lab (C2 / C1)
 
-**First NAT trial:** the controller confirmed attachment of the user-mode backend and the virtual adapter on a live ARM64 guest. No RNDIS data state or DHCP acknowledgement was observed, and Windows Setup could not advance. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
+**Current evidence:** the revision 4 ARM64 guest enabled RNDIS and acquired an IPv4 lease. DNS timed out and external connectivity remains unverified. Revision 5 fixes a USB framing failure reproduced offline; it has not been booted. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
 
 ## Controller policy
 
@@ -28,17 +28,25 @@ The revised model copies the RNDIS configuration and interface table, advertises
 
 The next build accepts the standard zero-length halt clear and two-byte endpoint status query only for those three addresses in the RNDIS configuration. It preserves the USB serial, device revision, MAC, other endpoints and protocol state. An unsupported device-qualifier query on this full-speed-only model is separate from endpoint halt handling. The adapter emits a one-time marker for each RNDIS initialize, query, set or halt command that reaches the dispatcher, without logging command payloads. These markers do not imply successful completion. The synthetic endpoint fixture and static package checks passed; live behavior remains unverified.
 
-## Revision 3 guest evidence and revision 4 candidate
+## Revision 3 and 4 guest evidence
 
 In the revision 3 NAT trial the previous endpoint clear failures disappeared. The guest issued RNDIS initialize, query and set commands, including after a guest-requested restart. Windows `pnputil` showed a Microsoft **Remote NDIS Compatible Device**, `rndiscmp.inf`, Code 10 (`CM_PROB_FAILED_START`), status `0xC0000001`. This establishes driver selection, not successful startup. The status is generic. Neither data activation nor DHCP ACK was observed. The Setup prompt does not establish a missing driver.
 
 Revision 4 addresses candidate interoperability problems in the MORPH-only OID path. The pinned upstream path rejected a zero-length buffer positioned at the end of a request, including an empty multicast list, and could queue a SET completion before validation. The candidate validates against the declared message length first, uses a 1500-byte maximum Ethernet payload, implements lookahead, returns a four-byte MAC options value, and round-trips multicast lists in six-byte entries. It does not report success for unsupported configuration requests. Whether any of these caused the guest failure is unknown.
 
-`oid_results` reports fixed query/set categories and handler decisions once per category and outcome. An accepted packet filter may be zero (disabled); only the separate data-state observation means the filter was sampled enabled. No raw values or multicast addresses are recorded. The candidate requires an approved engine change and live driver check before any claim of a fix.
+`oid_results` reports fixed query/set categories and handler decisions once per category and outcome. An accepted packet filter may be zero (disabled); only the separate data-state observation means the filter was sampled enabled. No raw values or multicast addresses are recorded.
 
-## Offline DHCP check
+On revision 4 the controller observed a nonzero packet filter and DHCP ACK. Guest diagnostics showed the expected address, on-link subnet, DNS server and default route, but no dynamic ARP entries for the gateway or resolver at the time of inspection. The direct-IP HTTPS command was visible without a result, so it establishes neither success nor failure. A missing neighbor entry alone does not prove packets were dropped by the VM.
 
-`tools/test_slirp_dhcp.c` sends a synthetic DHCP DISCOVER and REQUEST directly to an in-memory restricted libslirp stack. It checks the OFFER and ACK independently, then checks the production `morph_dhcp_ack` observer against the real replies, a different client MAC and truncated inputs. The fixture has no guest, physical NIC or network peer; DNS and IPv6 are disabled and unexpected poll socket registration fails the test. It does not test Windows, the USB transport, DNS forwarding or internet access.
+## Revision 5: USB framing and passive path markers
+
+The previous bulk OUT path retained a USB termination byte after a packet-aligned RNDIS message. In an offline replay of a 128-byte message with a zero terminator followed by a 104-byte gateway ARP message, revision 4 delivered only the first message and retained 105 bytes. Without the terminator both messages passed. The revision 5 handler delivered both in either case, with no residue. This reproduces a specific interoperability issue; whether the Windows guest exercised that exact sequence is unknown.
+
+The MORPH-only handler now accounts for the 64-byte endpoint size, handles a trailing USB byte separately from RNDIS lengths, bounds message and payload offsets, and drops partial state on reset. The single-packet limit follows the advertised transfer model. The receive path appends a terminator for aligned messages without increasing the RNDIS message or Ethernet payload length.
+
+## Offline DHCP and ARP check
+
+`tools/test_slirp_dhcp.c` sends a synthetic DHCP DISCOVER and REQUEST directly to an in-memory restricted libslirp stack. It checks the OFFER and ACK independently, then checks the production `morph_dhcp_ack` observer against the real replies, a different client MAC and truncated inputs. It then recreates the stack with the lab's IPv4 NAT settings and submits synthetic gateway and resolver ARP requests through the production RNDIS OUT helper with stubbed USB and queue interfaces. The test checks both libslirp replies, including the second request after a padded transfer. It sends no routable IP packets in NAT mode. Unexpected poll socket registration fails the test. This does not test Windows, the actual USB controller, DNS forwarding or internet access.
 
 In the Windows CLANGARM64 development shell, with libslirp 4.9+ available through pkgconf:
 
@@ -48,7 +56,7 @@ clang -std=c11 -Wall -Wextra -Werror tools/test_slirp_dhcp.c \
 timeout 15 ./target/dhcp-test.exe
 ```
 
-The local check with the revision 3 package's libslirp 4.9.8 and the lab subnet passed. Network build variants also run this fixture and the USB endpoint/descriptor checks before compiling QEMU.
+The local checks with libslirp 4.9.8 and the lab subnet passed. Network build variants also run this fixture and the USB endpoint/descriptor checks before compiling QEMU.
 
 ## Read-only package preflight
 
@@ -86,5 +94,7 @@ The command reads only the selected result and launcher log. It returns fixed la
 | `initialize-requested`, `query-requested`, `set-requested` | The USB command reached the dispatcher. Check for a later data-enabled observation; the request is not a successful reply. |
 | `data-enabled-no-ack-observed` | The filter was sampled active. Check DHCP and delivery to the virtual adapter separately. |
 | `dhcp-ack-observed` | Check Windows address configuration, DNS and routing. The observer cannot establish any of them. |
+
+For revision 5, `data_path` includes at most one marker per category and direction. `gateway-arp` and `resolver-arp` refer only to the two virtual services. `dns` means UDP to or from the virtual DNS port; `tcp` means an IPv4 TCP packet. `out` means offered to the backend, `in` means buffered by the adapter, and `read` means copied into USB IN requests. These are independent milestones, not matched request/response pairs or proof of guest receipt. `framing-padding` and `framing-discard` indicate that a terminator or invalid transfer was observed. Live controller output continues to report these events after DHCP without additional QMP requests. Older captures have no data-path markers.
 
 `internet_verified` stays null: no external connectivity probe runs. A successful attachment alone is insufficient. Do not bypass a missing driver or Windows network requirement.

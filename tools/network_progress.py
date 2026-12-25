@@ -11,6 +11,11 @@ import re
 
 REQUESTS = {f'MORPH: RNDIS {name} requested'.encode('ascii'): name
             for name in ('initialize', 'query', 'set', 'halt')}
+DATA_MARKERS = {f'MORPH: Ethernet {kind} {direction}'.encode('ascii'): f'{kind}-{direction}'
+                for kind in ('gateway-arp', 'resolver-arp', 'dns', 'tcp')
+                for direction in ('out', 'in', 'read')}
+DATA_MARKERS.update({b'MORPH: Ethernet framing padding': 'framing-padding',
+                     b'MORPH: Ethernet framing discard': 'framing-discard'})
 OID_RESULT = re.compile(rb'MORPH: RNDIS (query|set) (filter|multicast|lookahead|config|frame-size|other) '
                         rb'(accepted|rejected)')
 CONTROL = re.compile(rb'usbnet: failed control transaction: request 0x([0-9a-f]{1,4}) '
@@ -20,6 +25,11 @@ CONTROL = re.compile(rb'usbnet: failed control transaction: request 0x([0-9a-f]{
 def requests_seen(stderr):
     """Keep first-seen order; the markers are not per-command counters."""
     return list(dict.fromkeys(REQUESTS[line] for line in stderr.splitlines() if line in REQUESTS))
+
+
+def data_path(stderr):
+    """First observations at USB boundaries, not a trace of individual packets."""
+    return list(dict.fromkeys(DATA_MARKERS[line] for line in stderr.splitlines() if line in DATA_MARKERS))
 
 
 def oid_results(stderr):
@@ -78,7 +88,7 @@ def evidence(record, stderr):
     else:
         stage = 'adapter-attached-only'
     return {'mode': mode, 'stage': stage, 'requests': requests,
-            'oid_results': oid_results(stderr),
+            'oid_results': oid_results(stderr), 'data_path': data_path(stderr),
             'failed_usb_controls': failures, 'rndis_data_observed': ready,
             'dhcp_ack_observed': ack, 'internet_verified': None}
 

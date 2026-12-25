@@ -352,6 +352,8 @@ def run_qmp(a, process, expected_start, performance=None):
     dhcp_ack_observed = False
     next_network_check = 0
     reported_requests = set()
+    reported_data = set()
+    network_log_size = 0
     print(f'PASS: bound offline ARM64 profile, gate attempt {gate}, initial allocation {allocated}', flush=True)
 
     native_view = getattr(a, 'native_view', False)
@@ -440,6 +442,15 @@ def run_qmp(a, process, expected_start, performance=None):
                     action_index += 1
                 announced = None
                 print('Resources recovered: resumed the same guest.', flush=True)
+            # Passive USB milestones can arrive long after DHCP. Reuse the
+            # launcher log already read for the guards; no extra QMP polling.
+            if network_attached and len(stderr) != network_log_size:
+                network_log_size = len(stderr)
+                for marker in network_progress.data_path(stderr):
+                    if marker not in reported_data:
+                        reported_data.add(marker)
+                        print(f'Ethernet observed: {marker}', flush=True)
+                        announced = None
             # The launcher always starts with -nic none. Only this explicitly
             # requested disk session may add a NIC, before presenting input.
             if (network != 'off' and not dhcp_ack_observed and time.monotonic() >= next_network_check
