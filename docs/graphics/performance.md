@@ -19,3 +19,7 @@ Top-level keys: `morph_graphics: 1`, `scope: "host"`, `counters` (object), `boun
 | minimized_us / occluded_us | Separate state durations; overlaps possible, do not sum to infer unique idle time |
 
 Histogram keys: `prepare_us` (host refresh/update, comparison, publish), `input_queue_us` (accepted event enqueue to main-loop delivery; coalesced/discarded events excluded), `present_submit_us` (host presentation work through API return; backend boundaries differ), `present_interval_us` (between successful submissions, includes idle gaps), `init_us` (D3D device/swap-chain initialization). A histogram is bounded, not a trace. Output is **not** guest rendering time, GPU completion or panel display time. On matched workloads compare unique guest-content sequence, observed display time, CPU, memory and tail latency; details and experimental controls are in [the decision record](../research/gpu-acceleration.md).
+
+## Snapshot copy work
+
+The snapshot copies contiguous dirty rows in one `memcpy` per band while holding the mailbox lock. In the 1920×1080 CPU fixture (`tools/test_morph_frame.c`), initial synchronization goes from 1,080 copy calls to one. Coalescing a 720-row pane scroll and a four-row status update goes from 724 calls to two, with the same 5,560,320 bytes copied and the same damage mask. These are copy-call counts, not measured latency or frame rates.

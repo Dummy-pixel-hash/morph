@@ -154,12 +154,19 @@ static MorphTake morph_frame_take(MorphFrame *f, MorphSnapshot *s)
     size_t copied = 0;
     morph_add(f->stats, MS_COALESCE, f->sequence - s->sequence - 1);
     memset(&s->damage, 0, sizeof(s->damage));
+    /* Copy contiguous bands, not individual rows, under the mailbox lock.
+     * The inner loop stops at the first clean row (or the frame end). */
     for (int y = 0; y < f->height; ++y) {
-        if (all || morph_dirty(&f->damage, y)) {
-            memcpy(s->pixels + row * y, f->pixels + row * y, row);
-            morph_mark(&s->damage, y);
-            copied += row;
+        if (!all && !morph_dirty(&f->damage, y)) {
+            continue;
         }
+        int first = y;
+        do {
+            morph_mark(&s->damage, y++);
+        } while (y < f->height && (all || morph_dirty(&f->damage, y)));
+        size_t offset = row * first, bytes = row * (y - first);
+        memcpy(s->pixels + offset, f->pixels + offset, bytes);
+        copied += bytes;
     }
     morph_add(f->stats, MS_COPY, copied);
     morph_gauge(f->stats, MS_MEM_SNAPSHOT, s->capacity);

@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <windows.h>
 /* Isolated fault injection: no memory pressure or global allocator changes. */
 static int fail_commit;
@@ -11,8 +13,18 @@ static LPVOID fixture_alloc(LPVOID base,SIZE_T size,DWORD type,DWORD protect)
     if (fail_commit && type == MEM_COMMIT) { return NULL; }
     return VirtualAlloc(base,size,type,protect);
 }
+/* Count the explicit copies in the mailbox, without timing them. */
+static size_t copy_calls, copy_bytes;
+static void *fixture_copy(void *dst, const void *src, size_t bytes)
+{
+    ++copy_calls;
+    copy_bytes += bytes;
+    return memcpy(dst, src, bytes);
+}
 #define VirtualAlloc fixture_alloc
+#define memcpy fixture_copy
 #include "morph_frame.h"
+#undef memcpy
 #undef VirtualAlloc
 
 static DWORD WINAPI try_publish(void *opaque)
@@ -79,6 +91,40 @@ static void test_latest_snapshot(void)
     morph_snapshot_destroy(&s); morph_frame_destroy(&f);
 }
 
+/* Simulate scrolling one pane and updating a bottom status strip between
+ * snapshots. Keep the padded source and packed snapshot strides distinct. */
+static void test_snapshot_band_copies(void)
+{
+    enum { w = 1920, h = 1080, row = w * 4, stride = row + 16,
+           scroll_top = 160, scroll_end = 880, step = 24, status_top = h - 4 };
+    MorphFrame f = {0}; MorphSnapshot s = {0};
+    uint8_t *src = malloc((size_t)h * stride);
+    assert(src);
+    memset(src, 0x1f, (size_t)h * stride);
+    for (int y = 0; y < h; ++y) { memset(src + y * stride, y % 251, row); }
+    assert(morph_frame_publish(&f, src, w, h, stride));
+    copy_calls = copy_bytes = 0;
+    assert(morph_frame_take(&f, &s) == MORPH_TAKEN);
+    assert(copy_calls == 1 && copy_bytes == (size_t)h * row);
+
+    memmove(src + scroll_top * stride, src + (scroll_top + step) * stride,
+            (scroll_end - scroll_top - step) * stride);
+    memset(src + (scroll_end - step) * stride, 0xff, step * stride);
+    assert(morph_frame_publish(&f, src, w, h, stride));
+    memset(src + status_top * stride, 0xff, (h - status_top) * stride);
+    assert(morph_frame_publish(&f, src, w, h, stride));
+    copy_calls = copy_bytes = 0;
+    assert(morph_frame_take(&f, &s) == MORPH_TAKEN && s.sequence == 3);
+    assert(copy_calls == 2);
+    assert(copy_bytes == (size_t)(scroll_end - scroll_top + h - status_top) * row);
+    for (int y = 0; y < h; ++y) {
+        bool changed = (y >= scroll_top && y < scroll_end) || y >= status_top;
+        assert(morph_dirty(&s.damage, y) == changed);
+        assert(memcmp(s.pixels + y * row, src + y * stride, row) == 0);
+    }
+    morph_snapshot_destroy(&s); morph_frame_destroy(&f); free(src);
+}
+
 static void test_allocation_failure(void)
 {
     uint8_t px[32]={0};
@@ -113,7 +159,8 @@ static void test_histogram(void)
 
 int main(void)
 {
-    test_latest_snapshot(); test_allocation_failure(); test_histogram();
+    test_latest_snapshot(); test_snapshot_band_copies();
+    test_allocation_failure(); test_histogram();
     MorphFrame frame = { 0 };
     uint8_t padded[] = { 1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99,
                          9, 10, 11, 12, 13, 14, 15, 16 };
