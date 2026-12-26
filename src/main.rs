@@ -185,6 +185,17 @@ struct NativeDisplay {
     view: bool,
     d3d11: bool,
     stats: bool,
+    firmware_menu: bool,
+}
+
+impl NativeDisplay {
+    fn configure_menu(self, cmd: &mut Command) {
+        if self.firmware_menu {
+            // ArmVirt's QemuBootOrderLib reads these via fw_cfg. No keys,
+            // boot order, firmware image or resolution are supplied here.
+            cmd.args(["-boot", "menu=on,splash-time=10000"]);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +219,7 @@ impl<'a> BootMedia<'a> {
 
     fn framebuffer(self, display: NativeDisplay) -> Result<String, String> {
         if !display.view {
-            if display.d3d11 || display.stats {
+            if display.d3d11 || display.stats || display.firmware_menu {
                 return Err("Graphics options require --experimental-native-view".into());
             }
             return Ok("ramfb".into());
@@ -483,6 +494,7 @@ fn boot_test(
         "-device",
         "usb-tablet",
     ]);
+    display.configure_menu(&mut cmd);
     media.configure_optical(&mut cmd, iso.as_deref());
     // The guest must exit on its first reboot instead of resetting WHPX in
     // place. The next process rechecks the dual-vCPU clock and bound identity.
@@ -688,6 +700,9 @@ fn run() -> Result<(), String> {
                     Some("--experimental-native-view") if !display.view => display.view = true,
                     Some("--experimental-native-d3d11") if !display.d3d11 => display.d3d11 = true,
                     Some("--experimental-graphics-stats") if !display.stats => display.stats = true,
+                    Some("--experimental-firmware-menu") if !display.firmware_menu => {
+                        display.firmware_menu = true
+                    }
                     Some("--private-disk") if !private_disk => private_disk = true,
                     Some("--dynamic-disk") if !private_disk => {
                         dynamic = true;
@@ -867,11 +882,12 @@ mod tests {
     #[test]
     fn native_view_is_explicit_and_disk_only() {
         let iso = Path::new("sample.iso");
-        for flags in 0..8 {
+        for flags in 0..16 {
             let display = NativeDisplay {
                 view: flags & 1 != 0,
                 d3d11: flags & 2 != 0,
                 stats: flags & 4 != 0,
+                firmware_menu: flags & 8 != 0,
             };
             for media in [BootMedia::Smoke(iso), BootMedia::Install(iso)] {
                 assert_eq!(media.framebuffer(display).is_ok(), flags == 0);
@@ -886,6 +902,14 @@ mod tests {
                 assert!(device.starts_with("ramfb,id=morph-ramfb,x-morph-view=on"));
                 assert_eq!(device.contains(",x-morph-d3d11=on"), display.d3d11);
                 assert_eq!(device.contains(",x-morph-stats=on"), display.stats);
+                let mut cmd = Command::new("qemu");
+                display.configure_menu(&mut cmd);
+                let args: Vec<_> = cmd.get_args().collect();
+                if display.firmware_menu {
+                    assert_eq!(args, ["-boot", "menu=on,splash-time=10000"]);
+                } else {
+                    assert!(args.is_empty());
+                }
             }
         }
     }

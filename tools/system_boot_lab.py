@@ -260,6 +260,8 @@ def binary_recipe(a, handles, binding):
             command.append('--experimental-native-d3d11')
         if stats:
             command.append('--experimental-graphics-stats')
+        if getattr(a, 'firmware_menu', False) and not getattr(a, 'restart_index', 0):
+            command.append('--experimental-firmware-menu')
     return command
 
 
@@ -874,6 +876,8 @@ def run(a):
     system_graphics.options(a)
     require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
+    require(not getattr(a, 'firmware_menu', False) or (a.native_input and a.handoff),
+            'Firmware menu requires disk-only --native-view --native-input')
     require(not getattr(a, 'interactive', False) or not (a.iso or a.native_view),
             'Interactive viewer requires disk-only boot without native view')
     network = getattr(a, 'network', 'off')
@@ -943,6 +947,7 @@ if __name__ == '__main__':
     p.add_argument('--interactive', action='store_true', help='Adaptive disk-only PPM viewer with early RAM pause')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
+    p.add_argument('--firmware-menu', action='store_true', help='Allow 10 seconds for Esc/F2 on the first native disk boot; no automatic key presses')
     p.add_argument('--native-d3d11', action='store_true', help='Hardware D3D11 host presentation with --native-view; no fallback')
     p.add_argument('--graphics-stats', action='store_true', help='Save native host presentation counters in graphics.json')
     a=p.parse_args()

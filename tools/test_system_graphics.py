@@ -31,6 +31,21 @@ class GraphicsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'disk-only'):
                 lab.run(args)
 
+    def test_menu_only_on_first_interactive_disk_boot(self):
+        args = SimpleNamespace(morph='morph.exe', qemu='qemu.exe', vm='win11-lab-test',
+                               firmware='code.fd', vars='template.fd', manifest='a'*64,
+                               iso=None, handoff=Path('result.json'), native_view=True,
+                               native_input=False, firmware_menu=True)
+        with self.assertRaisesRegex(RuntimeError, 'Firmware menu'):
+            lab.run(args)
+        args.native_input = True
+        self.assertIn('--experimental-firmware-menu', lab.binary_recipe(args, (12, 13), []))
+        args.restart_index = 1
+        self.assertNotIn('--experimental-firmware-menu', lab.binary_recipe(args, (12, 13), []))
+        args.iso = 'install.iso'
+        with self.assertRaisesRegex(RuntimeError, 'disk-only'):
+            lab.run(args)
+
     def test_new_properties_do_not_imply_hardware_support(self):
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp)/'synthetic.bin'

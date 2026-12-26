@@ -14,6 +14,7 @@ typedef struct MorphView {
     HWND render_hwnd; /* immutable for the render worker lifetime */
     SRWLOCK geometry_lock;
     int display_w, display_h;
+    gint size_changed;
     HANDLE stop;
     gint refs;
     gint visible;
@@ -61,8 +62,14 @@ static void morph_view_unref(MorphView *view)
 static void morph_displayed(MorphView *v, uint64_t generation)
 {
     AcquireSRWLockExclusive(&v->geometry_lock);
-    v->display_w = generation ? v->snapshot.width : 0;
-    v->display_h = generation ? v->snapshot.height : 0;
+    int w = generation ? v->snapshot.width : 0;
+    int h = generation ? v->snapshot.height : 0;
+    if (v->display_w != w || v->display_h != h) {
+        v->display_w = w;
+        v->display_h = h;
+        g_atomic_int_set(&v->size_changed, 1);
+        SetEvent(v->changed);
+    }
     if (morph_input_generation(&v->input) != generation) {
         AcquireSRWLockExclusive(&v->input.lock);
         InterlockedExchange64(&v->input.displayed_generation, (LONG64)generation);
@@ -145,6 +152,22 @@ static void morph_request_paste(HWND hwnd, MorphInput *input)
     }
 }
 
+static void morph_view_title(HWND hwnd, MorphView *v)
+{
+    if (g_atomic_int_get(&v->presentation_failed)) { return; }
+    AcquireSRWLockShared(&v->geometry_lock);
+    int w = v->display_w, h = v->display_h;
+    ReleaseSRWLockShared(&v->geometry_lock);
+    const WCHAR *mode = g_atomic_int_get(&v->input.ready) ? L"local input" : L"view only";
+    WCHAR title[128];
+    if (w && h) {
+        swprintf(title, G_N_ELEMENTS(title), L"MORPH - ARM64  %d x %d  (%ls)", w, h, mode);
+    } else {
+        swprintf(title, G_N_ELEMENTS(title), L"MORPH - ARM64 (%ls)", mode);
+    }
+    SetWindowTextW(hwnd, title);
+}
+
 static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                                            WPARAM wp, LPARAM lp)
 {
@@ -180,9 +203,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             if (!g_atomic_int_get(&input->ready)) {
                 morph_cancel_capture(hwnd, input);
             }
-            if (g_atomic_int_get(&view->presentation_failed)) { return 0; }
-            SetWindowTextW(hwnd, g_atomic_int_get(&input->ready) ?
-                           L"MORPH - ARM64 (local input)" : L"MORPH - ARM64 (view only)");
+            morph_view_title(hwnd, view);
             return 0;
         case WM_KILLFOCUS:
         case WM_CANCELMODE:
@@ -504,7 +525,8 @@ static gpointer morph_window_thread(gpointer opaque)
                 if (IsWindow(hwnd)) { morph_cancel_capture(hwnd,&view->input); ShowWindow(hwnd,SW_HIDE); }
             }
         } else if (!closing && result==WAIT_OBJECT_0+1) {
-            if (ready != !!g_atomic_int_get(&view->input.ready)) {
+            if (g_atomic_int_exchange(&view->size_changed, 0) ||
+                ready != !!g_atomic_int_get(&view->input.ready)) {
                 ready=!!g_atomic_int_get(&view->input.ready);
                 SendMessageW(hwnd,MORPH_INPUT_STATE,0,0);
             }

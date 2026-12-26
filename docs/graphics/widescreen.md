@@ -1,4 +1,18 @@
-# Widescreen guest mode (build-only)
+# Guest resolution and widescreen modes
+
+## Pick a firmware mode on a later, authorized boot
+
+Windows running on the firmware framebuffer may show only one mode. Enlarging the host window or using `Ctrl+Alt+Enter` scales that image. It does not change the pixel dimensions Windows sees.
+
+With a matching launcher, add `--firmware-menu` to the disk-only `--native-view --native-input` controller profile. This requests a ten-second [EDK2 boot menu wait](https://github.com/tianocore/edk2/blob/3d244c3b364bd4e21261380662186d064659161c/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c) on the first boot only. It does not send keys or choose a mode.
+
+1. Focus the viewer once local input is armed. Press **Esc** or **F2** during firmware startup. Select **EFI Firmware Setup** if a boot picker appears.
+2. Look under **Device Manager → OVMF Platform Configuration → Change Preferred Resolution for Next Boot**. The original RAMFB table offers at most **1024×768**. If the option is missing, exit without saving.
+3. Only if you intend to save the guest's firmware preference, choose an offered mode and **Commit Changes and Exit**. Leave all security and boot-order settings alone. On the next approved cold boot check the viewer's reported pixel size and Windows Display settings. The OS may retain or change the firmware mode.
+
+This path is source-checked, not verified on the installed VM. Live Windows mode switching requires a compatible guest display driver. No firmware or variable file should be edited from the host.
+
+## Separate wide firmware recipe (build-only)
 
 `firmware-lab.yml` already accepts `workflow_dispatch` with `variants` set to `["sp804-secure-wide"]`. The default remains `["sp804"]`. The wide recipe keeps the `sp804-secure` timer patch and Secure Boot/TPM build flags. It adds GOP modes without changing early RAMFB startup.
 
