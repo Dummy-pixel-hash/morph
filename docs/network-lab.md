@@ -1,6 +1,6 @@
 # Windows ARM64 networking lab (C2 / C1)
 
-**Current evidence:** the revision 5 ARM64 guest acquired an IPv4 lease. Its gateway neighbor was incomplete, the resolver neighbor unreachable and DNS timed out. External connectivity remains unverified. Revision 5 fixes a USB framing failure reproduced offline, but that change alone did not resolve the live problem. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
+**Current evidence:** revision 6 reached bidirectional DNS and TCP traffic at the virtual CDC-NCM adapter on two Windows ARM64 boots. Application-level internet connectivity remains unverified. Revision 5 acquired a lease over RNDIS but its gateway neighbor was incomplete, the resolver neighbor unreachable and DNS timed out. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
 
 ## Controller policy
 
@@ -56,7 +56,11 @@ The network build includes `morph-usb-ncm` as a separate USB model. Its communic
 
 The implementation uses CDC-NCM 1.0 NTB16 without CRC, with full-speed and high-speed USB descriptors. The alternate data interface starts inactive. `x-morph-ncm-ready` means Windows selected data alternate setting 1, not that it has an IP address. Each direction has a separate bounded 16 KiB buffer. Guest submissions may contain up to 16 Ethernet datagrams in a single pointer table. The decoder validates the complete table, bounds and overlap before sending any frame. Host replies use one datagram per block with a short-transfer terminator when needed. These are packet sizes and protocol capabilities, not throughput measurements.
 
-Revision 6 is staged separately, not installed. Its ARM64 binary and model markers were checked without executing QEMU. For a separately approved trial, start with `--network isolated --adapter ncm` on an eligible package, then check `ncm_data_observed` and `dhcp_ack_observed`. Restricted mode is not an internet test. NAT requires its own explicit choice. Failed model checks never select RNDIS as a fallback. The current revision 5 installation still requires an approved engine change before using this adapter.
+For a separately approved trial, use `--network isolated --adapter ncm` on an eligible package to check `ncm_data_observed` and `dhcp_ack_observed`. Restricted mode is not an internet test. NAT requires its own explicit choice. Failed model checks never select RNDIS as a fallback.
+
+On December 26 the upgraded Windows ARM64 installation ran with `--network nat --adapter ncm`, native D3D11 and focused input. On both the initial boot and the subsequent cold restart, Windows activated the data interface. The adapter observed a DHCP ACK, matching post-lease ARP traffic for both virtual services, and outbound, inbound and USB-read markers for DNS and TCP. Neither boot recorded failed USB controls. No hostname lookup result, HTTP response or OOBE completion was verified.
+
+The first boot ended in a verified guest reset. The restarted session ended under the host RAM safeguard with a 955 MiB minimum, not a guest shutdown or a storage failure. Do not treat this as a sustained stability or throughput benchmark.
 
 ## Offline DHCP and ARP check
 
