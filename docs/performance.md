@@ -27,6 +27,10 @@ Physical device assignment is later research, not a prerequisite for display or 
 
 For later comparisons, keep the build, firmware, vCPU/RAM, backing disk, power mode and screen workload constant. Separate boot, idle and interaction windows. Record stop reason and guard activity alongside the measurements. Never treat a resource stop as a completed benchmark.
 
+## A4: controller event memory
+
+The QMP reader keeps the last 32 events and counts every `SHUTDOWN` before discarding older entries. Events no longer accumulate in the reply queue during frame preparation or pauses. The offline restart fixture feeds 4,098 events around four replies; only the greeting, replies and EOF enter the queue (6 puts instead of 4,104). The duplicate shutdown still disqualifies a restart. This bounds pending event history, not guest RAM or total host memory. It does not establish that event bursts caused the observed low-memory pauses.
+
 ## B1: native display preview
 
 The default system controller still uses QMP `screendump`. It hashes each fresh capture but reuses the last published PNG and its dimensions if the pixels and header are identical. A new input number is announced independently of image publication, including after a rejected action. This cuts redundant work on unchanged screens; it is not a real-time display backend.

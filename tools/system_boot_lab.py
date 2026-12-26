@@ -331,9 +331,16 @@ def run_qmp(a, process, expected_start, performance=None):
             for line in process.stdout:
                 received = True
                 try:
-                    messages.put(json.loads(line))
+                    message = json.loads(line)
                 except ValueError:
-                    pass
+                    continue
+                # Fold asynchronous events into the bounded history immediately,
+                # even while the controller sleeps or prepares a frame. Only this
+                # reader writes the history; the controller reads it after join.
+                if isinstance(message, dict) and 'event' in message:
+                    remember(message)
+                else:
+                    messages.put(message)
             empty_stream = not received
         finally:
             messages.put(None)
@@ -342,16 +349,14 @@ def run_qmp(a, process, expected_start, performance=None):
     reader.start()
 
     def receive(deadline):
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise queue.Empty
-            message = messages.get(timeout=remaining)
-            if message is None:
-                raise EOFError('QMP closed')
-            if 'event' not in message:
-                return message
-            remember(message)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise queue.Empty
+        message = messages.get(timeout=remaining)
+        if message is None:
+            raise EOFError('QMP closed')
+        require(isinstance(message, dict), 'Expected a QMP object')
+        return message
 
     def execute(name, arguments=None, *, timeout=12):
         nonlocal serial
@@ -680,10 +685,6 @@ def run_qmp(a, process, expected_start, performance=None):
     # the exit. A process exit alone says nothing about the guest's intent.
     reader.join(timeout=5)
     require(not reader.is_alive(), 'QMP stream did not close after launcher exit')
-    while not messages.empty():
-        data=messages.get_nowait()
-        if data and 'event' in data:
-            remember(data)
     final_stderr = (a.capture_dir/'launcher-stderr.log').read_bytes()
     if GUARD_FAILURE in final_stderr:
         reason = 'storage-write-blocked'

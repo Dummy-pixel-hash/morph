@@ -55,16 +55,28 @@ class RestartTests(unittest.TestCase):
         replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2]
         messages = [{'QMP': {}}, self.reset]
         messages.extend(dict(id=i, **{'return': reply}) for i, reply in enumerate(replies, 1))
-        messages.extend([{'event': 'STOP'}] * 32 + [self.reset])
+        messages.extend([{'event': 'STOP'}] * 4096 + [self.reset])
         proc = MagicMock()
         proc.stdout = [json.dumps(item) for item in messages]
         proc.poll.return_value = proc.wait.return_value = 0
+        inbox = MagicMock(wraps=lab.queue.Queue())
         with patch.object(lab, 'check_inventory'), patch.object(lab, 'validate_blocks', return_value=1), \
-                patch.object(lab, 'available_mib', return_value=4096):
+                patch.object(lab, 'available_mib', return_value=4096), \
+                patch.object(lab.queue, 'Queue', return_value=inbox):
             record = lab.run_qmp(args, proc, 1)
-        self.assertEqual(record['events'].count(self.reset), 1)
+        # Only the greeting, replies and EOF cross the thread-safe queue.
+        self.assertEqual(inbox.put.call_count, len(replies) + 2)
+        self.assertEqual(record['events'], [{'event': 'STOP', 'data': {}}] * 31 + [self.reset])
         self.assertEqual(record['shutdown_count'], 2)
         self.assertFalse(lab.guest_restart(record))
+
+    def test_events_without_greeting_are_not_an_empty_clock_attempt(self):
+        proc = MagicMock()
+        proc.stdout = [json.dumps(self.reset)] * 64
+        with self.assertRaisesRegex(RuntimeError, 'closed before QMP greeting'):
+            lab.run_qmp(self.args, proc, 1)
+        proc.wait.assert_not_called()
+        proc.stdin.write.assert_not_called()
 
     def test_recheck_before_second_worker_or_process(self):
         # Model only the on-disk admission records, never start an executable.
