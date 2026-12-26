@@ -14,9 +14,9 @@ def patch(root):
     text = raw.replace(b'\r\n', b'\n')
     if hashlib.sha256(text).hexdigest() != SOURCE:
         raise ValueError('Unexpected or already patched QemuRamfb source')
-    # Keep the three existing indices and safe 800x600 early startup.
-    # ArmVirt already requests 1280x800 for the graphics console. Upstream
-    # computes the reserved pages from the largest table entry before use.
+    # Keep early RAMFB startup at mode 1 (800x600). Appending 1280x800
+    # lets GraphicsConsoleDxe select ArmVirt's existing default at bind time.
+    # RAMFB reserves pages for the largest entry, not the startup mode.
     anchor = b'    768,  // VerticalResolution\n  }'
     if text.count(anchor + b'\n};') != 1:
         raise ValueError('Unexpected GOP mode table')

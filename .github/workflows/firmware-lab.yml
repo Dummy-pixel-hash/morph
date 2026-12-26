@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       variants:
-        description: JSON array of diagnostic firmware variants
+        description: 'JSON array of diagnostic firmware variants (e.g. ["sp804-secure-wide"] for widescreen GOP)'
         default: '["sp804"]'
         required: true
 
@@ -33,6 +33,11 @@ jobs:
           cd edk2
           test "$(git rev-parse HEAD)" = 3d244c3b364bd4e21261380662186d064659161c
           git submodule update --init --recursive --depth 1
+      - name: Check pinned widescreen GOP sources
+        if: matrix.variant == 'sp804-secure-wide'
+        env:
+          MORPH_EDK2_SOURCE: edk2
+        run: python3 -B -m unittest discover -s tools -p test_ramfb_modes.py -v
       - name: Apply diagnostic variant
         working-directory: edk2
         env:

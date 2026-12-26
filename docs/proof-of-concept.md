@@ -92,6 +92,6 @@ The full path is a hardware experiment, **not** a one-command installer. Use a W
 
 - **Latency:** measure guest execution, DNS, connection setup, downloads and host presentation separately. A fast frame submission does not mean a responsive guest.
 - **Reliability:** memory pressure can still interrupt a session. The bounded [restart recovery](system-boot-lab.md#following-windows-restarts-d1) for clock admission failures needs further hardware coverage.
-- **Display:** resizing the host window scales the guest image. The experimental widescreen firmware and guest-side GPU acceleration were not demonstrated in this run.
+- **Display:** resizing the host window scales the guest image. The [experimental widescreen firmware](graphics/widescreen.md) and guest-side GPU acceleration were not demonstrated in this run.
 
 Independent reproductions are useful, especially on a different Snapdragon model or Windows build. The [standalone timer reproducer](whp-timer-reproducer.md) needs an ARM64 Windows host but no Windows ISO or QEMU. Share only non-identifying results and note which hardware paths you actually exercised.
