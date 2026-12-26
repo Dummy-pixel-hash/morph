@@ -31,7 +31,7 @@ The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performanc
 
 ## Experimental networking
 
-Networking is off by default. The [disk-only network lab](docs/network-lab.md) supports virtual USB Ethernet with restricted networking or opt-in IPv4 NAT. The Windows ARM64 guest activated CDC-NCM. MORPH observed DHCP acknowledgement, gateway and resolver ARP exchanges, and bidirectional DNS and TCP traffic across a guest-requested restart. This does not establish end-to-end internet access. Never replace a bound package in place. See the [offline engine upgrade and rollback procedure](docs/engine-upgrade.md) for an existing system lab.
+Networking is off by default. The [disk-only network lab](docs/network-lab.md) supports virtual USB Ethernet with restricted networking or opt-in IPv4 NAT. **Guest internet access remains unresolved.** Windows activated CDC-NCM, but the last live trial did not establish usable connectivity. The adapter saw DHCP, ARP, DNS and TCP packets; those observations do not confirm a successful lookup or web request. Never replace a bound package in place. See the [offline engine upgrade and rollback procedure](docs/engine-upgrade.md) for an existing system lab.
 
 ## Windows ARM64 installer
 
