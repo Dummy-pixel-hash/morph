@@ -43,6 +43,8 @@ def main():
             run(f'compile {name}', clang, '-Wall', '-Wextra', '-Werror',
                 f'tools/test_{name}.c', *extra, '-lgdi32', '-luser32', '-o', exe)
             print(run(name, exe, timeout=15).strip().splitlines()[-1], flush=True)
+            if name == 'ramfb_view':
+                print(run('paste', exe, '--paste-only', timeout=15).strip(), flush=True)
     if not args.native_only:
         output = run('controller', sys.executable, '-B', '-m', 'unittest', 'discover',
                      '-s', 'tools', '-p', 'test_system*.py')

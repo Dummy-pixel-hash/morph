@@ -46,10 +46,50 @@ def patch(root, shader_dir=None):
             raise ValueError('Unexpected standalone ramfb source: ' + old[:60])
         source = source.replace(old, new)
 
+    # Before emitting a glyph, check the selected keyboard's real queue
+    # and held keys under the same BQL. Backends without the check are denied.
+    keyboard_changes = {}
+    for name, old, new in (
+        ('include/ui/input.h', '    QemuInputHandlerSync   sync;\n};', '''    QemuInputHandlerSync   sync;
+    bool (*paste_idle)(DeviceState *dev);
+};
+
+bool qemu_input_keyboard_paste_idle(const QemuConsole *con);'''),
+        ('ui/input.c', 'uint32_t qemu_input_get_leds_mask', '''bool qemu_input_keyboard_paste_idle(const QemuConsole *con)
+{
+    QemuInputHandlerState *s = qemu_input_find_handler(INPUT_EVENT_MASK_KEY, con);
+    return replay_mode == REPLAY_MODE_NONE && s && s->handler->paste_idle &&
+           QTAILQ_EMPTY(&kbd_queue) &&
+           s->handler->paste_idle(s->dev);
+}
+
+uint32_t qemu_input_get_leds_mask'''),
+        ('hw/input/hid.c', '''static const QemuInputHandler hid_keyboard_handler = {
+    .name  = "QEMU HID Keyboard",
+    .mask  = INPUT_EVENT_MASK_KEY,
+    .event = hid_keyboard_event,
+};''', '''static bool hid_keyboard_paste_idle(DeviceState *dev)
+{
+    HIDState *hs = (HIDState *)dev; /* same opaque value as hid_keyboard_event */
+    return QUEUE_LENGTH >= 4 && !hs->n && !hs->kbd.modifiers && !hs->kbd.keys;
+}
+
+static const QemuInputHandler hid_keyboard_handler = {
+    .name  = "QEMU HID Keyboard",
+    .mask  = INPUT_EVENT_MASK_KEY,
+    .event = hid_keyboard_event,
+    .paste_idle = hid_keyboard_paste_idle,
+};'''),
+    ):
+        change = Path(root) / name
+        text = change.read_text(encoding='utf-8')
+        if text.count(old) != 1:
+            raise ValueError('Unexpected QEMU keyboard source: ' + name)
+        keyboard_changes[change] = text.replace(old, new)
     tools = Path(__file__).parent
-    # Inline both fragments so the generated source diff is self-contained.
+    # Inline fragments so the generated source diff is self-contained.
     viewer = '\n'.join((tools / name).read_text(encoding='utf-8')
-                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_input.inc', 'morph_graphics_surface.inc',
+                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_text_paste.inc', 'morph_input.inc', 'morph_graphics_surface.inc',
                                     'morph_graphics_window.h', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
     if shader_dir:
         # Limit graphics imports to the system emulator, not host tools or Rust.
@@ -67,6 +107,8 @@ def patch(root, shader_dir=None):
     replace('#include "qom/object.h"', '''#include "qom/object.h"
 #include "ui/kbd-state.h"
 #include "system/runstate.h"
+#include "system/reset.h"
+#include "ui/input.h"
 #include "system/system.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
@@ -152,6 +194,8 @@ static void ramfb_unrealizefn(DeviceState *dev)
     DEFINE_PROP_BOOL("x-morph-view", RAMFBStandaloneState, morph_view, false),''')
     replace('    dc->realize = ramfb_realizefn;', '''    dc->realize = ramfb_realizefn;
     dc->unrealize = ramfb_unrealizefn;''')
+    for change, updated in keyboard_changes.items():
+        change.write_text(updated, encoding='utf-8', newline='\n')
     path.write_text(source, encoding='utf-8', newline='\n')
     if shader_dir:
         meson.write_text(build, encoding='utf-8', newline='\n')

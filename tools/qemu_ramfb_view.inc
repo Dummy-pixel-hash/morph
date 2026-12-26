@@ -2,6 +2,7 @@
 /* Local Win32 output for standalone ramfb. Input starts disarmed. */
 #define MORPH_INPUT_STATE (WM_APP + 1)
 #define MORPH_PRESENT_FAILED (WM_APP + 2)
+#define MORPH_SC_PASTE 0x1ec0 /* system commands reserve the low four bits */
 typedef struct MorphView {
     DisplayChangeListener listener;
     MorphFrame frame;
@@ -24,6 +25,7 @@ typedef struct MorphView {
     unsigned quiet;
     MorphWindowMode mode;
     bool d3d, repaint, gave_up;
+    bool paste_prompt; /* owned by the window thread */
     gint occluded, presentation_failed;
     volatile LONG geometry_epoch;
     ULONGLONG deadline, close_armed;
@@ -61,13 +63,14 @@ static void morph_displayed(MorphView *v, uint64_t generation)
     AcquireSRWLockExclusive(&v->geometry_lock);
     v->display_w = generation ? v->snapshot.width : 0;
     v->display_h = generation ? v->snapshot.height : 0;
-    uint64_t previous=(uint64_t)InterlockedExchange64(&v->input.displayed_generation,(LONG64)generation);
-    ReleaseSRWLockExclusive(&v->geometry_lock);
-    if (previous != generation) {
+    if (morph_input_generation(&v->input) != generation) {
         AcquireSRWLockExclusive(&v->input.lock);
-        morph_input_kick_locked(&v->input);
+        InterlockedExchange64(&v->input.displayed_generation, (LONG64)generation);
+        g_atomic_int_set(&v->input.ready, 0);
+        morph_input_reset_locked(&v->input, true);
         ReleaseSRWLockExclusive(&v->input.lock);
     }
+    ReleaseSRWLockExclusive(&v->geometry_lock);
 }
 
 static void morph_view_paint(HWND hwnd, MorphView *view)
@@ -96,6 +99,52 @@ static void morph_view_paint(HWND hwnd, MorphView *view)
     EndPaint(hwnd, &ps);
 }
 
+static void morph_request_paste(HWND hwnd, MorphInput *input)
+{
+    if (!morph_paste_allowed(input, hwnd)) {
+        return;
+    }
+    AcquireSRWLockShared(&input->lock);
+    uint64_t epoch = input->paste_epoch;
+    uint64_t generation = morph_input_generation(input);
+    ReleaseSRWLockShared(&input->lock);
+    /* Bind consent to this clipboard version without reading its contents. */
+    DWORD sequence = GetClipboardSequenceNumber();
+    if (MessageBoxW(hwnd, L"Type the current host clipboard into the guest as keystrokes?\n"
+                         L"Up to 32 printable US ASCII characters; no Enter.\n"
+                         L"Continue only if the guest field is safe for this text.",
+                    L"MORPH - Type host clipboard", MB_YESNO | MB_DEFBUTTON2 |
+                    MB_ICONQUESTION) != IDYES || !morph_paste_allowed(input, hwnd)) {
+        return;
+    }
+    AcquireSRWLockShared(&input->lock);
+    bool same = input->paste_epoch == epoch && morph_input_generation(input) == generation;
+    ReleaseSRWLockShared(&input->lock);
+    if (!same) {
+        return;
+    }
+    uint16_t scans[MORPH_PASTE_LIMIT];
+    unsigned count = 0;
+    if (sequence && sequence == GetClipboardSequenceNumber() && OpenClipboard(hwnd)) {
+        HANDLE data = sequence == GetClipboardSequenceNumber() ? GetClipboardData(CF_UNICODETEXT) : NULL;
+        SIZE_T bytes = data ? GlobalSize(data) : 0;
+        if (bytes && bytes <= MORPH_PASTE_MAX_BYTES && sequence == GetClipboardSequenceNumber()) {
+            const uint16_t *text = GlobalLock(data);
+            if (text) {
+                count = morph_paste_decode(text, bytes, scans);
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+    }
+    bool queued = morph_enqueue_paste(input, hwnd, epoch, generation, scans, count);
+    SecureZeroMemory(scans, sizeof(scans));
+    if (!queued && morph_paste_allowed(input, hwnd)) {
+        MessageBoxW(hwnd, L"Nothing sent. Check that the clipboard hasn't changed, contains 1 to 32 printable US ASCII characters, and guest input is idle.",
+                    L"MORPH - Clipboard not sent", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
 static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                                            WPARAM wp, LPARAM lp)
 {
@@ -107,6 +156,23 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
     if (view) {
         MorphInput *input = &view->input;
         switch (msg) {
+        case WM_INITMENUPOPUP:
+            if (HIWORD(lp)) {
+                bool available = !view->mode.full && morph_paste_allowed(input, hwnd);
+                EnableMenuItem((HMENU)wp, MORPH_SC_PASTE, MF_BYCOMMAND |
+                               (available ? MF_ENABLED : MF_GRAYED));
+            }
+            break;
+        case WM_SYSCOMMAND:
+            if ((wp & 0xfff0) == MORPH_SC_PASTE) {
+                if (!view->mode.full && !view->paste_prompt) {
+                    view->paste_prompt = true;
+                    morph_request_paste(hwnd, input);
+                    view->paste_prompt = false;
+                }
+                return 0;
+            }
+            break;
         case MORPH_PRESENT_FAILED:
             SetWindowTextW(hwnd,L"MORPH - D3D11 unavailable (restart with GDI)");
             return 0;
@@ -129,7 +195,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             break;
         case WM_SHOWWINDOW:
             g_atomic_int_set(&view->visible,wp && !IsIconic(hwnd));
-            if (!wp) { morph_cancel_capture(hwnd,input); }
+            if (!wp) { morph_input_reset(input); morph_cancel_capture(hwnd,input); }
             if (view->render_kick) { SetEvent(view->render_kick); }
             break;
         case WM_DPICHANGED: {
@@ -176,8 +242,11 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             break;
         case WM_SIZE:
             InterlockedIncrement(&view->geometry_epoch);
+            AcquireSRWLockExclusive(&input->lock);
             InterlockedExchange64(&input->displayed_generation,0);
             g_atomic_int_set(&input->ready,0);
+            morph_input_reset_locked(input, true);
+            ReleaseSRWLockExclusive(&input->lock);
             if (wp != SIZE_MINIMIZED && view->min_start) {
                 morph_add(&view->stats, MS_MIN_US, morph_us(&view->stats, view->min_start, morph_tick(&view->stats)));
                 view->min_start = 0;
@@ -187,7 +256,6 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                 morph_cancel_capture(hwnd, input);
             }
             g_atomic_int_set(&view->visible, wp != SIZE_MINIMIZED);
-            morph_input_reset(input);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_PAINT:
@@ -402,6 +470,11 @@ static gpointer morph_window_thread(gpointer opaque)
     if (!hwnd) {
         goto failed;
     }
+    HMENU menu = GetSystemMenu(hwnd, FALSE);
+    if (menu) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, MORPH_SC_PASTE,
+                    L"Type host clipboard text into guest...");
+    }
     view->render_hwnd=hwnd;
 #ifdef MORPH_WITH_D3D11
     if (view->d3d) {
@@ -468,14 +541,16 @@ static void morph_input_dispatch(void *opaque)
     MorphView *v = opaque;
     bool activity;
     bool was = g_atomic_int_get(&v->input.ready);
-    if (morph_input_pump(&v->input, v->console,
-                         v->surface_ok && g_atomic_int_get(&v->visible) &&
-                         !g_atomic_int_get(&v->occluded) &&
-                         !g_atomic_int_get(&v->presentation_failed) &&
-                         (uint64_t)InterlockedCompareExchange64(&v->input.displayed_generation,0,0)==v->frame.generation,
-                         v->frame.generation, &activity)) {
+    bool usable = v->surface_ok && g_atomic_int_get(&v->visible) &&
+                  !g_atomic_int_get(&v->occluded) &&
+                  !g_atomic_int_get(&v->presentation_failed);
+    unsigned delay = morph_input_pump(&v->input, v->console, usable,
+                                      v->frame.generation, &activity);
+    if (delay) {
         /* A single timer for contention/bursts; no idle polling. */
-        timer_mod(v->input_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
+        timer_mod(v->input_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + delay);
+    } else {
+        timer_del(v->input_retry);
     }
     /* An idle screen may be 250 ms from the next poll. Re-arm the normal
      * refresh timer for a burst of input, without forcing a synchronous draw. */
@@ -502,6 +577,13 @@ static void morph_runstate(void *opaque, bool running, RunState state)
     }
     morph_input_dispatch(v);
     qemu_bh_schedule(v->input.wake);
+}
+
+static void morph_view_reset(void *opaque)
+{
+    MorphView *v = opaque;
+    g_atomic_int_set(&v->input.ready, 0);
+    morph_input_reset(&v->input);
 }
 
 static void morph_refresh(DisplayChangeListener *listener)
@@ -599,6 +681,7 @@ static MorphView *morph_view_start(QemuConsole *con, bool stats, bool d3d, Error
         return NULL;
     }
     g_thread_unref(thread);
+    qemu_register_reset(morph_view_reset, view);
     qemu_console_register_listener(con, &view->listener, &morph_view_ops);
     return view;
 }
@@ -606,12 +689,14 @@ static MorphView *morph_view_start(QemuConsole *con, bool stats, bool d3d, Error
 static void morph_view_stop(MorphView *view)
 {
     if (view) {
+        qemu_unregister_reset(morph_view_reset, view);
         qemu_del_vm_change_state_handler(view->vm_state);
         qemu_console_unregister_listener(&view->listener);
         AcquireSRWLockExclusive(&view->input.lock);
         QEMUBH *wake = view->input.wake;
         view->input.wake = NULL;
         g_atomic_int_set(&view->input.ready, 0);
+        morph_input_reset_locked(&view->input, true);
         ReleaseSRWLockExclusive(&view->input.lock);
         qemu_bh_delete(wake);
         timer_del(view->input_retry);

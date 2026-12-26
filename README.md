@@ -35,7 +35,7 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 
 ## Experimental native display
 
-The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performance.md#d3d11-and-host-counters) on compatible builds. This presents existing framebuffer pixels on the host, not a virtual 3D adapter for the guest. Input, graphics counters and networking are independent opt-ins.
+The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performance.md#d3d11-and-host-counters) on compatible builds. This presents existing framebuffer pixels on the host, not a virtual 3D adapter for the guest. Input, graphics counters and networking are independent opt-ins. New viewer builds include [confirmed host-to-guest text paste](docs/graphics/text-paste.md) for up to 32 printable US ASCII characters. This is virtual typing, not clipboard synchronization.
 
 ## Experimental networking
 

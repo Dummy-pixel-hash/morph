@@ -82,6 +82,9 @@ typedef struct { bool held[256]; } QKbdState;
 static bool running = true;
 static DWORD consumer;
 static unsigned key_events, buttons, syncs, key_number;
+static unsigned paste_trace[4 * 32], paste_steps, hid_pending;
+static bool paste_testing, hid_blocked;
+static uint32_t guest_leds;
 static int wheel, axes[2];
 static HWND capture;
 static gint focused;
@@ -89,12 +92,27 @@ static bool runstate_is_running(void) { return running; }
 #define qkbd_state_init(c) g_new0(QKbdState, 1)
 #define qkbd_state_free(k) g_free(k)
 #define qemu_input_key_number_to_linux(n) (n)
+#define QEMU_CAPS_LOCK_LED (1 << 2)
+static bool qemu_input_keyboard_paste_idle(const QemuConsole *con)
+{
+    return con && !hid_blocked && !hid_pending;
+}
+static uint32_t qemu_input_get_leds_mask(const QemuConsole *con)
+{
+    assert(con);
+    return guest_leds;
+}
 static void qkbd_state_key_event(QKbdState *state, unsigned code, bool down)
 {
     assert(GetCurrentThreadId() == consumer && code < 256);
     state->held[code] = down;
     key_number = code;
     key_events++;
+    if (paste_testing) {
+        assert(paste_steps < G_N_ELEMENTS(paste_trace) && hid_pending < 4);
+        paste_trace[paste_steps++] = code | (down ? 0x100 : 0);
+        hid_pending++;
+    }
 }
 static void qkbd_state_lift_all_keys(QKbdState *state)
 {
@@ -133,6 +151,20 @@ typedef struct { void (*cb)(void *,bool,RunState); void *opaque; } VMChangeState
 static QEMUBH *bh;
 static QEMUTimer *retry;
 static VMChangeStateEntry *vm_handler;
+static void (*reset_handler)(void *);
+static void *reset_opaque;
+static void qemu_register_reset(void (*cb)(void *), void *opaque)
+{
+    assert(!reset_handler);
+    reset_handler = cb;
+    reset_opaque = opaque;
+}
+static void qemu_unregister_reset(void (*cb)(void *), void *opaque)
+{
+    assert(reset_handler == cb && reset_opaque == opaque);
+    reset_handler = NULL;
+    reset_opaque = NULL;
+}
 static int64_t now_ms;
 enum { QEMU_CLOCK_REALTIME = 1 };
 static QEMUBH *qemu_bh_new(void (*cb)(void *),void *opaque)
@@ -258,11 +290,80 @@ static HRESULT fixture_cloak(HWND hwnd,DWORD name,void *out,DWORD bytes)
 #define BeginPaint fixture_begin
 #define EndPaint fixture_end
 
+/* These APIs never reach the real clipboard or create a real dialog. */
+static uint16_t clipboard_text[128];
+static bool clipboard_open, clipboard_locked;
+static unsigned clipboard_reads, confirmations, notices;
+static DWORD clipboard_sequence = 1;
+static int confirm_result;
+static size_t clipboard_bytes;
+static void (*confirm_hook)(void *);
+static void *confirm_opaque;
+static int fixture_message(HWND hwnd, const WCHAR *message, const WCHAR *title, UINT flags)
+{
+    assert(hwnd == window && message && title);
+    if (flags & MB_YESNO) {
+        assert(flags & MB_DEFBUTTON2);
+        confirmations++;
+        if (confirm_hook) {
+            confirm_hook(confirm_opaque);
+        }
+        return confirm_result;
+    }
+    notices++;
+    return IDOK;
+}
+static BOOL fixture_clipboard_open(HWND hwnd)
+{
+    assert(hwnd == window && !clipboard_open && confirm_result == IDYES && confirmations);
+    clipboard_open = true;
+    clipboard_reads++;
+    return TRUE;
+}
+static HANDLE fixture_clipboard_data(UINT format)
+{
+    assert(clipboard_open && format == CF_UNICODETEXT);
+    return clipboard_text;
+}
+static size_t fixture_clipboard_size(HGLOBAL data)
+{
+    assert(data == clipboard_text);
+    return clipboard_bytes;
+}
+static void *fixture_clipboard_lock(HGLOBAL data)
+{
+    assert(data == clipboard_text && clipboard_open && !clipboard_locked);
+    clipboard_locked = true;
+    return data;
+}
+static BOOL fixture_clipboard_unlock(HGLOBAL data)
+{
+    assert(data == clipboard_text && clipboard_locked);
+    clipboard_locked = false;
+    return TRUE;
+}
+static BOOL fixture_clipboard_close(void)
+{
+    assert(clipboard_open && !clipboard_locked);
+    clipboard_open = false;
+    return TRUE;
+}
+
+#define MessageBoxW fixture_message
+#define GetClipboardSequenceNumber() clipboard_sequence
+#define OpenClipboard fixture_clipboard_open
+#define GetClipboardData fixture_clipboard_data
+#define GlobalSize fixture_clipboard_size
+#define GlobalLock fixture_clipboard_lock
+#define GlobalUnlock fixture_clipboard_unlock
+#define CloseClipboard fixture_clipboard_close
 #define ShowWindow test_show
+#define GetForegroundWindow() GetFocus()
 #define GetFocus() (g_atomic_int_get(&focused) ? window : NULL)
 #define GetCapture() capture
 #define SetCapture(hwnd) (capture = (hwnd))
 #define ReleaseCapture() (capture = NULL)
+#include "morph_text_paste.inc"
 #include "morph_input.inc"
 #include "morph_graphics_surface.inc"
 #include "morph_graphics_window.h"
@@ -273,7 +374,16 @@ static HRESULT fixture_cloak(HWND hwnd,DWORD name,void *out,DWORD bytes)
 #undef DwmGetWindowAttribute
 #undef MonitorFromRect
 #undef IsWindowVisible
+#undef MessageBoxW
+#undef GetClipboardSequenceNumber
+#undef OpenClipboard
+#undef GetClipboardData
+#undef GlobalSize
+#undef GlobalLock
+#undef GlobalUnlock
+#undef CloseClipboard
 #undef ShowWindow
+#undef GetForegroundWindow
 #undef GetFocus
 #undef GetCapture
 #undef SetCapture
@@ -354,6 +464,14 @@ static void test_input(MorphView *view)
     send_test(WM_KILLFOCUS, 0, 0);
     drain();
     assert(!buttons && !input->kbd->held[0x9d] && !input->kbd->held[0x9c]);
+    /* Mouse motion after dismissing the menu must not cancel a confirmed paste. */
+    unsigned prior = key_events;
+    confirm_result = IDYES;
+    clipboard_text[0] = 'a'; clipboard_bytes = 4;
+    send_test(WM_SYSCOMMAND, MORPH_SC_PASTE, 0);
+    send_test(WM_MOUSEMOVE, 0, origin);
+    drain();
+    assert(key_events == prior + 2 && key_number == 0x1e && !input->kbd->held[0x1e]);
     /* Drain exactly one bottom half from a burst; other work must yield. */
     unsigned at=key_events;
     for (int i=0;i<13;i++) { send_test(WM_KEYDOWN,'B',0x30 << 16); }
@@ -427,8 +545,152 @@ static void mock_gpu_case(QemuConsole *c)
     CloseHandle(worker); CloseHandle(initial_ok); CloseHandle(blocked_submit); CloseHandle(unblock_submit);
 }
 
-int main(void)
+static void change_clipboard(void *opaque)
 {
+    (void)opaque;
+    clipboard_sequence++;
+}
+
+static void test_paste_only(void)
+{
+    MorphView view = { 0 };
+    MorphInput *input = &view.input;
+    QemuConsole console = { 0 };
+    QKbdState keyboard = { 0 };
+    QEMUBH wake = { 0 };
+    bool activity;
+    uint16_t scans[MORPH_PASTE_LIMIT];
+    uint16_t full[MORPH_PASTE_LIMIT + 2];
+    consumer = GetCurrentThreadId();
+    paste_testing = true;
+    window = (HWND)(UINT_PTR)1; /* no actual HWND is created or used */
+    input->kbd = &keyboard;
+    input->wake = &wake;
+    input->displayed_generation = 1;
+    for (unsigned ch = 0; ch < 128; ch++) {
+        unsigned code = morph_paste_scan(ch);
+        assert(!!code == (ch >= ' ' && ch <= '~'));
+        assert((code & 0x7f) != 0x1c); /* never Enter */
+    }
+    assert(morph_paste_scan('A') == (0x1e | MORPH_PASTE_SHIFT | MORPH_PASTE_LETTER));
+    assert(morph_paste_scan('?') == (0x35 | MORPH_PASTE_SHIFT));
+    assert(morph_paste_scan('@') == (0x03 | MORPH_PASTE_SHIFT));
+    assert(morph_paste_scan('\\') == 0x2b && morph_paste_scan(' ') == 0x39);
+    assert(!morph_paste_decode((uint16_t[]){ 0 }, 2, scans));
+    assert(!morph_paste_decode((uint16_t[]){ 'x' }, 2, scans));
+    assert(!morph_paste_decode((uint16_t[]){ 'x', 0 }, 3, scans));
+    const uint16_t invalid[] = { '\r', '\n', '\t', 0x1b, 0x7f, 0xe9, 0xd800, 0xdc00 };
+    for (unsigned i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        scans[0] = 0xdead;
+        assert(!morph_paste_decode((uint16_t[]){ 'x', invalid[i], 0 }, 6, scans));
+        assert(scans[0] == 0xdead);
+    }
+    for (unsigned i = 0; i < MORPH_PASTE_LIMIT + 1; i++) {
+        full[i] = '!';
+    }
+    full[MORPH_PASTE_LIMIT + 1] = 0;
+    assert(!morph_paste_decode(full, sizeof(full), scans));
+    full[MORPH_PASTE_LIMIT] = 0;
+    assert(morph_paste_decode(full, sizeof(full), scans) == MORPH_PASTE_LIMIT);
+    assert(!morph_paste_decode(full, MORPH_PASTE_MAX_BYTES + 2, scans));
+
+    g_atomic_int_set(&focused, 1);
+    confirm_result = IDYES;
+    morph_request_paste(window, input);
+    assert(!clipboard_reads && !confirmations); /* disarmed */
+    input->enabled = 1;
+    morph_request_paste(window, input);
+    assert(!clipboard_reads && !confirmations); /* not usable */
+    input->ready = 1;
+    g_atomic_int_set(&focused, 0);
+    morph_request_paste(window, input);
+    assert(!clipboard_reads && !confirmations);
+    g_atomic_int_set(&focused, 1);
+    confirm_result = IDNO;
+    morph_request_paste(window, input);
+    assert(!clipboard_reads && confirmations == 1);
+    confirm_result = IDYES;
+    confirm_hook = morph_view_reset;
+    confirm_opaque = &view;
+    morph_request_paste(window, input);
+    assert(!clipboard_reads && confirmations == 2); /* reset during confirmation */
+    confirm_hook = NULL;
+    morph_input_pump(input, &console, true, 1, &activity);
+
+    clipboard_text[0] = 'A'; clipboard_text[1] = '\n'; clipboard_bytes = 6;
+    morph_request_paste(window, input);
+    assert(clipboard_reads == 1 && notices == 1 && !input->count && !clipboard_open);
+    clipboard_text[1] = 'z';
+    input->count = G_N_ELEMENTS(input->events) - 1;
+    morph_request_paste(window, input);
+    assert(clipboard_reads == 2 && notices == 2 && input->count == G_N_ELEMENTS(input->events) - 1);
+    morph_input_reset(input);
+    morph_input_pump(input, &console, true, 1, &activity);
+    morph_request_paste(window, input);
+    assert(clipboard_reads == 3 && input->count == 2 && !paste_steps);
+    hid_blocked = true;
+    assert(morph_input_pump(input, &console, true, 1, &activity) == 10);
+    assert(!activity && !paste_steps);
+    hid_blocked = false;
+    assert(morph_input_pump(input, &console, true, 1, &activity) == 10);
+    const unsigned upper_a[] = { 0x12a, 0x11e, 0x1e, 0x2a };
+    assert(activity && paste_steps == 4 && !memcmp(paste_trace, upper_a, sizeof(upper_a)));
+    assert(!keyboard.held[0x2a] && !keyboard.held[0x1e]);
+    unsigned reports = hid_pending;
+    hid_pending = 0;
+    now_ms += 19;
+    assert(morph_input_pump(input, &console, true, 1, &activity) == 10);
+    assert(!activity && paste_steps == 4); /* even a fast guest cannot bypass pacing */
+    now_ms++;
+    hid_pending = reports;
+    assert(morph_input_pump(input, &console, true, 1, &activity) == 10);
+    assert(!activity && paste_steps == 4); /* guest hasn't drained previous reports */
+    hid_pending = 0;
+    guest_leds = QEMU_CAPS_LOCK_LED;
+    assert(!morph_input_pump(input, &console, true, 1, &activity));
+    const unsigned lower_z_caps[] = { 0x12a, 0x12c, 0x2c, 0x2a };
+    assert(activity && paste_steps == 8 && !memcmp(paste_trace + 4, lower_z_caps, sizeof(lower_z_caps)));
+
+    confirm_hook = change_clipboard;
+    morph_request_paste(window, input);
+    assert(clipboard_reads == 3 && notices == 3 && !input->count);
+    confirm_hook = NULL;
+
+    for (unsigned cause = 0; cause < 7; cause++) {
+        input->enabled = input->ready = 1;
+        input->displayed_generation = 1;
+        hid_pending = 0;
+        g_atomic_int_set(&focused, 1);
+        morph_request_paste(window, input);
+        assert(input->count == 2);
+        assert(morph_input_pump(input, &console, true, 1, &activity) == 10);
+        assert(activity && !keyboard.held[0x2a] && !keyboard.held[0x1e]);
+        unsigned before = paste_steps;
+        hid_pending = 0;
+        now_ms += 20;
+        switch (cause) {
+        case 0: g_atomic_int_set(&focused, 0); break;
+        case 1: morph_cancel_capture(window, input); break;
+        case 2: morph_view_reset(&view); break;
+        case 3: running = false; break;
+        case 4: input->displayed_generation = 2; break;
+        case 5: input->enabled = 0; break;
+        case 6: now_ms += 3000; break;
+        }
+        assert(!morph_input_pump(input, &console, true, 1, &activity));
+        assert(!activity && !input->count && paste_steps == before);
+        running = true;
+        morph_input_pump(input, &console, true, 1, &activity);
+    }
+    puts("RAMFB synthetic clipboard tests passed");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--paste-only")) {
+        test_paste_only();
+        return 0;
+    }
     /* Synthetic client coordinates must use the same physical pixel space
      * as the window thread, even on a host with non-100% display scaling. */
     HANDLE prior_dpi = morph_thread_dpi((HANDLE)(LONG_PTR)-4);

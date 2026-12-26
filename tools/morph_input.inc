@@ -2,7 +2,7 @@
 /* Window messages are produced on the UI thread. Only the QEMU main-loop
  * callback touches the emulated input devices. No hooks or input files. */
 typedef enum MorphEventKind {
-    MORPH_KEY, MORPH_MOVE, MORPH_BUTTON, MORPH_WHEEL,
+    MORPH_KEY, MORPH_MOVE, MORPH_BUTTON, MORPH_WHEEL, MORPH_PASTE,
 } MorphEventKind;
 
 typedef struct MorphInputEvent {
@@ -20,6 +20,9 @@ typedef struct MorphInput {
     MorphInputEvent events[128];
     unsigned count;
     bool reset;
+    uint64_t paste_epoch; /* invalidates an outstanding confirmation on hard reset */
+    HWND paste_owner;
+    int64_t paste_next, paste_deadline;
     QEMUBH *wake; /* Protected by lock, including scheduling and detach. */
     gint enabled;
     gint ready;
@@ -42,13 +45,67 @@ static void morph_input_kick_locked(MorphInput *input)
     }
 }
 
+static void morph_drop_paste_locked(MorphInput *input)
+{
+    if (input->paste_owner) {
+        SecureZeroMemory(input->events, input->count * sizeof(*input->events));
+        input->count = 0;
+        input->paste_owner = NULL;
+    }
+}
+
+static void morph_input_reset_locked(MorphInput *input, bool hard)
+{
+    morph_drop_paste_locked(input);
+    input->count = 0;
+    input->reset = true;
+    input->paste_epoch += hard;
+    morph_input_kick_locked(input);
+}
+
 static void morph_input_reset(MorphInput *input)
 {
     AcquireSRWLockExclusive(&input->lock);
-    input->count = 0;
-    input->reset = true;
-    morph_input_kick_locked(input);
+    morph_input_reset_locked(input, true);
     ReleaseSRWLockExclusive(&input->lock);
+}
+
+static uint64_t morph_input_generation(MorphInput *input)
+{
+    return (uint64_t)InterlockedCompareExchange64(&input->displayed_generation, 0, 0);
+}
+
+static bool morph_paste_allowed(MorphInput *input, HWND hwnd)
+{
+    return g_atomic_int_get(&input->enabled) && g_atomic_int_get(&input->ready) &&
+           GetFocus() == hwnd && GetForegroundWindow() == hwnd &&
+           morph_input_generation(input) != 0;
+}
+
+static bool morph_enqueue_paste(MorphInput *input, HWND hwnd, uint64_t epoch,
+                                uint64_t generation, const uint16_t *scans,
+                                unsigned count)
+{
+    AcquireSRWLockExclusive(&input->lock);
+    bool ok = count && count <= MORPH_PASTE_LIMIT && !input->count &&
+              count <= G_N_ELEMENTS(input->events) && input->wake &&
+              morph_paste_allowed(input, hwnd) && input->paste_epoch == epoch &&
+              morph_input_generation(input) == generation;
+    if (ok) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        input->paste_next = now;
+        input->paste_deadline = now + 3000;
+        input->paste_owner = hwnd;
+        for (unsigned i = 0; i < count; i++) {
+            input->events[i] = (MorphInputEvent) {
+                .kind = MORPH_PASTE, .code = scans[i], .generation = generation,
+            };
+        }
+        input->count = count;
+        morph_input_kick_locked(input);
+    }
+    ReleaseSRWLockExclusive(&input->lock);
+    return ok;
 }
 
 static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
@@ -56,6 +113,15 @@ static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
     bool accepted = false;
     AcquireSRWLockExclusive(&input->lock);
     if (g_atomic_int_get(&input->ready)) {
+        /* Manual keyboard or mouse actions take precedence over paste.
+         * Motion alone is ignored during paste so incidental motion is safe. */
+        if (input->paste_owner) {
+            if (event.kind == MORPH_MOVE) {
+                ReleaseSRWLockExclusive(&input->lock);
+                return true; /* Consumed: false tells morph_pointer to cancel input. */
+            }
+            morph_drop_paste_locked(input);
+        }
         if (event.kind==MORPH_KEY) {
             event.generation=(uint64_t)InterlockedCompareExchange64(&input->displayed_generation,0,0);
         }
@@ -124,8 +190,34 @@ static void morph_send_event(MorphInput *input, QemuConsole *con,
     qemu_input_event_sync();
 }
 
-static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable,
-                             uint64_t generation, bool *activity)
+static bool morph_paste_glyph(MorphInput *input, QemuConsole *con, unsigned scan)
+{
+    unsigned key = qemu_input_key_number_to_linux(scan & 0x7f);
+    unsigned shift = qemu_input_key_number_to_linux(0x2a);
+    if (!key || !shift || !qemu_input_keyboard_paste_idle(con)) {
+        return false;
+    }
+    /* The selected HID queue is empty and contains no held keys. A complete
+     * glyph takes at most four slots, all submitted under the BQL without
+     * yielding; never leave a synthetic Shift or key awaiting a later pump. */
+    bool shifted = !!(scan & MORPH_PASTE_SHIFT);
+    if ((scan & MORPH_PASTE_LETTER) &&
+        (qemu_input_get_leds_mask(con) & QEMU_CAPS_LOCK_LED)) {
+        shifted = !shifted;
+    }
+    if (shifted) {
+        qkbd_state_key_event(input->kbd, shift, true);
+    }
+    qkbd_state_key_event(input->kbd, key, true);
+    qkbd_state_key_event(input->kbd, key, false);
+    if (shifted) {
+        qkbd_state_key_event(input->kbd, shift, false);
+    }
+    return true;
+}
+
+static unsigned morph_input_pump(MorphInput *input, QemuConsole *con, bool usable,
+                                 uint64_t generation, bool *activity)
 {
     /* Keep bursts smaller than the HID device queue. */
     MorphInputEvent batch[6];
@@ -136,9 +228,11 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable,
 
     *activity = false;
     if (!TryAcquireSRWLockExclusive(&input->lock)) {
-        return true; /* bounded deferred retry, never a BH spin */
+        return 2; /* bounded deferred retry, never a BH spin */
     }
+    ready = ready && generation && morph_input_generation(input) == generation;
     if (!ready) {
+        morph_drop_paste_locked(input);
         input->count = 0;
         input->reset |= g_atomic_int_get(&input->ready) != 0;
     }
@@ -146,6 +240,29 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable,
     reset = input->reset;
     /* Paused QEMU drops releases. Replay the reset only after resume. */
     input->reset = reset && !running;
+    if (input->paste_owner) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        if (GetForegroundWindow() != input->paste_owner ||
+            input->events[0].generation != generation || now >= input->paste_deadline) {
+            morph_drop_paste_locked(input);
+        } else if (!reset && now >= input->paste_next &&
+                   morph_paste_glyph(input, con, input->events[0].code)) {
+            input->count--;
+            memmove(input->events, input->events + 1, input->count * sizeof(*batch));
+            SecureZeroMemory(input->events + input->count, sizeof(*batch));
+            input->paste_next = now + 20;
+            *activity = true;
+            if (!input->count) {
+                input->paste_owner = NULL;
+            }
+        }
+        unsigned retry = input->paste_owner ? 10 : 0;
+        ReleaseSRWLockExclusive(&input->lock);
+        if (reset) {
+            morph_release(input, con);
+        }
+        return retry;
+    }
     n = MIN(input->count, G_N_ELEMENTS(batch));
     memcpy(batch, input->events, n * sizeof(*batch));
     input->count -= n;
@@ -164,14 +281,16 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable,
         morph_send_event(input, con, &batch[i]);
         *activity = true;
     }
-    return more;
+    return more ? 2 : 0;
 }
 
 static void morph_cancel_capture(HWND hwnd, MorphInput *input)
 {
     input->captured = 0;
     input->wheel = 0;
-    morph_input_reset(input);
+    AcquireSRWLockExclusive(&input->lock);
+    morph_input_reset_locked(input, false);
+    ReleaseSRWLockExclusive(&input->lock);
     if (GetCapture() == hwnd) {
         ReleaseCapture();
     }

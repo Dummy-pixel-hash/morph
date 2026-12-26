@@ -1,0 +1,14 @@
+# Type host clipboard text into the guest
+
+In the focused native Win32 MORPH viewer, with local input armed and a usable guest display, open the title-bar system menu and choose **Type host clipboard text into guest…**. The viewer asks for confirmation (default **No**). It checks the clipboard sequence number without reading contents before asking. It opens the clipboard only after **Yes**, while the viewer is still eligible, and rejects a changed clipboard. Exit borderless mode to use the menu.
+
+Choose a safe guest text field first. This types virtual keyboard input; it does not set the guest clipboard, check the selected guest application, or submit the field. A US keyboard layout is required. Guest IMEs, sticky keys, macros, application shortcuts, and other input sources can affect how the guest interprets keys. Do not use this to send secrets or commands.
+
+- Accepts only `CF_UNICODETEXT` with 1–32 printable US ASCII characters (space through `~`) and a NUL terminator. Newlines, tabs, other controls, non-ASCII, empty or malformed text, blocks over 256 bytes, and strings over 32 characters are rejected in full. There is no truncation and no synthesized Enter.
+- The entire validated string must fit into an idle viewer input queue or nothing is queued. It is sent through the existing virtual HID keyboard, one complete keypress at a time, with temporary Shift only as needed. One glyph cannot start until the selected HID queue is empty and has no pressed keys; a stalled keyboard is not flooded. Caps Lock uses the guest keyboard's reported LED state, not the host's.
+- Losing viewer focus, pausing, disarming, resetting, invalidating the presented frame, or manually using the guest keyboard or mouse buttons cancels unsent characters. There is a three-second deadline. The guest may already have received a prefix, and complete keypresses already submitted to the virtual keyboard cannot be recalled.
+- No guest agent, background sync, reverse transfer, file ingestion, or host-wide input injection. MORPH does not log clipboard contents; ordinary QEMU keyboard tracing, if explicitly enabled, can observe the resulting keystrokes.
+
+## Offline test
+
+Run `python -B tools/check_display.py --native-only` with the Windows Clang/GLib SDK. This includes a hidden-window menu test and a separate `--paste-only` run with synthetic text, focus, confirmation and keyboard queues. Neither accesses the real clipboard or starts QEMU. The viewer patch changes QEMU's `QemuInputHandler` layout; rebuild from a fresh source tree, not by swapping individual objects into an older build.
