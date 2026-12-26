@@ -124,6 +124,33 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(self.args.capture_dir.name, 'boot')
 
     @patch.object(lab, 'boot_once')
+    def test_native_restart_waits_without_renewing_the_session(self, boot):
+        self.args.native_view = True
+        boot.side_effect = [self.record, self.record | dict(reason='operator-stop', guest_restart=False)]
+        with patch.object(lab.time, 'monotonic', side_effect=[0, 0, 100, 100, 101, 102]), \
+                patch.object(lab, 'available_mib', side_effect=[5156, 6143, 6144]), \
+                patch.object(lab.time, 'sleep') as sleep:
+            lab.run(self.args)
+        self.assertEqual(boot.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(boot.call_args.args[0].session_deadline, 900)
+        self.assertEqual(boot.call_args.args[0].maximum_seconds, 798)
+
+    @patch.object(lab, 'boot_once')
+    def test_no_restart_under_persistent_pressure_or_if_time_runs_out(self, boot):
+        self.args.native_view = True
+        boot.return_value = self.record
+        for start, stop in [(100, 130), (839, 840)]:
+            boot.reset_mock()
+            with patch.object(lab.time, 'monotonic', side_effect=[0, 0, start, start, stop]), \
+                    patch.object(lab, 'available_mib', return_value=5156), \
+                    patch.object(lab.time, 'sleep') as sleep:
+                with self.assertRaisesRegex(RuntimeError, 'Insufficient host RAM'):
+                    lab.run(self.args)
+            self.assertEqual(boot.call_count, 1)
+            sleep.assert_called_once_with(1)
+
+    @patch.object(lab, 'boot_once')
     def test_stops_do_not_loop_or_reset_deadline(self, boot):
         for reason in ('operator-stop', 'deadline', 'resource-guard', 'tpm-transport-failed',
                        'storage-write-blocked', 'storage-pause-timeout', 'display-unavailable'):

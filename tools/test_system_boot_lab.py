@@ -80,8 +80,7 @@ class FrameTests(unittest.TestCase):
             for reason, ram, initial, polls, allow in (
                     ('operator-stop', 4096, ready, 1, False),
                     ('operator-stop', 4096, ready, 1, True),
-                    ('display-unavailable', 4096, gate + b'MORPH: native ramfb window unavailable\n', 0, True),
-                    ('resource-guard', 850, ready, 2, True)):
+                    ('display-unavailable', 4096, gate + b'MORPH: native ramfb window unavailable\n', 0, True)):
                 args.native_input = allow
                 armed = allow and reason == 'operator-stop'
                 log.write_bytes(initial)
@@ -108,6 +107,50 @@ class FrameTests(unittest.TestCase):
                     self.assertEqual(request['arguments'], dict(path='/machine/peripheral/morph-ramfb',
                                                                property='x-morph-input', value=True))
                 self.assertFalse((directory/'live.ppm').exists())
+
+    def test_native_view_pauses_before_arming_and_keeps_critical_stop(self):
+        paused = dict(status='paused', running=False)
+        running = dict(status='running', running=True)
+        for ram, recover in [([1250, 1430, 1536], True), ([1250, 940, 955, 963], False)]:
+            with self.subTest(ram=ram), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                directory = Path(tmp)
+                args = SimpleNamespace(capture_dir=directory, vm=directory, iso=None, native_view=True,
+                                       native_input=True, native_d3d11=True, optical_ref=None, maximum_seconds=60)
+                log = directory/'launcher-stderr.log'
+                ready = (b'MORPH: dual clock bounds accepted attempt=1\nMORPH: dual clock preflight complete\n'
+                         b'MORPH: native ramfb window created\nMORPH: D3D11 first frame submitted\n')
+                log.write_bytes(ready)
+                stack.enter_context(patch.object(lab, 'check_inventory'))
+                stack.enter_context(patch.object(lab, 'validate_blocks', return_value=1))
+                stack.enter_context(patch.object(lab, 'available_mib', side_effect=[4096, *ram, 2048]))
+                stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
+                sleep = stack.enter_context(patch.object(lab.time, 'sleep'))
+                output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                def advance(_):
+                    if recover and sleep.call_count == 3:
+                        log.write_bytes(ready + b'MORPH: native ramfb close requested\n')
+                sleep.side_effect = advance
+                proc = MagicMock()
+                proc.poll.return_value = None
+                proc.wait.return_value = 0
+                replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2,
+                           running, {}, paused, paused, paused]
+                if recover:
+                    replies.extend([{}, running, False, {}, True])
+                replies.extend([{}, {}])
+                proc.stdout = [json.dumps({'QMP': {}})] + [
+                    json.dumps({'id': i, 'return': value}) for i, value in enumerate(replies, 1)]
+                result = lab.run_qmp(args, proc, 1)
+                commands = [json.loads(c.args[0])['execute'] for c in proc.stdin.write.call_args_list]
+                self.assertEqual(result['reason'], 'operator-stop' if recover else 'resource-guard')
+                self.assertEqual(result['ram_pauses'], 1)
+                self.assertEqual(result['native_input_armed'], recover)
+                self.assertEqual(result['minimum_available_mib'], min(ram))
+                self.assertEqual(output.getvalue().count('Low host RAM:'), 1)
+                self.assertEqual(commands[4:9], ['query-status', 'stop'] + ['query-status'] * 3)
+                resume = ['cont', 'query-status', 'qom-get', 'qom-set', 'qom-get'] if recover else []
+                self.assertEqual(commands[9:], resume + ['stop', 'quit'])
+                self.assertFalse(lab.guest_restart(result))
 
     def test_duplicate_frames_acknowledge_input_without_reencoding(self):
         # Feed only in-memory QMP replies. No subprocess, guest or Pillow needed.

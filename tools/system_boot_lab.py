@@ -36,6 +36,11 @@ GIB = 1024**3
 CAPACITY = 64 * GIB
 RESERVE = SYSTEM_RESERVE
 GUARD_FAILURE = b'MORPH sparse guard stopped writes'
+VIEWER_START_MIB = 6144
+RAM_WARN_MIB = 1792
+RAM_PAUSE_MIB = 1280
+RAM_RESUME_MIB = 1536
+RESTART_WAIT_SECONDS = 30
 KEYS = {'ret', 'spc', 'tab', 'esc', 'up', 'down', 'left', 'right'}
 
 
@@ -77,7 +82,26 @@ def interactive_wait(quiet_frames, has_input):
 def memory_pause(available, paused):
     # Proactively pause before the existing 1024 MiB stop threshold. A paused
     # VM still consumes RAM, so both host watchdogs must continue sampling.
-    return available < (1536 if paused else 1280)
+    return available < (RAM_RESUME_MIB if paused else RAM_PAUSE_MIB)
+
+
+def viewer_mode(a):
+    return getattr(a, 'interactive', False) or getattr(a, 'native_view', False)
+
+
+def wait_for_restart_memory(deadline):
+    """Wait only between verified cold boots, with no launcher or worker alive."""
+    until = min(deadline - 60, time.monotonic() + RESTART_WAIT_SECONDS)
+    announced = False
+    while available_mib() < VIEWER_START_MIB:
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return False
+        if not announced:
+            print(f'Waiting for {VIEWER_START_MIB} MiB of available RAM before restart.', flush=True)
+            announced = True
+        time.sleep(min(1, remaining))
+    return True
 
 
 def check_resources(volume, allocated=0, *, interactive=False):
@@ -85,9 +109,11 @@ def check_resources(volume, allocated=0, *, interactive=False):
     required = required_free_bytes(allocated)
     free = shutil.disk_usage(volume).free
     available = available_mib()
-    required_ram = 6144 if interactive else 5120
+    required_ram = VIEWER_START_MIB if interactive else 5120
     print(f'Host RAM {available} MiB (need {required_ram} MiB); disk {free/2**30:.2f} GiB free '
           f'(need {required/2**30:.2f} GiB including 20 GiB reserve)', flush=True)
+    if available < required_ram:
+        print(f'Additional available RAM required: {required_ram - available} MiB', flush=True)
     if free < required:
         print(f'Additional free storage required: {(required-free+2**20-1)//2**20} MiB', flush=True)
     return available >= required_ram and free >= required
@@ -382,6 +408,7 @@ def run_qmp(a, process, expected_start, performance=None):
     storage_pauses = 0
     ram_paused = False
     ram_pauses = 0
+    pressure_warning = False
     quiet_frames = 0
     captures = 0
     stop_detail = None
@@ -417,8 +444,13 @@ def run_qmp(a, process, expected_start, performance=None):
             display_ready = state == 'ready'
         try:
             was_paused = storage_paused or ram_paused
-            need_ram = interactive and memory_pause(free_ram, ram_paused)
+            need_ram = (interactive or native_view) and memory_pause(free_ram, ram_paused)
             need_disk = transition in ('pause', 'wait')
+            if native_view and free_ram < RAM_WARN_MIB and not pressure_warning:
+                print(f'Low host RAM: {free_ram} MiB available. Close unused host apps.', flush=True)
+                pressure_warning = True
+            elif free_ram >= RAM_WARN_MIB:
+                pressure_warning = False
             if need_ram or need_disk:
                 if not was_paused:
                     require(execute('query-status')['running'], 'Guest already stopped')
@@ -428,7 +460,12 @@ def run_qmp(a, process, expected_start, performance=None):
                 if need_disk and not storage_paused:
                     storage_pauses += 1
                 if (ram_paused, storage_paused) != (need_ram, need_disk):
-                    print('Paused: ' + ('low host RAM' if need_ram else 'low host storage'), flush=True)
+                    causes = []
+                    if need_ram:
+                        causes.append(f'low host RAM (resume at {RAM_RESUME_MIB} MiB)')
+                    if need_disk:
+                        causes.append('low host storage')
+                    print('Paused: ' + ' and '.join(causes), flush=True)
                 ram_paused, storage_paused = need_ram, need_disk
             if was_paused or need_ram or need_disk:
                 status = execute('query-status')
@@ -543,7 +580,7 @@ def run_qmp(a, process, expected_start, performance=None):
         if performance is not None:
             performance.frame(frame_started, dumped)
         control = a.capture_dir/f'action-{action_index:04}.json'
-        memory_warning = interactive and free_ram < 1792
+        memory_warning = interactive and free_ram < RAM_WARN_MIB
         if announced != (raw_hash, action_index, memory_warning):
             index = getattr(a, 'restart_index', 0)
             suffix = f' boot={index}' if index else ''
@@ -710,7 +747,7 @@ def boot_once(a, previous=None):
             require(previous.get('engine_receipt') == receipt, 'Engine receipt changed between boots')
             require(previous['handoff_sha256'] == handoff_digest, 'Setup handoff changed between boots')
             check_disk_restart(previous, binding_digest, a.morph_pin, allocated)
-    require(check_resources(a.vm, allocated, interactive=getattr(a, 'interactive', False)),
+    require(check_resources(a.vm, allocated, interactive=viewer_mode(a)),
             'Insufficient RAM or storage')
     a.capture_dir.mkdir()
     profile=SimpleNamespace(
@@ -810,6 +847,9 @@ def run(a):
     deadline = time.monotonic() + a.maximum_seconds
     previous = None
     for index in range(limit + 1):
+        if index and viewer_mode(a):
+            require(wait_for_restart_memory(deadline),
+                    'Insufficient host RAM for viewer restart within the session budget; VM stopped')
         remaining = int(deadline - time.monotonic())
         if index and remaining < 60:
             print('Restart skipped: less than 60 seconds remain.', flush=True)

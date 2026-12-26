@@ -14,12 +14,14 @@ import system_view as viewer
 
 
 class InteractiveTests(unittest.TestCase):
-    def test_extra_headroom_only_for_interactive_mode(self):
+    def test_viewer_headroom_applies_to_native_and_screenshot_sessions(self):
         with patch.object(lab, 'available_mib', return_value=6143) as ram, \
                 patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=50 * lab.GIB)), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(lab.check_resources('volume', 1))
-            self.assertFalse(lab.check_resources('volume', 1, interactive=True))
+            for args in (SimpleNamespace(native_view=True), SimpleNamespace(interactive=True)):
+                self.assertFalse(lab.check_resources('volume', 1, interactive=lab.viewer_mode(args)))
+            self.assertTrue(lab.check_resources('volume', 1, interactive=lab.viewer_mode(SimpleNamespace())))
             ram.return_value = 6144
             self.assertTrue(lab.check_resources('volume', 1, interactive=True))
 
