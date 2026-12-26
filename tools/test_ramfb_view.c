@@ -82,7 +82,7 @@ typedef struct { bool held[256]; } QKbdState;
 static bool running = true;
 static DWORD consumer;
 static unsigned key_events, buttons, syncs, key_number;
-static unsigned paste_trace[4 * 32], paste_steps, hid_pending;
+static unsigned paste_trace[4 * 128], paste_steps, hid_pending;
 static bool paste_testing, hid_blocked;
 static uint32_t guest_leds;
 static int wheel, axes[2];
@@ -592,7 +592,10 @@ static void test_paste_only(void)
     assert(!morph_paste_decode(full, sizeof(full), scans));
     full[MORPH_PASTE_LIMIT] = 0;
     assert(morph_paste_decode(full, sizeof(full), scans) == MORPH_PASTE_LIMIT);
-    assert(!morph_paste_decode(full, MORPH_PASTE_MAX_BYTES + 2, scans));
+    uint16_t padded[4096] = { 'o', 'k', 0 };
+    assert(morph_paste_decode(padded, sizeof(padded), scans) == 2);
+    assert(morph_paste_decode(padded, sizeof(padded) - 1, scans) == 2);
+    assert(MORPH_PASTE_LIMIT <= G_N_ELEMENTS(input->events));
 
     g_atomic_int_set(&focused, 1);
     confirm_result = IDYES;
@@ -626,6 +629,8 @@ static void test_paste_only(void)
     assert(clipboard_reads == 2 && notices == 2 && input->count == G_N_ELEMENTS(input->events) - 1);
     morph_input_reset(input);
     morph_input_pump(input, &console, true, 1, &activity);
+    input->count = 1;
+    input->events[0].kind = MORPH_MOVE;
     morph_request_paste(window, input);
     assert(clipboard_reads == 3 && input->count == 2 && !paste_steps);
     hid_blocked = true;

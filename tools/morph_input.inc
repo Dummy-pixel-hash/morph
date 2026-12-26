@@ -87,14 +87,17 @@ static bool morph_enqueue_paste(MorphInput *input, HWND hwnd, uint64_t epoch,
                                 unsigned count)
 {
     AcquireSRWLockExclusive(&input->lock);
-    bool ok = count && count <= MORPH_PASTE_LIMIT && !input->count &&
+    /* A mouse move on the way back from the confirmation isn't a click.
+     * It is safe to replace a pending move but never discard a release. */
+    bool idle = !input->count || (input->count == 1 && input->events[0].kind == MORPH_MOVE);
+    bool ok = count && count <= MORPH_PASTE_LIMIT && idle &&
               count <= G_N_ELEMENTS(input->events) && input->wake &&
               morph_paste_allowed(input, hwnd) && input->paste_epoch == epoch &&
               morph_input_generation(input) == generation;
     if (ok) {
         int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
         input->paste_next = now;
-        input->paste_deadline = now + 3000;
+        input->paste_deadline = now + MAX(3000, (int)count * 100);
         input->paste_owner = hwnd;
         for (unsigned i = 0; i < count; i++) {
             input->events[i] = (MorphInputEvent) {

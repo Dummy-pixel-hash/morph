@@ -118,7 +118,7 @@ static void morph_request_paste(HWND hwnd, MorphInput *input)
     /* Bind consent to this clipboard version without reading its contents. */
     DWORD sequence = GetClipboardSequenceNumber();
     if (MessageBoxW(hwnd, L"Type the current host clipboard into the guest as keystrokes?\n"
-                         L"Up to 32 printable US ASCII characters; no Enter.\n"
+                         L"Up to 128 printable US ASCII characters; no Enter.\n"
                          L"Continue only if the guest field is safe for this text.",
                     L"MORPH - Type host clipboard", MB_YESNO | MB_DEFBUTTON2 |
                     MB_ICONQUESTION) != IDYES || !morph_paste_allowed(input, hwnd)) {
@@ -132,22 +132,33 @@ static void morph_request_paste(HWND hwnd, MorphInput *input)
     }
     uint16_t scans[MORPH_PASTE_LIMIT];
     unsigned count = 0;
-    if (sequence && sequence == GetClipboardSequenceNumber() && OpenClipboard(hwnd)) {
-        HANDLE data = sequence == GetClipboardSequenceNumber() ? GetClipboardData(CF_UNICODETEXT) : NULL;
-        SIZE_T bytes = data ? GlobalSize(data) : 0;
-        if (bytes && bytes <= MORPH_PASTE_MAX_BYTES && sequence == GetClipboardSequenceNumber()) {
-            const uint16_t *text = GlobalLock(data);
-            if (text) {
-                count = morph_paste_decode(text, bytes, scans);
-                GlobalUnlock(data);
+    const WCHAR *reason = L"Clipboard changed during confirmation. Try again.";
+    if (sequence && sequence == GetClipboardSequenceNumber()) {
+        reason = L"Clipboard busy. Release the mouse and try again.";
+        if (OpenClipboard(hwnd)) {
+            HANDLE data = sequence == GetClipboardSequenceNumber() ? GetClipboardData(CF_UNICODETEXT) : NULL;
+            SIZE_T bytes = data ? GlobalSize(data) : 0;
+            reason = L"No plain text available. Copy text first.";
+            if (bytes) {
+                const uint16_t *text = GlobalLock(data);
+                if (text) {
+                    count = morph_paste_decode(text, bytes, scans);
+                    GlobalUnlock(data);
+                    reason = L"Typing accepts 1-128 printable US ASCII characters without line breaks. Use shared text for Unicode or multiple lines.";
+                }
+            }
+            CloseClipboard();
+            if (sequence != GetClipboardSequenceNumber()) {
+                count = 0;
+                reason = L"Clipboard changed while reading it. Try again.";
             }
         }
-        CloseClipboard();
     }
-    bool queued = morph_enqueue_paste(input, hwnd, epoch, generation, scans, count);
+    bool queued = count && morph_enqueue_paste(input, hwnd, epoch, generation, scans, count);
     SecureZeroMemory(scans, sizeof(scans));
     if (!queued && morph_paste_allowed(input, hwnd)) {
-        MessageBoxW(hwnd, L"Nothing sent. Check that the clipboard hasn't changed, contains 1 to 32 printable US ASCII characters, and guest input is idle.",
+        if (count) { reason = L"Guest input is busy. Release keys and buttons, then retry."; }
+        MessageBoxW(hwnd, reason,
                     L"MORPH - Clipboard not sent", MB_OK | MB_ICONINFORMATION);
     }
 }
