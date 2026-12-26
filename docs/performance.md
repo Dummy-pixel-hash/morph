@@ -39,6 +39,10 @@ The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py`
 
 Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride and a source span up to 64 MiB are displayed. Unsupported surfaces clear the view. Two CPU buffers can commit about 63.3 MiB combined at 4K; GPU assets and driver overhead cost additional shared memory and are not fully covered by the job's private commit cap. No live frame rate, responsiveness or guest compatibility claim has been verified.
 
+### Input after idle
+
+The idle scan interval can reach 250 ms. Dispatching a current-generation input now resets that backoff and requests the active interval on the QEMU main loop (16 ms D3D11, 33 ms GDI). No synchronous draw, upload or new worker is involved. A screenshot viewer or older pinned QEMU package does not gain this change from the Python controller alone. The hidden-window fixture exercises both schedules, not live input-to-display latency.
+
 ### D3D11 and host counters
 
 The manual workflow variants `sp804-dual-d3d11` and `sp804-dual-network-d3d11` compile SM4 shaders with the ARM64 Windows SDK FXC, embed DXBC in the QEMU display unit, and link graphics libraries to the system emulator. The latter also includes the [network lab](network-lab.md); runtime networking stays off by default. The SDK version and build input hashes are recorded in `shaders.json`.
@@ -48,6 +52,12 @@ On a separately authorized disk-only trial, `--native-view` selects GDI. Adding 
 `--graphics-stats` is independent of `--profile` and works with either native backend. `result.json` identifies the presenter and whether the controller observed readiness. When requested it also records report status (`saved`, `missing`, `invalid`, `write-failed`). A single valid [host counter report](graphics/performance.md) is stored as `graphics.json` in that boot's private capture. Missing reports are not zero counters. These metrics do not measure guest FPS.
 
 Host GPU presentation of this framebuffer and guest 3D acceleration are different projects. The pinned tree's `hw/display/meson.build` checks for both virglrenderer and OpenGL for the virgl backend. A successful host build alone does not establish a signed Windows ARM64 graphics driver or accelerated guest rendering.
+
+### Guest resolution, not just window scaling
+
+The [pinned EDK2 RAMFB driver](https://github.com/tianocore/edk2/blob/3d244c3b364bd4e21261380662186d064659161c/OvmfPkg/QemuRamfbDxe/QemuRamfb.c) initializes 800×600 and lists only 640×480, 800×600 and 1024×768. Its [console defaults](https://github.com/tianocore/edk2/blob/3d244c3b364bd4e21261380662186d064659161c/OvmfPkg/Include/Dsc/OvmfDisplayPcds.dsc.inc) request 1280×800, which is missing from that table. GraphicsConsoleDxe tries 800×600 when the preference is unsupported. Fullscreen scaling cannot add desktop pixels.
+
+The optional `sp804-secure-wide` firmware workflow variant extends the table with 1280×720, 1280×800, 1600×900 and 1920×1080. The existing 800×600 startup mode and indices are retained. Firmware reserves the largest 32-bit framebuffer (about 7.91 MiB instead of 3 MiB). These are firmware GOP modes, **not** live Windows resize or a guarantee Windows will select a mode. Test the native viewer, not the fixed 800×600 screenshot viewer. The firmware must be built and qualified separately with its own approved pins and Secure Boot checks. The engine-only upgrade cannot change a bound VM's firmware. Never edit the existing VM's NVRAM or replace its firmware in place.
 
 ## B2/B3: focused local input (experimental)
 

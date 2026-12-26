@@ -1,0 +1,31 @@
+"""Build-only widescreen GOP modes for a separate pinned ArmVirt firmware lab."""
+import hashlib
+from pathlib import Path
+import sys
+
+# Normalized LF source at EDK2 3d244c3b364bd4e21261380662186d064659161c.
+SOURCE = '9f919af8cfb9861a359197e96c97796169b6509e823a11a1ba196fa4106f03a9'
+MODES = ((1280, 720), (1280, 800), (1600, 900), (1920, 1080))
+
+
+def patch(root):
+    source = Path(root)/'OvmfPkg/QemuRamfbDxe/QemuRamfb.c'
+    raw = source.read_bytes()
+    text = raw.replace(b'\r\n', b'\n')
+    if hashlib.sha256(text).hexdigest() != SOURCE:
+        raise ValueError('Unexpected or already patched QemuRamfb source')
+    # Keep the three existing indices and safe 800x600 early startup.
+    # ArmVirt already requests 1280x800 for the graphics console. Upstream
+    # computes the reserved pages from the largest table entry before use.
+    anchor = b'    768,  // VerticalResolution\n  }'
+    if text.count(anchor + b'\n};') != 1:
+        raise ValueError('Unexpected GOP mode table')
+    additions = ''.join(f',{{\n    0,\n    {width},\n    {height},\n  }}' for width, height in MODES)
+    text = text.replace(anchor, anchor + additions.encode('ascii'), 1)
+    if b'\r\n' in raw:
+        text = text.replace(b'\n', b'\r\n')
+    source.write_bytes(text)
+
+
+if __name__ == '__main__':
+    patch(sys.argv[1])
