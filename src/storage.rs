@@ -135,7 +135,7 @@ fn mkdir_plain(path: &Path) -> Result<(), String> {
     checked_dir(path)
 }
 
-fn runtime_path() -> Result<PathBuf, String> {
+fn runtime_location() -> Result<PathBuf, String> {
     let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?);
     // Require a local fixed drive, not a UNC path or device namespace.
     let prefix = local.components().next().ok_or("Invalid LOCALAPPDATA")?;
@@ -149,8 +149,13 @@ fn runtime_path() -> Result<PathBuf, String> {
     if !local.is_absolute() || unsafe { GetDriveTypeW([drive as u16, 58, 92, 0].as_ptr()) } != 3 {
         return Err("LOCALAPPDATA must be on a local fixed drive".into());
     }
-    checked_ancestors(&local)?;
     Ok(local.join("MORPH"))
+}
+
+fn runtime_path() -> Result<PathBuf, String> {
+    let base = runtime_location()?;
+    checked_ancestors(base.parent().ok_or("Missing runtime parent")?)?;
+    Ok(base)
 }
 
 fn root(create: bool) -> Result<PathBuf, String> {

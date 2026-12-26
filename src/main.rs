@@ -1,5 +1,6 @@
 mod artifacts;
 mod job;
+mod manager;
 mod native_probe;
 mod process;
 mod resources;
@@ -641,6 +642,7 @@ fn run() -> Result<(), String> {
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
         Some("storage-report") if args.len() == 1 => storage::usage::report(),
+        Some("manager") if args.len() == 1 => manager::run(),
         Some("disk-info") if args.len() == 2 => {
             storage::dynamic::inspect(args[1].to_str().ok_or("Invalid VM name")?)
         }
@@ -812,7 +814,7 @@ fn run() -> Result<(), String> {
                 "Experimental bound system lab: install-boot <qemu.exe> <windows.iso> <vm-directory> or disk-boot <qemu.exe> <vm-directory>; use the lab TPM controller and pinned profiles."
             );
             println!(
-                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB | --dynamic>\nmorph disk-info <dynamic-vm-name>\nmorph storage-report\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--experimental-vars-template VARS.fd SHA256] [--private-disk | --dynamic-disk]"
+                "morph doctor\nmorph qemu-check <qemu-system-aarch64.exe>\nmorph disk-create <vm-name> <size-MiB | --dynamic>\nmorph disk-info <dynamic-vm-name>\nmorph storage-report\nmorph manager\nmorph boot-test <qemu.exe> <windows.iso> <vm-directory> [--diagnostic-tcg] [--headless] [--cpus N] [--memory-mib N] [--experimental-firmware QEMU_EFI.fd] [--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256] [--experimental-vars-template VARS.fd SHA256] [--private-disk | --dynamic-disk]"
             );
             Ok(())
         }

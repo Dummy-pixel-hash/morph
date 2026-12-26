@@ -20,6 +20,8 @@ cargo build --release --offline
 
 `doctor` creates a temporary WHPX partition, configures the ARM64 interrupt controller, creates and deletes a virtual CPU, then explicitly releases the partition. No guest RAM, disk or resident service is created. `qemu-check` reads only the PE header to reject non-ARM64 executables, then checks whether the build advertises WHPX. It does not establish guest boot compatibility.
 
+To inspect managed VMs without starting a guest or probing WHPX, run `.\target\release\morph.exe manager`. The [read-only Windows VM Manager](docs/manager.md) shows host allocation and logical disk capacity side by side. Press `Alt+R` to refresh.
+
 WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvpartitionpropertydatatypes
 
 ## Design constraints
