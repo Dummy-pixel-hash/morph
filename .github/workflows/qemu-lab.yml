@@ -170,12 +170,25 @@ jobs:
           fi
           (cd output && sha256sum *.exe *.dll > SHA256SUMS)
           printf '%s\n' 'Experimental diagnostic binary; not a production release.' > output/NOTICE.txt
+          if [[ -f MORPHCLP.EXE ]]; then
+            mkdir guest-tools
+            cp MORPHCLP.EXE tools/morph_clip_guest.c tools/morph_clipboard.h tools/morph_clip_exchange.inc guest-tools/
+            (cd guest-tools && sha256sum MORPHCLP.EXE > SHA256SUMS)
+          fi
           tar --exclude=.git --exclude=build -czf qemu-corresponding-source.tar.gz -C qemu .
       - name: Upload experimental executable
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qemu-arm64-${{ matrix.variant }}
           path: output/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload optional ARM64 guest helper and source
+        if: ${{ hashFiles('guest-tools/MORPHCLP.EXE') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: morph-guest-tools-${{ matrix.variant }}
+          path: guest-tools/
           retention-days: 7
           if-no-files-found: error
       - name: Upload corresponding QEMU source

@@ -19,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import clipboard_tools
 from clock_admission import ClockAttemptLimit, exhausted
 from engine_transition import reviewed_identity
 import network_progress
@@ -566,6 +567,9 @@ def run_qmp(a, process, expected_start, performance=None):
                     armed = True
                     if getattr(a, 'shared_clipboard', False):
                         system_graphics.attach_clipboard(execute)
+                        if getattr(a, 'clipboard_helper_pin', None) is not None:
+                            clipboard_tools.attach(execute, a.capture_dir)
+                            print('Read-only MORPH TOOLS attached. Run MORPHCLP.EXE in the guest.', flush=True)
                         print('Clipboard device attached. Enable sharing in the viewer and guest.', flush=True)
                 time.sleep(1)
                 continue
@@ -703,6 +707,8 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'storage-pause-timeout'
     record = {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
+            'clipboard_device_attached':armed and getattr(a, 'shared_clipboard', False),
+            'clipboard_tools_attached':armed and getattr(a, 'clipboard_helper_pin', None) is not None,
             'presentation':'d3d11' if d3d else 'gdi' if native_view else 'screenshot',
             'display_ready_observed':display_ready, 'graphics_stats_requested':stats,
             'network_mode':network, 'network_attached':network_attached,
@@ -788,7 +794,7 @@ def boot_once(a, previous=None):
     )
     env={k:v for k,v in os.environ.items() if not k.upper().startswith('MORPH_EXPERIMENTAL_')}
     env['MORPH_EXPERIMENTAL_DUAL_GATE']='1'
-    with boot_pipes(profile) as ((handles,startup,ends),summary,binding,_):
+    with clipboard_tools.media(a), boot_pipes(profile) as ((handles,startup,ends),summary,binding,_):
         with (a.capture_dir/'launcher-stderr.log').open('wb') as err:
             if previous is not None:
                 require(a.session_deadline - time.monotonic() >= 60,
@@ -882,6 +888,9 @@ def run(a):
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
     require(not getattr(a, 'shared_clipboard', False) or (a.native_input and a.handoff),
             'Shared clipboard requires disk-only --native-view --native-input')
+    helper = getattr(a, 'clipboard_helper_pin', None)
+    require(helper is None or (getattr(a, 'shared_clipboard', False) and re.fullmatch('[0-9a-f]{64}', helper)),
+            'Guest helper requires --shared-clipboard and a reviewed SHA256 pin')
     require(not getattr(a, 'firmware_menu', False) or (a.native_input and a.handoff),
             'Firmware menu requires disk-only --native-view --native-input')
     require(not getattr(a, 'interactive', False) or not (a.iso or a.native_view),
@@ -954,6 +963,7 @@ if __name__ == '__main__':
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
     p.add_argument('--shared-clipboard', action='store_true', help='Offer an opt-in USB text channel to the guest helper; sharing starts disabled')
+    p.add_argument('--clipboard-helper-pin', help='Also present the exact pinned MORPHCLP.EXE on a read-only, non-bootable USB volume')
     p.add_argument('--firmware-menu', action='store_true', help='Allow 10 seconds for Esc/F2 on the first native disk boot; no automatic key presses')
     p.add_argument('--native-d3d11', action='store_true', help='Hardware D3D11 host presentation with --native-view; no fallback')
     p.add_argument('--graphics-stats', action='store_true', help='Save native host presentation counters in graphics.json')

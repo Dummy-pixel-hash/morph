@@ -4,7 +4,7 @@
 
 Use a trusted, approved disk-only build with `--native-view --native-input --shared-clipboard`. This last flag adds a local vendor-defined USB HID device **after** boot admission and input arming. It neither enables networking nor grants clipboard access by itself. Old engines are rejected before launch. There is no guest kernel driver, background service or host TCP endpoint.
 
-1. Run the ARM64 **MORPHCLP.EXE** helper *inside the guest*, as the current user. Accept the sharing prompt only for a trusted host. Leave its console open. Build in a CLANGARM64 development shell with `clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE`. Never disable Windows security to run a helper.
+1. In the guest, open **This PC → MORPH TOOLS → MORPHCLP.EXE** if the read-only helper volume was requested, or run a previously verified local copy. Accept the sharing prompt only for a trusted host. Leave its console open. Never disable Windows security to run a helper.
 2. Right-click the viewer title bar and select **Share text both ways…**. Confirm once. The title should change from **Waiting for guest clipboard** to **Text sharing ON**. The guest must connect within one minute.
 3. Copy new text with **Ctrl+C**, switch windows and paste with **Ctrl+V**. The host checks for changes when the viewer is focused, including on return. Allow a moment for USB delivery before pasting or leaving the guest. A new local copy takes priority over a competing update. No automatic paste, Enter, or commands are sent.
 4. Select the same menu item again or press **Esc** in the helper console to stop. A VM pause/reset, viewer minimization, disarm or loss of guest heartbeat ends sharing. Restart the helper and re-enable it to reconnect. Existing clipboard contents are not cleared.
@@ -12,6 +12,10 @@ Use a trusted, approved disk-only build with `--native-view --native-input --sha
 Only new `CF_UNICODETEXT` copies are shared, up to 1,000 UTF-16 code units, including Unicode, tabs and line breaks. Oversized or malformed text, images and file lists are not transferred. A clipboard item marked to exclude monitoring, history or cloud sharing is skipped. Imports are marked to exclude monitoring and aren't reflected back. Never copy secrets while sharing: any guest application could access or replace shared text. See the [trust boundary](../security.md#clipboard-trust-boundary).
 
 The wire format is a fixed-size HID feature report. Guest helper and host validate the version, size and UTF-16. Revision checks reject stale writes. Synthetic Windows tests exercise both peers and fake clipboards, not a live guest. Driver enumeration and delivery still require a Windows trial.
+
+### Optional delivery without network access
+
+Build the helper in a Windows CLANGARM64 development shell with `clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE`. Keep it in `guest-tools/MORPHCLP.EXE` beside (not inside) the verified `qemu-package` directory. Record the SHA-256 from the trusted build. Add `--clipboard-helper-pin <sha256>` alongside `--shared-clipboard` only if you want to expose this helper in the guest. The controller creates an 8 MiB, single-file FAT16 volume under the private capture, holds it read-only, checks the block node before hotplug, and never autoruns or installs the file. This is not installer media or a host folder share. No input, clipboard or helper option is implicit in networking.
 
 ## One-way typing without the helper
 
