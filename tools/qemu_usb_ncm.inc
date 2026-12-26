@@ -9,7 +9,7 @@ typedef struct MorphNcm {
     size_t rx_size, rx_pos, tx_size;
     uint32_t input_limit;
     uint16_t sequence;
-    bool active;
+    bool active, rx_filling;
     unsigned notification;
 } MorphNcm;
 
@@ -19,7 +19,7 @@ static void mn_reset(USBDevice *dev)
     n->rx_size = n->rx_pos = n->tx_size = 0;
     n->input_limit = MN_NTB_MAX;
     n->sequence = 0;
-    n->active = false;
+    n->active = n->rx_filling = false;
     n->notification = 0;
     n->parent.filter = 0;
 }
@@ -37,6 +37,7 @@ static void mn_interface(USBDevice *dev, int iface, int old, int alt)
         return;
     }
     n->active = alt == 1;
+    n->rx_filling = false;
     n->rx_size = n->rx_pos = n->tx_size = 0;
     n->notification = n->active ? 2 : 1;
     usb_wakeup(n->parent.intr, 0);
@@ -172,21 +173,62 @@ static ssize_t mn_receive(NetClientState *nc, const uint8_t *buf, size_t size)
     if (!n->active || !s->dev.config) {
         return -1;
     }
-    if (n->rx_size) {
-        return 0;
+    bool first = !n->rx_size;
+    if (first) {
+        n->rx_size = mn_encode(n->rx, n->input_limit, n->sequence, mn_mps(n), buf, size);
+        if (!n->rx_size) {
+            return -1;
+        }
+        n->sequence++;
+    } else {
+        if (!n->rx_filling) {
+            return 0;
+        }
+        size_t block = mn_append(n->rx, n->input_limit, mn_mps(n), buf, size);
+        if (!block) {
+            return 0;
+        }
+        n->rx_size = block;
     }
-    n->rx_size = mn_encode(n->rx, n->input_limit, n->sequence, mn_mps(n), buf, size);
-    if (!n->rx_size) {
-        return -1;
-    }
-    n->sequence++;
-    n->rx_pos = 0;
     morph_data_stage(s, buf, size, MORPH_IN);
     if (!s->morph_dhcp_seen) {
         s->morph_dhcp_seen = morph_dhcp_ack(buf, size, s->conf.macaddr.a);
     }
-    usb_wakeup(s->bulk_in, 0);
+    if (first) {
+        usb_wakeup(s->bulk_in, 0);
+    }
     return size;
+}
+
+static void mn_bulk_in(MorphNcm *n, USBPacket *p)
+{
+    if (!n->rx_size) {
+        p->status = USB_RET_NAK;
+        return;
+    }
+    NetClientState *nc = qemu_get_queue(n->parent.nic);
+    size_t requested = usb_packet_size(p);
+    if (!n->rx_pos && requested >= n->input_limit && !qemu_can_receive_packet(nc)) {
+        /* Only grow a fresh NTB when this guest read can finish it. The
+         * blocked NIC already has a backlog; do not wait for more traffic. */
+        n->rx_filling = true;
+        qemu_flush_queued_packets(nc);
+        n->rx_filling = false;
+    }
+    size_t bytes = MIN(requested, n->rx_size - n->rx_pos);
+    usb_packet_copy(p, n->rx + n->rx_pos, bytes);
+    n->rx_pos += bytes;
+    if (n->rx_pos == n->rx_size) {
+        /* Own encoder: walk the local NDP, excluding its zero terminator. */
+        const uint8_t *ndp = n->rx + mn_get16(n->rx + 10);
+        size_t table = mn_get16(ndp + 4);
+        for (size_t i = 8; i + 4 < table; i += 4) {
+            morph_data_stage(&n->parent, n->rx + mn_get16(ndp + i),
+                             mn_get16(ndp + i + 2), MORPH_READ);
+        }
+        n->rx_size = n->rx_pos = 0;
+        qemu_flush_queued_packets(nc);
+    }
 }
 
 static void mn_bulk_out(MorphNcm *n, USBPacket *p)
@@ -234,18 +276,7 @@ static void mn_data(USBDevice *dev, USBPacket *p)
     } else if (p->pid == USB_TOKEN_OUT) {
         mn_bulk_out(n, p);
     } else if (p->pid == USB_TOKEN_IN) {
-        if (!n->rx_size) {
-            p->status = USB_RET_NAK;
-            return;
-        }
-        size_t bytes = MIN(usb_packet_size(p), n->rx_size - n->rx_pos);
-        usb_packet_copy(p, n->rx + n->rx_pos, bytes);
-        n->rx_pos += bytes;
-        if (n->rx_pos == n->rx_size) {
-            morph_data_stage(&n->parent, n->rx + MN_DATA, mn_get16(n->rx + MN_NTH + 10), MORPH_READ);
-            n->rx_size = n->rx_pos = 0;
-            qemu_flush_queued_packets(qemu_get_queue(n->parent.nic));
-        }
+        mn_bulk_in(n, p);
     } else {
         p->status = USB_RET_STALL;
     }

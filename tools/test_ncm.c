@@ -4,6 +4,51 @@
 #include <stdio.h>
 #include "morph_ncm.h"
 
+static void check_burst(size_t mps)
+{
+    uint8_t wire[MN_NTB_MAX], saved[MN_NTB_MAX], frame[MN_ETH_MAX];
+    MorphNcmSpan spans[MN_FRAMES];
+    size_t block = 0;
+
+    /* A short burst becomes one NTB without changing its sequence number. */
+    memset(wire, 0xa5, sizeof(wire));
+    for (unsigned i = 0; i < MN_FRAMES; i++) {
+        size_t len = 60 + i % 4;
+        memset(frame, i + 1, len);
+        block = i ? mn_append(wire, MN_NTB_MIN, mps, frame, len)
+                  : mn_encode(wire, MN_NTB_MIN, 0xffff, mps, frame, len);
+        assert(block && block < MN_NTB_MIN && block % mps && wire[block] == 0xa5);
+        assert(mn_get16(wire + 6) == 0xffff && mn_get16(wire + 8) == block);
+        assert(mn_decode(wire, block, spans) == i + 1);
+        for (unsigned j = 0; j <= i; j++) {
+            assert(spans[j].offset % 4 == 2 && spans[j].length == 60 + j % 4);
+            for (size_t k = 0; k < spans[j].length; k++) {
+                assert(wire[spans[j].offset + k] == j + 1);
+            }
+        }
+    }
+    memcpy(saved, wire, sizeof(wire));
+    assert(!mn_append(wire, MN_NTB_MIN, mps, frame, 60));
+    assert(!memcmp(wire, saved, sizeof(wire)));
+
+    /* Put the NDP end on a USB packet boundary, with and without room
+     * for a short-transfer byte. An oversized append must not trim it. */
+    size_t boundary = mps == 64 ? 128 : mps;
+    memset(frame, 0x5a, sizeof(frame));
+    assert(mn_encode(wire, MN_NTB_MIN, 0, mps, frame, 60));
+    block = mn_append(wire, MN_NTB_MIN, mps, frame, boundary - 110);
+    assert(block == boundary + 1 && wire[boundary] == 0);
+    assert(mn_decode(wire, block, spans) == 2);
+    assert(mn_encode(wire, MN_NTB_MIN, 1, mps, frame, MN_ETH_MAX));
+    memcpy(saved, wire, sizeof(wire));
+    assert(!mn_append(wire, MN_NTB_MIN, mps, frame, MN_ETH_MAX));
+    assert(!mn_append(wire, MN_NTB_MIN, mps, frame, 13));
+    assert(!memcmp(wire, saved, sizeof(wire)));
+    block = mn_append(wire, MN_NTB_MIN, mps, frame, 482);
+    assert(block == MN_NTB_MIN && mn_decode(wire, block, spans) == 2);
+    assert(wire[block] == saved[block]);
+}
+
 int main(void)
 {
     uint8_t wire[MN_NTB_MAX], ethernet[MN_ETH_MAX];
@@ -12,6 +57,7 @@ int main(void)
         ethernet[i] = (uint8_t)i;
     }
     for (size_t mps = 64; mps <= 512; mps *= 8) {
+        check_burst(mps);
         for (size_t len = 14; len <= MN_ETH_MAX; len++) {
             memset(wire, 0xa5, MN_NTB_MIN);
             size_t block = mn_encode(wire, MN_NTB_MIN, 0xabcd, mps, ethernet, len);

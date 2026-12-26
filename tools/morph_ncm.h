@@ -74,8 +74,17 @@ static unsigned mn_decode(const uint8_t *p, size_t length, MorphNcmSpan *spans)
     return 0;
 }
 
-/* One inbound frame per block: avoid batching latency during setup. Make
- * the transfer short unless it fills the negotiated guest buffer exactly. */
+/* End with a short packet unless the negotiated buffer is full. */
+static size_t mn_finish(uint8_t *p, size_t block, size_t limit, size_t mps)
+{
+    if (block < limit && !(block % mps)) {
+        p[block++] = 0;
+    }
+    mn_put16(p + 8, block);
+    return block;
+}
+
+/* Keep the compact single-frame layout for immediate reads. */
 static size_t mn_encode(uint8_t *p, size_t limit, uint16_t seq, size_t mps,
                         const uint8_t *frame, size_t bytes)
 {
@@ -94,10 +103,39 @@ static size_t mn_encode(uint8_t *p, size_t limit, uint16_t seq, size_t mps,
     mn_put16(p + MN_NTH + 8, MN_DATA);
     mn_put16(p + MN_NTH + 10, bytes);
     memcpy(p + MN_DATA, frame, bytes);
-    if (block < limit && !(block % mps)) {
-        p[block++] = 0;
+    return mn_finish(p, block, limit, mps);
+}
+
+/* Grow only a locally encoded, unread NTB. Move the NDP, not the existing
+ * payload; leave the block untouched if the next datagram will not fit. */
+static inline size_t mn_append(uint8_t *p, size_t limit, size_t mps,
+                               const uint8_t *frame, size_t bytes)
+{
+    uint8_t *ndp = p + mn_get16(p + 10);
+    size_t table = mn_get16(ndp + 4);
+    if (table >= MN_NDP + 4 * (MN_FRAMES - 1) || bytes < 14 || bytes > MN_ETH_MAX ||
+        limit < MN_NTB_MIN || limit > MN_NTB_MAX || (mps != 64 && mps != 512)) {
+        return 0;
     }
-    mn_put16(p + 8, block);
-    return block;
+    size_t end = (size_t)mn_get16(ndp + table - 8) + mn_get16(ndp + table - 6);
+    size_t start = (end + 1) / 4 * 4 + 2; /* Ethernet starts at 2 mod 4. */
+    size_t next = (start + bytes + 3) & ~(size_t)3;
+    size_t block = next + table + 4;
+    if (block > limit) {
+        return 0;
+    }
+    memmove(p + next, ndp, table);
+    if (ndp == p + MN_NTH) {
+        memset(ndp, 0, table);
+    }
+    memset(p + end, 0, start - end);
+    memcpy(p + start, frame, bytes);
+    memset(p + start + bytes, 0, next - start - bytes);
+    mn_put16(p + 10, next);
+    mn_put16(p + next + 4, table + 4);
+    mn_put16(p + next + table - 4, start);
+    mn_put16(p + next + table - 2, bytes);
+    memset(p + next + table, 0, 4);
+    return mn_finish(p, block, limit, mps);
 }
 #endif
