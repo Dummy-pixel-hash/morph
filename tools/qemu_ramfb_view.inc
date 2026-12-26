@@ -457,18 +457,34 @@ done:
     return NULL;
 }
 
+static void morph_refresh_interval(MorphView *v)
+{
+    qemu_console_listener_set_refresh(&v->listener, v->quiet >= 32 ? 250 :
+                                     v->quiet >= 8 ? 80 : (v->d3d ? 16 : 33));
+}
+
 static void morph_input_dispatch(void *opaque)
 {
     MorphView *v = opaque;
+    bool activity;
     bool was = g_atomic_int_get(&v->input.ready);
     if (morph_input_pump(&v->input, v->console,
                          v->surface_ok && g_atomic_int_get(&v->visible) &&
                          !g_atomic_int_get(&v->occluded) &&
                          !g_atomic_int_get(&v->presentation_failed) &&
                          (uint64_t)InterlockedCompareExchange64(&v->input.displayed_generation,0,0)==v->frame.generation,
-                         v->frame.generation)) {
+                         v->frame.generation, &activity)) {
         /* A single timer for contention/bursts; no idle polling. */
         timer_mod(v->input_retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
+    }
+    /* An idle screen may be 250 ms from the next poll. Re-arm the normal
+     * refresh timer for a burst of input, without forcing a synchronous draw. */
+    if (activity) {
+        bool backed_off = v->quiet >= 8;
+        v->quiet = 0;
+        if (backed_off) {
+            morph_refresh_interval(v);
+        }
     }
     if (was != !!g_atomic_int_get(&v->input.ready)) {
         SetEvent(v->changed);
@@ -512,8 +528,7 @@ static void morph_refresh(DisplayChangeListener *listener)
     if (changed) {
         view->quiet=0; morph_add(&view->stats,MS_CHANGE,1);
     } else if (view->quiet<32) { ++view->quiet; }
-    qemu_console_listener_set_refresh(listener, view->quiet>=32 ? 250 :
-        view->quiet>=8 ? 80 : (view->d3d ? 16 : 33));
+    morph_refresh_interval(view);
     /* Never apply queued clicks to a replacement screen geometry. */
     bool resized = generation != view->frame.generation;
     if (resized) {

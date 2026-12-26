@@ -301,13 +301,14 @@ static void test_input(MorphView *view)
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     drain();
     assert(!key_events && !input->ready); /* display only */
+    assert(listener->interval == 250);
     g_atomic_int_set(&input->enabled, 1);
     qemu_bh_schedule(input->wake); drain();
     assert(input->ready);
     g_atomic_int_set(&focused, 0);
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     drain();
-    assert(!key_events);
+    assert(!key_events && listener->interval == 250);
     g_atomic_int_set(&focused, 1);
     send_test(WM_KEYDOWN, VK_CONTROL, 0x11d << 16);
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
@@ -315,6 +316,7 @@ static void test_input(MorphView *view)
     assert(!key_events); /* No QEMU calls from the window thread. */
     drain();
     assert(key_events == 2 && key_number == 0x1e && input->kbd->held[0x9d]);
+    assert(listener->interval == 33 && view->quiet == 0);
     send_test(WM_KEYUP, 'A', 0x1e << 16);
     send_test(WM_KEYDOWN, VK_RETURN, 0x11c << 16);
     drain();
@@ -408,8 +410,12 @@ static void mock_gpu_case(QemuConsole *c)
     InterlockedExchange(&hold_submit,1); send_test(WM_PAINT,0,0);
     assert(WaitForSingleObject(blocked_submit,3000)==WAIT_OBJECT_0);
     unsigned before=key_events, updates=c->updates;
+    v->quiet=32;
+    morph_refresh_interval(v);
+    assert(listener->interval==250);
     send_test(WM_KEYDOWN,'A',0x1e << 16); drain();
     assert(key_events==before+1 && v->input.kbd->held[0x1e] && c->updates==updates);
+    assert(listener->interval==16 && v->quiet==0);
     send_test(WM_KEYUP,'A',0x1e << 16); drain();
     InterlockedExchange(&hold_submit,0); SetEvent(unblock_submit);
     InterlockedExchange(&force_second_loss,1); send_test(WM_PAINT,0,0);

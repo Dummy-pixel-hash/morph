@@ -124,7 +124,8 @@ static void morph_send_event(MorphInput *input, QemuConsole *con,
     qemu_input_event_sync();
 }
 
-static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable, uint64_t generation)
+static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable,
+                             uint64_t generation, bool *activity)
 {
     /* Keep bursts smaller than the HID device queue. */
     MorphInputEvent batch[6];
@@ -133,6 +134,7 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable, u
     bool running = runstate_is_running();
     bool ready = running && usable && g_atomic_int_get(&input->enabled);
 
+    *activity = false;
     if (!TryAcquireSRWLockExclusive(&input->lock)) {
         return true; /* bounded deferred retry, never a BH spin */
     }
@@ -160,6 +162,7 @@ static bool morph_input_pump(MorphInput *input, QemuConsole *con, bool usable, u
         }
         morph_time(input->stats, MT_INPUT, batch[i].enqueued, morph_tick(input->stats));
         morph_send_event(input, con, &batch[i]);
+        *activity = true;
     }
     return more;
 }
