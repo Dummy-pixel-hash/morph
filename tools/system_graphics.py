@@ -21,14 +21,26 @@ def options(a):
     return d3d, stats
 
 
-def check_build(qemu, d3d, stats):
+CLIPBOARD_DEVICE = 'morph-usb-clipboard'
+
+def attach_clipboard(execute):
+    """Expose a local, initially disabled HID mailbox; never send text via QMP."""
+    execute('device_add', {'driver': CLIPBOARD_DEVICE, 'id': 'morph-clipboard'}, timeout=2)
+    for prop in ('realized', 'attached'):
+        if execute('qom-get', {'path': '/machine/peripheral/morph-clipboard', 'property': prop}, timeout=1) is not True:
+            raise RuntimeError('Clipboard device did not attach')
+
+
+def check_build(qemu, d3d, stats, clipboard=False):
     """Reject a known incompatible package before starting the TPM or launcher.
 
     Markers don't replace Rust's checks of the package manifest and all files.
     """
-    if not (d3d or stats):
+    if not (d3d or stats or clipboard):
         return
     with qemu.open('rb') as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        if clipboard and image.find(CLIPBOARD_DEVICE.encode('ascii') + b'\0') < 0:
+            raise RuntimeError('Pinned QEMU lacks the shared clipboard device')
         if d3d and image.find(FIRST_PRESENT) < 0:
             raise RuntimeError('Pinned QEMU lacks the D3D11 presenter; do not replace a bound package')
         if stats and image.find(b'x-morph-stats\0') < 0:

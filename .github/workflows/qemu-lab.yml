@@ -93,6 +93,8 @@ jobs:
                 if [[ "$VARIANT" == *-d3d11 ]]; then shaders+=(--shader-dir morph-dxbc); fi
                 python tools/patch_ramfb_view.py qemu "${shaders[@]}"
                 python -B tools/check_display.py --native-only
+                clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c \
+                  -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE
               fi
               if [[ "$VARIANT" != sp804-dual-gate ]]; then
                 python tools/patch_qemu_tpm.py qemu

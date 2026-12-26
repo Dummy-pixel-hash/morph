@@ -564,6 +564,9 @@ def run_qmp(a, process, expected_start, performance=None):
                         and display_ready and (network == 'off' or network_attached)):
                     arm_native_input(execute)
                     armed = True
+                    if getattr(a, 'shared_clipboard', False):
+                        system_graphics.attach_clipboard(execute)
+                        print('Clipboard device attached. Enable sharing in the viewer and guest.', flush=True)
                 time.sleep(1)
                 continue
             if performance is not None:
@@ -726,7 +729,8 @@ def boot_once(a, previous=None):
     require(sha(a.morph) == a.morph_pin, 'Launcher does not match the expected build')
     arm64(a.morph);arm64(a.qemu);arm64(a.worker)
     require(sha(a.qemu.parent/'SHA256SUMS') == a.manifest, 'Manifest does not match pin')
-    system_graphics.check_build(a.qemu, *system_graphics.options(a))
+    system_graphics.check_build(a.qemu, *system_graphics.options(a),
+                                clipboard=getattr(a, 'shared_clipboard', False))
     network = getattr(a, 'network', 'off')
     if network != 'off':
         require(network in system_network.MODES and not a.iso and a.handoff,
@@ -876,6 +880,8 @@ def run(a):
     system_graphics.options(a)
     require(not a.native_view or not a.iso, 'Native display preview requires disk-only boot')
     require(not a.native_input or a.native_view, 'Native input requires --native-view')
+    require(not getattr(a, 'shared_clipboard', False) or (a.native_input and a.handoff),
+            'Shared clipboard requires disk-only --native-view --native-input')
     require(not getattr(a, 'firmware_menu', False) or (a.native_input and a.handoff),
             'Firmware menu requires disk-only --native-view --native-input')
     require(not getattr(a, 'interactive', False) or not (a.iso or a.native_view),
@@ -947,6 +953,7 @@ if __name__ == '__main__':
     p.add_argument('--interactive', action='store_true', help='Adaptive disk-only PPM viewer with early RAM pause')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')
+    p.add_argument('--shared-clipboard', action='store_true', help='Offer an opt-in USB text channel to the guest helper; sharing starts disabled')
     p.add_argument('--firmware-menu', action='store_true', help='Allow 10 seconds for Esc/F2 on the first native disk boot; no automatic key presses')
     p.add_argument('--native-d3d11', action='store_true', help='Hardware D3D11 host presentation with --native-view; no fallback')
     p.add_argument('--graphics-stats', action='store_true', help='Save native host presentation counters in graphics.json')

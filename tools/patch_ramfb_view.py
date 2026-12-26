@@ -89,7 +89,8 @@ static const QemuInputHandler hid_keyboard_handler = {
     tools = Path(__file__).parent
     # Inline fragments so the generated source diff is self-contained.
     viewer = '\n'.join((tools / name).read_text(encoding='utf-8')
-                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_text_paste.inc', 'morph_input.inc', 'morph_graphics_surface.inc',
+                       for name in ('morph_frame_stats.h', 'morph_frame.h', 'morph_text_paste.inc', 'morph_input.inc',
+                                    'morph_clipboard.h', 'morph_clip_channel.inc', 'morph_graphics_surface.inc',
                                     'morph_graphics_window.h', 'morph_present_d3d11.inc', 'qemu_ramfb_view.inc'))
     if shader_dir:
         # Limit graphics imports to the system emulator, not host tools or Rust.
@@ -112,6 +113,9 @@ static const QemuInputHandler hid_keyboard_handler = {
 #include "system/system.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
+#include "hw/usb/usb.h"
+#include "hw/usb/hid.h"
+#include "hw/usb/desc.h"
 
 ''' + viewer.rstrip())
     replace('    bool use_legacy_x86_rom;', '''    bool use_legacy_x86_rom;
@@ -120,6 +124,10 @@ static const QemuInputHandler hid_keyboard_handler = {
     bool morph_d3d11;
     Notifier morph_exit;
     MorphView *view;''')
+    usb = (tools / 'qemu_usb_clipboard.inc').read_text(encoding='utf-8')
+    replace('static bool display_update_wrapper(void *dev)', usb + '\nstatic bool display_update_wrapper(void *dev)')
+    replace('    type_register_static(&ramfb_info);',
+            '    type_register_static(&ramfb_info);\n    type_register_static(&mc_type);')
     replace('static void ramfb_realizefn(DeviceState *dev, Error **errp)', '''/* QEMU may exit without unrealizing the machine's devices. */
 static void morph_on_exit(Notifier *notifier, void *opaque)
 {
@@ -143,6 +151,7 @@ static void morph_set_input(Object *obj, bool enabled, Error **errp)
     g_atomic_int_set(&view->input.enabled, enabled);
     qemu_bh_schedule(view->input.wake);
     if (!enabled) {
+        morph_clip_stop(view);
         g_atomic_int_set(&view->input.ready, 0);
         morph_input_reset(&view->input);
         SetEvent(view->changed);

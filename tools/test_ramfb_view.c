@@ -365,6 +365,8 @@ static BOOL fixture_clipboard_close(void)
 #define ReleaseCapture() (capture = NULL)
 #include "morph_text_paste.inc"
 #include "morph_input.inc"
+#include "morph_clipboard.h"
+#include "morph_clip_channel.inc"
 #include "morph_graphics_surface.inc"
 #include "morph_graphics_window.h"
 #include "qemu_ramfb_view.inc"
@@ -408,6 +410,8 @@ static void test_input(MorphView *view)
     MorphInput *input = &view->input;
     key_events = syncs = 0;
     g_atomic_int_set(&focused, 1);
+    send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
+    assert(mc_state(&view->clip) == MC_ABSENT);
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     drain();
     assert(!key_events && !input->ready); /* display only */
@@ -415,6 +419,21 @@ static void test_input(MorphView *view)
     g_atomic_int_set(&input->enabled, 1);
     qemu_bh_schedule(input->wake); drain();
     assert(input->ready);
+    AcquireSRWLockExclusive(&view->clip.lock);
+    view->clip.attached = true;
+    mc_reset_locked(&view->clip, false);
+    ReleaseSRWLockExclusive(&view->clip.lock);
+    confirm_result = IDNO;
+    send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
+    assert(mc_state(&view->clip) == MC_DISABLED);
+    confirm_result = IDYES;
+    send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
+    assert(mc_state(&view->clip) == MC_WAITING);
+    send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
+    assert(mc_state(&view->clip) == MC_DISABLED);
+    AcquireSRWLockExclusive(&view->clip.lock);
+    view->clip.attached = false;
+    ReleaseSRWLockExclusive(&view->clip.lock);
     g_atomic_int_set(&focused, 0);
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     drain();

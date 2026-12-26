@@ -25,7 +25,7 @@ def run(label, *cmd, timeout=30):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--native-only', action='store_true', help='Only build and run the two C tests')
+    parser.add_argument('--native-only', action='store_true', help='Only build and run native C tests')
     args = parser.parse_args()
     if os.name != 'nt':
         parser.error('Requires Windows with clang and GLib development files')
@@ -38,7 +38,7 @@ def main():
         parser.error('Put clang and pkgconf from the same Windows SDK on PATH')
     flags = shlex.split(run('GLib flags', pkgconf, '--cflags', '--libs', 'glib-2.0'))
     with tempfile.TemporaryDirectory(prefix='morph-display-') as directory:
-        for name, extra in [('morph_frame', []), ('ramfb_view', flags)]:
+        for name, extra in [('morph_frame', []), ('ramfb_view', flags), ('clipboard', [])]:
             exe = Path(directory)/f'{name}.exe'
             run(f'compile {name}', clang, '-Wall', '-Wextra', '-Werror',
                 f'tools/test_{name}.c', *extra, '-lgdi32', '-luser32', '-o', exe)

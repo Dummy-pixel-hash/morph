@@ -2,6 +2,10 @@
 
 MORPH is an experimental virtualization toolkit, not a security-certified sandbox. Do not use it to execute hostile guests at this stage.
 
+## Clipboard trust boundary
+
+[Automatic text sharing](graphics/text-paste.md) is off by default. The optional USB interface carries plain text in both directions, not commands or virtual keystrokes. After host and guest consent, software inside the guest could read text copied on the host or replace the host clipboard. Only enable it with a trusted VM. The virtual device cannot authenticate a particular guest application. Clipboard-manager exclusion formats are honored conservatively, but not every application marks sensitive data. Avoid passwords and inspect pasted text before submitting it. No clipboard contents belong in QMP, diagnostics or screenshots.
+
 ## Current controls
 
 - ARM64 WHPX is explicitly selected for hardware acceleration; no automatic fallback to TCG.

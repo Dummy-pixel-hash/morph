@@ -3,6 +3,8 @@
 #define MORPH_INPUT_STATE (WM_APP + 1)
 #define MORPH_PRESENT_FAILED (WM_APP + 2)
 #define MORPH_SC_PASTE 0x1ec0 /* system commands reserve the low four bits */
+#define MORPH_SC_SHARE 0x1ed0
+#define MORPH_CLIP_TIMER 0x1ed1
 typedef struct MorphView {
     DisplayChangeListener listener;
     MorphFrame frame;
@@ -27,6 +29,8 @@ typedef struct MorphView {
     MorphWindowMode mode;
     bool d3d, repaint, gave_up;
     bool paste_prompt; /* owned by the window thread */
+    MorphClipChannel clip;
+    unsigned clip_status; /* UI thread only */
     gint occluded, presentation_failed;
     volatile LONG geometry_epoch;
     ULONGLONG deadline, close_armed;
@@ -38,6 +42,13 @@ typedef struct MorphView {
     ULONGLONG next_visibility;
 #endif
 } MorphView;
+
+static void morph_clip_stop(MorphView *v)
+{
+    AcquireSRWLockExclusive(&v->clip.lock);
+    mc_reset_locked(&v->clip, false);
+    ReleaseSRWLockExclusive(&v->clip.lock);
+}
 
 /* The window thread never touches a QEMU console or a guest memory mapping. */
 static void morph_view_unref(MorphView *view)
@@ -176,7 +187,38 @@ static void morph_view_title(HWND hwnd, MorphView *v)
     } else {
         swprintf(title, G_N_ELEMENTS(title), L"MORPH - ARM64 (%ls)", mode);
     }
+    v->clip_status = mc_state(&v->clip);
+    if (v->clip_status == MC_WAITING) { wcscat(title, L" - Waiting for guest clipboard"); }
+    if (v->clip_status == MC_SHARING) { wcscat(title, L" - Text sharing ON"); }
     SetWindowTextW(hwnd, title);
+}
+
+static void morph_toggle_clip(HWND hwnd, MorphView *v)
+{
+    if (mc_state(&v->clip) >= MC_WAITING) {
+        morph_clip_stop(v);
+        KillTimer(hwnd, MORPH_CLIP_TIMER);
+    } else if (mc_state(&v->clip) == MC_DISABLED && morph_paste_allowed(&v->input, hwnd)) {
+        AcquireSRWLockShared(&v->clip.lock);
+        uint32_t serial = v->clip.offer.serial;
+        ReleaseSRWLockShared(&v->clip.lock);
+        if (MessageBoxW(hwnd, L"Allow automatic two-way text sharing with this VM?\n\n"
+                             L"The guest can read new copies and replace your clipboard. "
+                             L"Host changes transfer when you return to the viewer. "
+                             L"Do not copy secrets. Choose this menu item again to stop.\n\n"
+                             L"Requires the MORPH clipboard helper inside Windows.",
+                        L"MORPH - Share text both ways", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES ||
+            !morph_paste_allowed(&v->input, hwnd) || !SetTimer(hwnd, MORPH_CLIP_TIMER, 100, NULL)) {
+            return;
+        }
+        AcquireSRWLockExclusive(&v->clip.lock);
+        if (v->clip.offer.serial == serial && v->clip.attached) {
+            mc_reset_locked(&v->clip, true);
+            v->clip.waiting_since = GetTickCount64();
+        }
+        ReleaseSRWLockExclusive(&v->clip.lock);
+    }
+    morph_view_title(hwnd, v);
 }
 
 static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
@@ -195,9 +237,38 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                 bool available = !view->mode.full && morph_paste_allowed(input, hwnd);
                 EnableMenuItem((HMENU)wp, MORPH_SC_PASTE, MF_BYCOMMAND |
                                (available ? MF_ENABLED : MF_GRAYED));
+                unsigned state = mc_state(&view->clip);
+                EnableMenuItem((HMENU)wp, MORPH_SC_SHARE, MF_BYCOMMAND |
+                               (state >= MC_WAITING || (state && available) ? MF_ENABLED : MF_GRAYED));
+                CheckMenuItem((HMENU)wp, MORPH_SC_SHARE, MF_BYCOMMAND |
+                              (state >= MC_WAITING ? MF_CHECKED : MF_UNCHECKED));
+            }
+            break;
+        case WM_TIMER:
+            if (wp == MORPH_CLIP_TIMER) {
+                ULONGLONG now = GetTickCount64();
+                if (morph_paste_allowed(input, hwnd) && !view->paste_prompt) {
+                    mc_tick(&view->clip, hwnd, now);
+                } else {
+                    AcquireSRWLockExclusive(&view->clip.lock);
+                    mc_expire_locked(&view->clip, now);
+                    ReleaseSRWLockExclusive(&view->clip.lock);
+                }
+                unsigned state = mc_state(&view->clip);
+                if (state < MC_WAITING) { KillTimer(hwnd, MORPH_CLIP_TIMER); }
+                if (state != view->clip_status) { morph_view_title(hwnd, view); }
+                return 0;
             }
             break;
         case WM_SYSCOMMAND:
+            if ((wp & 0xfff0) == MORPH_SC_SHARE) {
+                if (!view->mode.full && !view->paste_prompt) {
+                    view->paste_prompt = true;
+                    morph_toggle_clip(hwnd, view);
+                    view->paste_prompt = false;
+                }
+                return 0;
+            }
             if ((wp & 0xfff0) == MORPH_SC_PASTE) {
                 if (!view->mode.full && !view->paste_prompt) {
                     view->paste_prompt = true;
@@ -208,6 +279,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             }
             break;
         case MORPH_PRESENT_FAILED:
+            morph_clip_stop(view);
             SetWindowTextW(hwnd,L"MORPH - D3D11 unavailable (restart with GDI)");
             return 0;
         case MORPH_INPUT_STATE:
@@ -227,7 +299,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             break;
         case WM_SHOWWINDOW:
             g_atomic_int_set(&view->visible,wp && !IsIconic(hwnd));
-            if (!wp) { morph_input_reset(input); morph_cancel_capture(hwnd,input); }
+            if (!wp) { morph_clip_stop(view); morph_input_reset(input); morph_cancel_capture(hwnd,input); }
             if (view->render_kick) { SetEvent(view->render_kick); }
             break;
         case WM_DPICHANGED: {
@@ -284,6 +356,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                 view->min_start = 0;
             }
             if (wp == SIZE_MINIMIZED) {
+                morph_clip_stop(view);
                 if (!view->min_start) { view->min_start = morph_tick(&view->stats); }
                 morph_cancel_capture(hwnd, input);
             }
@@ -294,6 +367,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             morph_view_paint(hwnd, view);
             return 0;
         case WM_CLOSE:
+            morph_clip_stop(view);
             morph_cancel_capture(hwnd, input);
             /* The controller owns the bounded stop, not the UI thread. */
             if (!view->close_armed || GetTickCount64() > view->close_armed) {
@@ -306,6 +380,8 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             SetEvent(view->stop);
             return 0;
         case WM_DESTROY:
+            morph_clip_stop(view);
+            KillTimer(hwnd, MORPH_CLIP_TIMER);
             morph_cancel_capture(hwnd, input);
             g_atomic_int_set(&view->visible, 0);
             SetEvent(view->stop);
@@ -506,6 +582,8 @@ static gpointer morph_window_thread(gpointer opaque)
     if (menu) {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, MORPH_SC_PASTE,
                     L"Type host clipboard text into guest...");
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, MORPH_SC_SHARE,
+                    L"Share text both ways...");
     }
     view->render_hwnd=hwnd;
 #ifdef MORPH_WITH_D3D11
@@ -604,6 +682,7 @@ static void morph_runstate(void *opaque, bool running, RunState state)
     MorphView *v = opaque;
     (void)state;
     if (!running) {
+        morph_clip_stop(v);
         g_atomic_int_set(&v->input.ready, 0);
         morph_input_reset(&v->input);
         SetEvent(v->changed);
@@ -615,6 +694,7 @@ static void morph_runstate(void *opaque, bool running, RunState state)
 static void morph_view_reset(void *opaque)
 {
     MorphView *v = opaque;
+    morph_clip_stop(v);
     g_atomic_int_set(&v->input.ready, 0);
     morph_input_reset(&v->input);
 }
@@ -683,6 +763,7 @@ static MorphView *morph_view_start(QemuConsole *con, bool stats, bool d3d, Error
     view->console = con;
     morph_stats_init(&view->stats, stats);
     view->frame.stats = view->input.stats = &view->stats;
+    InitializeSRWLock(&view->clip.lock);
     InitializeSRWLock(&view->frame.lock);
     InitializeSRWLock(&view->input.lock);
     view->changed = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -722,6 +803,7 @@ static MorphView *morph_view_start(QemuConsole *con, bool stats, bool d3d, Error
 static void morph_view_stop(MorphView *view)
 {
     if (view) {
+        morph_clip_stop(view);
         qemu_unregister_reset(morph_view_reset, view);
         qemu_del_vm_change_state_handler(view->vm_state);
         qemu_console_unregister_listener(&view->listener);

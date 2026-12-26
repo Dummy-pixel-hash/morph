@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import system_boot_lab as lab
 import system_graphics as graphics
@@ -58,6 +59,33 @@ class GraphicsTests(unittest.TestCase):
                 graphics.check_build(image, True, True)
             image.write_bytes(graphics.FIRST_PRESENT + b'\0x-morph-stats\0')
             graphics.check_build(image, True, True)
+
+    def test_clipboard_is_separate_from_typing_and_network(self):
+        args = SimpleNamespace(iso=None, native_view=True, native_input=False,
+                               handoff=Path('result.json'), shared_clipboard=True)
+        with self.assertRaisesRegex(RuntimeError, 'Shared clipboard'):
+            lab.run(args)
+        args.native_input = True
+        args.maximum_seconds, args.max_restarts = 60, 0
+        with patch.object(lab, 'boot_once') as start:
+            lab.run(args)
+            start.assert_called_once_with(args)
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp)/'fake.bin'
+            image.write_bytes(b'x-morph-input\0')
+            with self.assertRaisesRegex(RuntimeError, 'shared clipboard'):
+                graphics.check_build(image, False, False, clipboard=True)
+            image.write_bytes(b'morph-usb-clipboard\0')
+            graphics.check_build(image, False, False, clipboard=True)
+        execute = Mock(side_effect=[{}, True, True])
+        graphics.attach_clipboard(execute)
+        self.assertEqual(execute.call_args_list[0].args, ('device_add', {
+            'driver': 'morph-usb-clipboard', 'id': 'morph-clipboard'}))
+        self.assertEqual([entry.args[1]['property'] for entry in execute.call_args_list[1:]],
+                         ['realized', 'attached'])
+        for replies in ([{}, False], [{}, True, 1]):
+            with self.assertRaisesRegex(RuntimeError, 'did not attach'):
+                graphics.attach_clipboard(Mock(side_effect=replies))
 
     def test_first_submission_is_not_window_creation(self):
         lines = [graphics.WINDOW]
