@@ -65,6 +65,8 @@ CI run 49072788418 produces separate 64 MiB code and variable images in `edk2-sp
 
 ## Optional private NVMe disk (experimental)
 
+**Storage report:** `morph storage-report` shows the host space allocated to VM disks, other VM state, recovery backups and other files under `%LOCALAPPDATA%\MORPH`, plus volume free space above the 20 GiB system reserve. It does not read guest contents, delete anything or start a VM. Development builds under `target/` are separate. This snapshot skips reparse points and reports inaccessible files; it is not a launch admission check.
+
 **Dynamic storage:** `disk-create <name> --dynamic` creates a blank, sparse NTFS file in a new managed VM directory. The guest sees 64 GiB; NTFS allocates space as the guest writes. `disk-info <name>` shows logical size, physical allocation and remaining possible growth while the VM is stopped. Use `--dynamic-disk` instead of `--private-disk` in `boot-test`. No file is converted or overwritten.
 
 ```powershell

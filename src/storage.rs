@@ -14,6 +14,7 @@ use std::{
 };
 
 pub mod dynamic;
+pub mod usage;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_DISK_MIB: u64 = 128 * 1024;
@@ -134,7 +135,7 @@ fn mkdir_plain(path: &Path) -> Result<(), String> {
     checked_dir(path)
 }
 
-fn root(create: bool) -> Result<PathBuf, String> {
+fn runtime_path() -> Result<PathBuf, String> {
     let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?);
     // Require a local fixed drive, not a UNC path or device namespace.
     let prefix = local.components().next().ok_or("Invalid LOCALAPPDATA")?;
@@ -149,7 +150,11 @@ fn root(create: bool) -> Result<PathBuf, String> {
         return Err("LOCALAPPDATA must be on a local fixed drive".into());
     }
     checked_ancestors(&local)?;
-    let base = local.join("MORPH");
+    Ok(local.join("MORPH"))
+}
+
+fn root(create: bool) -> Result<PathBuf, String> {
+    let base = runtime_path()?;
     let vms = base.join("vms");
     if create {
         mkdir_plain(&base)?;
@@ -261,7 +266,7 @@ pub fn system_reserve(dir: &Path) -> Option<u64> {
     is_system_lab(dir).then_some(SYSTEM_RESERVE_BYTES)
 }
 
-fn check_space_with_reserve(dir: &Path, requested: u64, reserve: u64) -> Result<(), String> {
+fn available_bytes(dir: &Path) -> Result<u64, String> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut available = 0u64;
     if unsafe {
@@ -275,7 +280,11 @@ fn check_space_with_reserve(dir: &Path, requested: u64, reserve: u64) -> Result<
     {
         return Err(io::Error::last_os_error().to_string());
     }
-    check_available_space(available, requested, reserve)
+    Ok(available)
+}
+
+fn check_space_with_reserve(dir: &Path, requested: u64, reserve: u64) -> Result<(), String> {
+    check_available_space(available_bytes(dir)?, requested, reserve)
 }
 
 fn check_available_space(available: u64, requested: u64, reserve: u64) -> Result<(), String> {

@@ -1,0 +1,200 @@
+//! Read-only host allocation inventory. No VM locks, content reads or cleanup.
+use super::*;
+use std::collections::HashSet;
+
+const GIB: u64 = 1024 * MIB;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+
+#[derive(Default)]
+struct Usage {
+    vm_disks: u64,
+    vm_state: u64,
+    backups: u64,
+    other: u64,
+    disks: usize,
+    backup_disks: usize,
+    skipped: usize,
+}
+
+impl Usage {
+    fn total(&self) -> u64 {
+        self.vm_disks + self.vm_state + self.backups + self.other
+    }
+
+    fn record(&mut self, relative: &Path, bytes: u64) {
+        let mut parts = relative.iter();
+        let group = parts.next().unwrap_or_default();
+        let disk = parts.next().is_some()
+            && parts
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(DISK_NAME))
+            && parts.next().is_none();
+        if group.eq_ignore_ascii_case("vms") {
+            if disk {
+                self.disks += 1;
+                self.vm_disks += bytes;
+            } else {
+                self.vm_state += bytes;
+            }
+        } else if group.eq_ignore_ascii_case("engine-backups") {
+            self.backup_disks += usize::from(disk);
+            self.backups += bytes;
+        } else {
+            self.other += bytes;
+        }
+    }
+}
+
+fn inventory(base: &Path) -> Result<Usage, String> {
+    let mut usage = Usage::default();
+    match fs::symlink_metadata(base) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(usage),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => checked_dir(base)?,
+    }
+    let mut dirs = vec![base.to_owned()];
+    let mut links = HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        checked_dir(&dir)?;
+        let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let Ok(md) = entry.metadata() else {
+                usage.skipped += 1;
+                continue;
+            };
+            if md.file_attributes() & REPARSE != 0 {
+                usage.skipped += 1;
+                continue;
+            }
+            if md.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !md.is_file() {
+                usage.skipped += 1;
+                continue;
+            }
+            let Ok(file) = fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(&path)
+            else {
+                usage.skipped += 1;
+                continue;
+            };
+            let info = handle_info(&file)?;
+            let size = standard_info(&file)?;
+            if info.attributes & REPARSE != 0 || size.directory != 0 || size.delete_pending != 0 {
+                usage.skipped += 1;
+                continue;
+            }
+            if info.links > 1 && !links.insert((info.volume, info.index_high, info.index_low)) {
+                continue;
+            }
+            usage.record(
+                path.strip_prefix(base).map_err(|e| e.to_string())?,
+                allocated_bytes(&size)?,
+            );
+        }
+    }
+    Ok(usage)
+}
+
+// Use AllocationSize rather than EndOfFile: a 64 GiB sparse image may own
+// only a handful of clusters. Do not count unwritten holes.
+fn allocated_bytes(size: &FileStandardInfo) -> Result<u64, String> {
+    u64::try_from(size.allocation_size).map_err(|_| "Invalid allocation".into())
+}
+
+pub fn report() -> Result<(), String> {
+    let base = runtime_path()?;
+    let usage = inventory(&base)?;
+    let free = available_bytes(base.parent().ok_or("Missing runtime parent")?)?;
+    let gib = |bytes: u64| bytes as f64 / GIB as f64;
+    println!("MORPH runtime storage (allocated GiB, excluding development builds)");
+    let row = |label: &str, bytes| println!("  {label:<24}{:>8.2}", gib(bytes));
+    row(&format!("VM disks ({})", usage.disks), usage.vm_disks);
+    row("Other VM state", usage.vm_state);
+    row(
+        &format!("Backup disks ({}) + state", usage.backup_disks),
+        usage.backups,
+    );
+    row("Other runtime files", usage.other);
+    row("Total counted", usage.total());
+    if usage.skipped > 0 {
+        println!(
+            "  Partial inventory: {} inaccessible or special entries skipped",
+            usage.skipped
+        );
+    }
+    println!(
+        "Volume free: {:.2} GiB; system reserve: {:.2} GiB; above reserve: {:.2} GiB",
+        gib(free),
+        gib(SYSTEM_RESERVE_BYTES),
+        gib(free.saturating_sub(SYSTEM_RESERVE_BYTES))
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_holes_are_not_charged_to_the_host() {
+        let mut size = FileStandardInfo {
+            allocation_size: 0,
+            end_of_file: dynamic::CAPACITY as i64,
+            number_of_links: 1,
+            delete_pending: 0,
+            directory: 0,
+        };
+        assert_eq!(allocated_bytes(&size).unwrap(), 0);
+        size.allocation_size = 4096;
+        assert_eq!(allocated_bytes(&size).unwrap(), 4096);
+        size.allocation_size = -1;
+        assert!(allocated_bytes(&size).is_err());
+    }
+
+    #[test]
+    fn groups_only_direct_disk_paths_and_counts_backups_separately() {
+        let mut usage = Usage::default();
+        for (path, bytes) in [
+            ("vms/test/disk.raw", 10),
+            ("vms/test/experimental-vars.fd", 2),
+            ("vms/test/history/disk.raw", 3),
+            ("engine-backups/save/disk.raw", 9),
+            ("engine-backups/save/verified.json", 1),
+            ("probe/disk.raw", 4),
+        ] {
+            usage.record(Path::new(path), bytes);
+        }
+        assert_eq!((usage.disks, usage.vm_disks, usage.vm_state), (1, 10, 5));
+        assert_eq!((usage.backup_disks, usage.backups), (1, 10));
+        assert_eq!((usage.other, usage.total()), (4, 29));
+    }
+
+    #[test]
+    fn missing_root_is_not_created_and_links_are_counted_once() {
+        let root = env::temp_dir().join(format!(
+            "morph-usage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert_eq!(inventory(&root).unwrap().total(), 0);
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        let file = root.join("data");
+        fs::write(&file, [17; 8192]).unwrap();
+        let before = inventory(&root).unwrap();
+        assert!(before.other >= 8192);
+        fs::hard_link(&file, root.join("alias")).unwrap();
+        assert_eq!(inventory(&root).unwrap().total(), before.total());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
