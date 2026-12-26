@@ -18,14 +18,14 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 
 | Device | Planned access | Current status |
 | --- | --- | --- |
-| CPU | Native ARM64 through WHPX | Bare-metal execution and interactive WinPE evidence; full installation unverified |
+| CPU | Native ARM64 through WHPX | Bare-metal diagnostics, interactive WinPE and an [installed Windows 11 ARM64 desktop](proof-of-concept.md) observed on Snapdragon X |
 | RAM | Dedicated guest memory with allocation bounds | [4096 MiB QMP inventory and WinPE physical ranges above 4 GiB verified](secure-boot-lab.md#four-gib-cold-boots) |
-| Storage | Private virtual NVMe disk | [WinPE file persistence](nvme-lab.md) verified across cold boots on fixed and sparse raw test disks; crash safety and installation unverified |
-| Graphics | Linear virtual framebuffer | TCG and experimental WHPX installer framebuffer observed |
+| Storage | Private virtual NVMe disk | [WinPE file persistence](nvme-lab.md) and an installed system boot without optical media verified; crash safety unverified |
+| Graphics | Linear virtual framebuffer | Native D3D11 host presentation observed. No guest GPU passthrough or accelerated guest 3D demonstrated. |
 | Network | Off at launch; explicit [disk-only USB Ethernet lab](network-lab.md) | Optional restricted or outbound IPv4 NAT on a separate build. RNDIS is the networked default; CDC-NCM is opt-in. NAT can reach LAN destinations. |
 | USB | Virtual keyboard and tablet; opt-in physical-device access later | Guest keyboard response observed; physical passthrough unverified |
 | Audio | Optional virtual output device | Not implemented |
-| TPM and Secure Boot | Per-VM TPM state and validated signed boot chain | [WinPE driver and encrypted TPM restore with the same NVMe and flash verified](tpm-lab.md#combined-4-gib-cold-boots); [enrolled firmware rejected unsigned code and the old installer; WinPE reported Secure Boot enabled with the updated optical copy](secure-boot-lab.md#enrolled-winpe-cold-boot). No measured boot or installed guest verified. |
+| TPM and Secure Boot | Per-VM TPM state and validated signed boot chain | [WinPE driver and encrypted TPM restore with the same NVMe and flash verified](tpm-lab.md#combined-4-gib-cold-boots); [enrolled firmware rejected unsigned code and the old installer; WinPE reported Secure Boot enabled with the updated optical copy](secure-boot-lab.md#enrolled-winpe-cold-boot). The desktop session recorded TPM restore and PCR activity, not a measured-boot attestation or a fresh Secure Boot state query. |
 | GPU and NPU | Capability-dependent mediated access | No validated passthrough implementation |
 
 Do not expose raw host disks, arbitrary host directories, microphones, cameras or physical USB devices by default. Virtual devices are not equivalent to unrestricted physical hardware passthrough.

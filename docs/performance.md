@@ -1,6 +1,6 @@
 # Performance work on Windows ARM64
 
-The installed disk reached Windows first-run setup and the network prompt. That is not a desktop benchmark. Do not boot a guest, run a hypervisor probe, attach devices or change the pinned VM to collect numbers without a specific request. The offline checks below need neither QEMU nor a VM.
+The [desktop proof of concept](proof-of-concept.md) reached Windows 11 and loaded an HTTPS page in Edge. The operator reported slow network requests and sluggish interaction. The run was not a controlled benchmark. Do not boot a guest, run a hypervisor probe, attach devices or change the pinned VM to collect numbers without a specific request. The offline checks below need neither QEMU nor a VM.
 
 ## Order of work
 
@@ -9,7 +9,7 @@ The installed disk reached Windows first-run setup and the network prompt. That 
 | 1 · A1 | Separate host CPU, memory, NVMe, display and input costs | Repeatable baseline on the pinned profile; compare with profiling off |
 | 2–4 · B1, B2, B3 | Direct display, keyboard, then pointer | Frame pacing, interaction latency, correct key/button releases on focus loss |
 | 5 · A3 | Investigate clock and interrupt stalls | Correlate slow intervals with the [timer diagnostics](native-timer-investigation.md); keep clock admission intact |
-| 6–7 · C2, C1 | [Virtual USB Ethernet and opt-in IPv4 NAT](network-lab.md), guest connectivity unresolved | Confirm guest DNS resolution, HTTPS and Windows Setup connectivity separately; keep the default offline |
+| 6–7 · C2, C1 | [Virtual USB Ethernet and opt-in IPv4 NAT](network-lab.md), web browsing observed | Measure DNS, connection, TLS and page-load times separately; keep the default offline |
 | 8 · C3 | GPU acceleration research | Establish host API, QEMU backend and signed guest-driver compatibility before promising guest 3D |
 | 9–12 · D1, A4, A2, A5 | [Bounded restart handling](system-boot-lab.md#following-windows-restarts-d1) implemented early; then memory, CPU, storage | Compare one change at a time; retain guard, TPM and persistence checks |
 
@@ -37,7 +37,7 @@ The separate `sp804-dual-view` build variant applies `tools/patch_ramfb_view.py`
 
 `hw/display/ramfb.c` reports whole-screen updates even for identical pixels. The listener compares active rows, accumulates damage in a private buffer and transfers changes to a presenter-owned snapshot. It drops a refresh rather than blocking emulation on a busy mailbox. The visible refresh request is 33 ms for GDI or 16 ms for D3D11, with backoff on quiet or hidden windows. These are polling targets, not measured frame rates. Host scaling preserves aspect ratio; resizing does not change guest resolution. No network endpoint, shared guest memory handle or extra process is needed.
 
-Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride and a source span up to 64 MiB are displayed. Unsupported surfaces clear the view. Two CPU buffers can commit about 63.3 MiB combined at 4K; GPU assets and driver overhead cost additional shared memory and are not fully covered by the job's private commit cap. No live frame rate, responsiveness or guest compatibility claim has been verified.
+Only little-endian XRGB/ARGB 32-bit surfaces through 3840×2160 with positive stride and a source span up to 64 MiB are displayed. Unsupported surfaces clear the view. Two CPU buffers can commit about 63.3 MiB combined at 4K; GPU assets and driver overhead cost additional shared memory and are not fully covered by the job's private commit cap. An operator used the D3D11 viewer on a live Windows guest. No controlled comparison of frame rate or responsiveness has been made.
 
 ### Input after idle
 
@@ -91,4 +91,4 @@ py -3.14 -B tools/check_display.py
 
 Use `--native-only` for just the two C tests. The first checks stride, dropped updates while painting, surface changes, malformed dimensions, aspect ratio and offscreen pixel values. The second feeds synthetic console surfaces through the actual listener and a hidden Win32 window thread. It tests minimize/restore, repeated updates, invalid formats, resize and bounded shutdown. It also delivers synthetic messages to that window with simulated focus, capture and QEMU input consumers, checking modifier, button, wheel, overflow and release behavior. It does not take screenshots, start QEMU or measure guest FPS. The full check also runs the Python system tests and the Rust launcher selection test.
 
-The counter tests use synthetic block statistics and, on Windows, two threads of the unit-test process. They do not launch a guest. No live baseline has been measured with this profiler.
+The counter tests use synthetic block statistics and, on Windows, two threads of the unit-test process. They do not launch a guest. The desktop run yielded 220 process and disk samples over 1,108 seconds, including two host memory pauses. This mixed workload is not an idle or throughput baseline.

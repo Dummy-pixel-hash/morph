@@ -1,6 +1,12 @@
 # MORPH
 
-Experimental native ARM64 Windows virtualization toolkit. Phase 1: establish a reliable, measurable WHPX baseline before building a VM manager or attempting x64 emulation.
+MORPH is an experimental open-source virtualization toolkit for Windows on ARM. It pairs a Rust launcher with patched ARM64 QEMU and Windows Hypervisor Platform (WHPX) to run ARM64 guests on Snapdragon laptops.
+
+**Desktop proof of concept:** Windows 11 Home ARM64 booted from virtual NVMe without the installer ISO. The operator reached the desktop and loaded the Google homepage over HTTPS in Microsoft Edge using MORPH's virtual CDC-NCM Ethernet adapter and opt-in NAT. The session used two virtual CPUs, 4 GiB of guest RAM and a native D3D11 host window. Network requests and desktop interactions still felt slow.
+
+**[Read the proof of concept](docs/proof-of-concept.md)** · [Inspect the run counters](docs/evidence/windows-arm64-desktop.json) · [Try the network code without a VM](docs/proof-of-concept.md#try-the-network-code-without-a-vm) · [Security limits](docs/security.md)
+
+The Rust build below produces the launcher, not a bundled Windows VM. The [full lab procedure](docs/proof-of-concept.md#reproduce-the-full-lab-on-a-separate-machine) requires separate firmware, QEMU, a software TPM and licensed Windows media. No physical device passthrough or guest GPU acceleration is required for this demonstration.
 
 ## Build
 
@@ -21,7 +27,7 @@ WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-
 - Zero third-party Rust dependencies; native ARM64; no background process when closed.
 - Hardware acceleration only for ARM64 guests; no silent fallback to CPU emulation.
 - User-provided Windows media and license; preserve host security settings.
-- First boot target: 2 vCPUs, 4 GiB guest RAM, sparse virtual disk, simple framebuffer. Validate Windows 11 TPM and UEFI requirements before installation.
+- System lab profile: 2 vCPUs, 4 GiB guest RAM, sparse virtual NVMe, UEFI, virtual TPM and a RAM framebuffer. The installer smoke test uses a smaller, separate profile.
 - Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims. See the [optimization priorities and opt-in system profiler](docs/performance.md).
 - Keep VM storage out of the source repository and cloud-sync folders.
 
@@ -31,7 +37,7 @@ The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performanc
 
 ## Experimental networking
 
-Networking is off by default. The [disk-only network lab](docs/network-lab.md) supports virtual USB Ethernet with restricted networking or opt-in IPv4 NAT. **Guest internet access remains unresolved.** Windows activated CDC-NCM, but the last live trial did not establish usable connectivity. The adapter saw DHCP, ARP, DNS and TCP packets; those observations do not confirm a successful lookup or web request. Never replace a bound package in place. See the [offline engine upgrade and rollback procedure](docs/engine-upgrade.md) for an existing system lab.
+Networking is off by default. The [disk-only network lab](docs/network-lab.md) supports virtual USB Ethernet with restricted networking or opt-in IPv4 NAT. The desktop trial demonstrated web browsing with CDC-NCM. RNDIS previously acquired a lease but timed out on DNS. Neither the adapter's packet counters nor the browser observation establish sustained performance. Never replace a bound package in place. See the [offline engine upgrade and rollback procedure](docs/engine-upgrade.md) for an existing system lab.
 
 ## Windows ARM64 installer
 
@@ -49,7 +55,7 @@ QEMU `virt` RAM starts at 1 GiB. WHPX and experimental firmware profiles keep `h
 
 Status: On Snapdragon X, two [experimental dual-vCPU WHPX cold boots](docs/native-timer-investigation.md#experimental-qemu-dual-vp-clock-gate) first matched the Windows 11 Setup screen at 46.1 and 46.2 seconds. WinPE reported `10.0.26100.9457` and `NUMBER_OF_PROCESSORS=2`. A [separate NVMe test](docs/nvme-lab.md) verified that WinPE wrote a file and read it back after a fresh cold boot on the same private disk. Neither clock experiment is enabled by default. This is an installer environment, not an installed Windows system. [Guest Secure Boot was off](docs/sp804-experiment.md#guest-secure-boot-baseline) with the empty firmware template. [Enrolled firmware](docs/secure-boot-lab.md#enrolled-winpe-cold-boot) rejected unsigned EFI code and the legacy-signed installer. With the updated 2023 optical copy, WinPE reported Secure Boot **on** under WHPX. With the [experimental Windows QEMU TPM backend](docs/tpm-lab.md#windows-qemu-backend), WinPE identified **Trusted Platform Module 2.0** and reported its `tpm.inf` driver started. A [combined 4096 MiB test](docs/tpm-lab.md#combined-4-gib-cold-boots) verified a guest file, Secure Boot and the TPM driver across four ISO cold boots of one VM with persistent flash, encrypted TPM state and a disposable 256 MiB NVMe disk.
 
-**Windows 11 Home ARM64 reached [first-run setup (OOBE)](docs/system-boot-lab.md#first-run-setup).** After two guest-requested restarts, Windows Boot Manager started from the same virtual NVMe disk without the installer ISO. The country or region screen was visually verified. Account setup and a signed-in desktop remain unverified. Preserve [earlier partial disks](docs/system-install-checkpoint-20261217.md) separately.
+The separate [Windows 11 Home installation](docs/system-boot-lab.md#first-iso-free-boot) reached [first-run setup](docs/system-boot-lab.md#first-run-setup) and later the [desktop](docs/proof-of-concept.md). These are different milestones from the WinPE smoke test above.
 
 Experimental headless boot (paired QEMU artifact from Actions run 49039256495 and EDK2 artifact from run 49035527834):
 
@@ -87,4 +93,4 @@ This is a hardware smoke test, not a Windows installation configuration. Numeric
 
 ## License
 
-MORPH's own source code is MIT-licensed. QEMU is an external GPL-licensed dependency and is not bundled with this repository. Windows installation media and firmware are not distributed here; supply your own media and comply with its licensing terms.
+The Rust launcher is [MIT-licensed](LICENSE). Files carrying their own SPDX identifiers, including GPL-2.0-or-later QEMU integration code and fixtures, follow those terms. QEMU is an external GPL-licensed dependency. This repository does not distribute QEMU binaries, Windows media, installed disks or firmware. Supply your own media and comply with its licensing terms.

@@ -1,5 +1,7 @@
 # ARM64 boot lab — 2026-12-13
 
+These are historical installer experiments. For the later installed Windows guest and browser session, see the [desktop proof of concept](proof-of-concept.md).
+
 Host: Snapdragon X, native Windows ARM64 build 26300, 16 GB installed RAM. WHPX partition and virtual CPU creation succeeded in MORPH doctor. The guest ISO was an existing local Windows ARM64 ISO; no Windows binaries are distributed here.
 
 Portable QEMU builds retrieved from https://qemu.weilnetz.de/aarch64/ (2026-12-11 development build 11.1.94 and 2026-08-11 stable 11.1.0). Both installer SHA-512 values matched publisher checksums. The installers were extracted into `%LOCALAPPDATA%\MORPH`, not installed globally.

@@ -117,7 +117,7 @@ For the [dynamic NVMe fixture](nvme-lab.md#dynamic-ntfs-storage) use `--dynamic-
 
 1. Verify entropy failure handling and durable recovery across host failures. Do not substitute mock TPM responses for a guest's TPM.
 2. Restrict and authenticate local IPC ownership, separate state management from guest commands, implement cancellation and reset semantics, and avoid globally accessible simulator TCP ports.
-3. Add a separate installation profile with sufficient real storage, safe guest shutdown/restart handling and a disk-only path. Verify Windows boots without the ISO and retains the same TPM and firmware state.
+3. The [system installation profile](system-boot-lab.md) now boots without the ISO and restores the bound software TPM and firmware. The [desktop trial](proof-of-concept.md) used that path. Guest shutdown behavior and repeated recovery under resource pressure still need validation.
 4. Use a distinct private state per VM, proper restrictive ACLs, documented backup/reset behavior, and an isolated process identity. Do not claim hardware-backed attestation or resistance to a privileged host administrator.
 5. Independently verify signed UEFI boot, key enrollment, measured boot and Windows guest TPM recognition. Secure Boot and measured boot are separate checks. No installation requirement bypass is part of this plan.
 

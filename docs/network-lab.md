@@ -1,6 +1,6 @@
 # Windows ARM64 networking lab (C2 / C1)
 
-**Open issue: guest internet access.** The operator reported that networking still did not work in the revision 6 Windows ARM64 trial. The CDC-NCM traffic markers confirm packet movement at the virtual adapter, not successful guest connections. Revision 5 acquired a lease over RNDIS but its gateway neighbor was incomplete, the resolver neighbor unreachable and DNS timed out. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
+**Desktop milestone:** In a later revision 6 trial, the operator loaded the Google homepage over HTTPS in Microsoft Edge inside Windows 11 ARM64. [The desktop report](proof-of-concept.md) separates that observation from the adapter's packet markers. Requests were noticeably slow; latency and reliability are still open issues. Revision 5 acquired a lease over RNDIS but its gateway neighbor was incomplete, the resolver neighbor unreachable and DNS timed out. The original guarded QEMU package did not include libslirp. Its package is part of the disk/firmware/TPM identity. Never replace it in place, hand-edit that identity, or initialize the existing disk again. Use a separately qualified fixture or an explicitly approved [offline engine transition](engine-upgrade.md) with the original Setup evidence.
 
 ## Controller policy
 
@@ -62,7 +62,7 @@ On December 26 the upgraded Windows ARM64 installation ran with `--network nat -
 
 The first boot ended in a verified guest reset. The restarted session ended under the host RAM safeguard with a 955 MiB minimum. That explains why the VM stopped, not why networking failed.
 
-For the next authorized live trial, keep the same adapter and distinguish three observations: a guest DNS lookup returning an address, a hostname-based HTTPS request returning an HTTP status with normal certificate validation, and whether Windows Setup recognizes the connection. If both application checks succeed but Setup remains blocked, investigate Windows connectivity detection separately. Do not mark networking fixed from the packet markers alone.
+A subsequent disk-only session reached the Windows desktop. The operator opened Edge and saw the Google homepage at an HTTPS URL. The [aggregate counters](evidence/windows-arm64-desktop.json) show NCM activation, DHCP acknowledgement, post-lease ARP matches and DNS and TCP traffic for this run. Browser success is a separate manual observation. The controller did not record domains, HTTP status, certificate details or network latency. Future trials should time DNS, TCP, TLS and page loading separately and compare them with an equivalent host workload.
 
 ## Offline DHCP and ARP check
 
