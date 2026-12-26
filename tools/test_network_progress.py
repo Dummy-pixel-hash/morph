@@ -75,6 +75,12 @@ class ProgressTests(unittest.TestCase):
         self.assertFalse(result['rndis_data_observed'])
         self.assertNotIn('private', json.dumps(result))
 
+    def test_socket_pressure_is_a_fixed_one_shot_not_a_dns_verdict(self):
+        line = b'MORPH: Winsock multi-batch poll'
+        report = progress.evidence(RECORD, b'\n'.join([line, line, line + b' private']))
+        self.assertEqual(report['data_path'], ['winsock-multi-batch'])
+        self.assertIsNone(report['internet_verified'])
+
     def test_only_fixed_data_categories_are_emitted(self):
         data = (b'MORPH: Ethernet framing padding\r\nMORPH: Ethernet gateway-arp out\n'
                 b'MORPH: Ethernet gateway-arp in\nMORPH: Ethernet gateway-arp read\n'

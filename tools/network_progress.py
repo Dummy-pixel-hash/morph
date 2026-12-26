@@ -18,7 +18,8 @@ DATA_MARKERS.update({f'MORPH: post-DHCP {service} {direction} {status}'.encode('
                      f'post-dhcp-{service}-{direction}-{status}'
                      for service in ('gateway', 'resolver') for direction in ('out', 'in', 'read')
                      for status in ('matched', 'unmatched')})
-DATA_MARKERS.update({b'MORPH: Ethernet framing padding': 'framing-padding',
+DATA_MARKERS.update({b'MORPH: Winsock multi-batch poll': 'winsock-multi-batch',
+                     b'MORPH: Ethernet framing padding': 'framing-padding',
                      b'MORPH: Ethernet framing discard': 'framing-discard'})
 OID_RESULT = re.compile(rb'MORPH: RNDIS (query|set) (filter|multicast|lookahead|config|frame-size|other) '
                         rb'(accepted|rejected)')

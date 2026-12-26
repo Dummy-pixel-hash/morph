@@ -66,6 +66,14 @@ The first boot ended in a verified guest reset. The restarted session ended unde
 
 A subsequent disk-only session reached the Windows desktop. The operator opened Edge and saw the Google homepage at an HTTPS URL. The [aggregate counters](evidence/windows-arm64-desktop.json) show NCM activation, DHCP acknowledgement, post-lease ARP matches and DNS and TCP traffic for this run. Browser success is a separate manual observation. The controller did not record domains, HTTP status, certificate details or network latency. Future trials should time DNS, TCP, TLS and page loading separately and compare them with an equivalent host workload.
 
+## Slow page loads on Windows hosts
+
+A later guest trial showed a failed hostname lookup, followed by resolution and ICMP timeouts. ICMP echo is not a reliable connectivity test through user-mode NAT. Neither a cached answer nor the one-shot DNS and TCP markers measure end-to-end latency.
+
+On the tested Windows build `FD_SETSIZE` is 64. The pinned QEMU main loop puts all libslirp sockets in a single set per direction. Winsock silently omits additional entries, so a busy browser can leave a new socket unpolled. Network builds now poll in nonblocking batches before the same GLib wait. `winsock-multi-batch` in `network_progress.py` means more than one batch was needed, **not** that the prior trial exceeded a set or that DNS is fixed. `tools/test_win_poll.c` simulates readiness after both boundaries without creating sockets.
+
+For an authorized NAT session compare a first and repeat lookup with `nslookup google.com 10.0.2.3` inside the guest. In the guest's PowerShell run `curl.exe -4 -sS -o NUL -m 15 -w 'dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} status=%{http_code}' https://www.google.com/` and compare with the host. Times are cumulative seconds; do not disable certificate validation or change the host resolver. This is a separate HTTP client, not an Edge benchmark.
+
 ## Offline DHCP and ARP check
 
 `tools/test_ncm.c` covers ordered bursts at both USB packet sizes, the 16-datagram cap, the negotiated byte limit, and short-transfer padding. It also checks that a rejected append leaves the pending block unchanged.

@@ -1,5 +1,6 @@
 """Add an opt-in Windows ARM64 USB Ethernet model to the pinned network lab."""
 from pathlib import Path
+import hashlib
 import re
 import sys
 
@@ -282,7 +283,30 @@ def patch_ncm(model):
 ''' + init)
 
 
+def windows_poll(source):
+    # The Windows-only path polls libslirp before the ordinary GLib wait.
+    if hashlib.sha256(source.encode()).hexdigest() != '1eb913506ae56ce017d52816a3c5b76ad3ce61b586e5f7cfb8d7f56a00c02898':
+        raise ValueError('Unexpected or already patched QEMU main loop')
+    start = source.index('static int pollfds_fill(GArray *pollfds')
+    end = source.index('static int os_host_main_loop_wait', start)
+    helper = Path(__file__).with_name('morph_win_poll.inc').read_text(encoding='utf-8')
+    source = source[:start] + helper + '\n' + source[end:]
+    start = source.index('    static struct timeval tv0;', start)
+    source = source[:start] + source[source.index('\n    g_main_context_acquire(context);', start):]
+    start = source.index('    FD_ZERO(&rfds);', start)
+    end = source.index('    g_main_context_prepare(context, &max_priority);', start)
+    return source[:start] + '''    select_ret = morph_poll_sockets((GPollFD *)gpollfds->data, gpollfds->len);
+    if (select_ret != 0) {
+        timeout = 0;
+    }
+
+''' + source[end:].replace('    return select_ret || g_poll_ret;',
+                            '    return select_ret < 0 ? -1 : (select_ret || g_poll_ret);', 1)
+
+
 def patch(root):
+    loop = Path(root)/'util/main-loop.c'
+    main_loop = windows_poll(loop.read_text(encoding='utf-8'))
     usb = Path(root)/'hw/usb/dev-network.c'
     slirp = Path(root)/'net/slirp.c'
     model = usb.read_text(encoding='utf-8')
@@ -343,6 +367,7 @@ def patch(root):
     cfg.enable_emu = false;''')
     usb.write_text(model, encoding='utf-8', newline='\n')
     slirp.write_text(backend, encoding='utf-8', newline='\n')
+    loop.write_text(main_loop, encoding='utf-8', newline='\n')
 
 
 if __name__ == '__main__':
