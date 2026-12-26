@@ -8,7 +8,7 @@ import re
 from system_boot_lab import validate_action
 
 
-FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3]))?'
+FRAME = re.compile(r'frame 800x600 ([0-9a-f]{64}) next=(action-\d{4,}\.json)(?: boot=([1-3])(?: clock=([12]))?)?'
                    r'(?: network=(?P<network>isolated|nat):(?P<stage>attached|rndis|ncm|dhcp-ack))?'
                    r'(?P<low_ram> low-ram)?')
 NETWORK_LABEL = {None: 'Offline setup', 'isolated': 'Isolated Ethernet', 'nat': 'IPv4 NAT'}
@@ -36,12 +36,18 @@ def current(root):
         return None, 'VM stopped. This is the last captured screen.'
     if last.endswith('Network setup failed; VM stopped without fallback'):
         return None, 'VM stopped — could not configure the requested network adapter.'
+    if last.startswith('Retrying cold restart'):
+        return None, 'Windows requested a restart. Rechecking both virtual CPU clocks…'
+    if 'ClockAttemptLimit:' in last:
+        return None, 'VM stopped — the virtual CPU clocks did not pass preflight.'
     if last.startswith(('RuntimeError:', 'ValueError:', 'OSError:', 'Session failed')):
         return None, 'Session failed. Check the controller log.'
     match = FRAME.fullmatch(last)
     if not match:
         return None, 'Checking restart…' if (root/'result.json').exists() else 'Waiting for Windows…'
     directory = root.with_name(f'{root.name}-restart-{match[3]}') if match[3] else root
+    if match[4]:
+        directory = directory.with_name(f'{directory.name}-clock-{match[4]}')
     if (directory/'result-before-tpm.json').exists() or (directory/'result.json').exists():
         return None, 'Finishing boot session…'
     if (directory/match[2]).exists():

@@ -19,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+from clock_admission import ClockAttemptLimit, exhausted
 from engine_transition import reviewed_identity
 import network_progress
 import system_graphics
@@ -41,6 +42,7 @@ RAM_WARN_MIB = 1792
 RAM_PAUSE_MIB = 1280
 RAM_RESUME_MIB = 1536
 RESTART_WAIT_SECONDS = 30
+CLOCK_RETRIES = 2  # additional pre-guest partitions per verified restart
 KEYS = {'ret', 'spc', 'tab', 'esc', 'up', 'down', 'left', 'right'}
 
 
@@ -320,13 +322,19 @@ def run_qmp(a, process, expected_start, performance=None):
             shutdown_count += 1
         recent_events.append({'event': message['event'], 'data': message.get('data', {})})
 
+    empty_stream = False
+
     def read():
+        nonlocal empty_stream
+        received = False
         try:
             for line in process.stdout:
+                received = True
                 try:
                     messages.put(json.loads(line))
                 except ValueError:
                     pass
+            empty_stream = not received
         finally:
             messages.put(None)
 
@@ -361,7 +369,18 @@ def run_qmp(a, process, expected_start, performance=None):
                 return reply['return']
         raise TimeoutError(name)
 
-    require('QMP' in receive(time.monotonic()+20), 'Missing QMP greeting')
+    try:
+        greeting = receive(time.monotonic() + 20)
+    except EOFError as error:
+        # EOF alone is never a retry signal. Wait for the launcher to exit on
+        # its own and flush the transcript; no input or QMP commands sent yet.
+        if empty_stream and not a.iso:
+            code = process.wait(timeout=5)
+            with (a.capture_dir/'launcher-stderr.log').open('rb') as source:
+                if exhausted(source.read(16385), code):
+                    raise ClockAttemptLimit('WHPX clock calibration exhausted 64 attempts before boot') from error
+        raise RuntimeError('Launcher closed before QMP greeting; inspect launcher-stderr.log') from error
+    require('QMP' in greeting, 'Missing QMP greeting')
     execute('qmp_capabilities')
     check_inventory(execute)
     allocated = validate_blocks(execute('query-block'), a)
@@ -584,6 +603,8 @@ def run_qmp(a, process, expected_start, performance=None):
         if announced != (raw_hash, action_index, memory_warning):
             index = getattr(a, 'restart_index', 0)
             suffix = f' boot={index}' if index else ''
+            if getattr(a, 'clock_retry', 0):
+                suffix += f' clock={a.clock_retry}'
             if network_attached:
                 stage = 'dhcp-ack' if dhcp_ack_observed else adapter if data_observed else 'attached'
                 suffix += f' network={network}:{stage}'
@@ -779,7 +800,8 @@ def boot_once(a, previous=None):
                 record.update(iso_attached=bool(a.iso), initial_allocated=allocated,
                               vm_binding_sha256=binding_digest, launcher_sha256=a.morph_pin,
                               engine_receipt=receipt, handoff_sha256=handoff_digest,
-                              restart_index=getattr(a, 'restart_index', 0))
+                              restart_index=getattr(a, 'restart_index', 0),
+                              clock_retry=getattr(a, 'clock_retry', 0))
                 (a.capture_dir/'result-before-tpm.json').write_text(json.dumps(record,indent=2))
             finally:
                 if proc.poll() is None:
@@ -817,6 +839,31 @@ def boot_once(a, previous=None):
         require(record['guest_restart'] or record['reason'] == 'operator-stop',
                 'Disk boot ended without a guest restart or reviewed stop')
     return record
+
+
+def follow_reset(attempt, previous):
+    """Only a proven pre-guest clock miss may reuse the prior restart request."""
+    directory = attempt.capture_dir
+    for retry in range(CLOCK_RETRIES + 1):
+        current = SimpleNamespace(**vars(attempt))
+        if retry:
+            if viewer_mode(current):
+                require(wait_for_restart_memory(current.session_deadline),
+                        'Insufficient host RAM for clock retry; VM stopped')
+            current.maximum_seconds = int(current.session_deadline - time.monotonic())
+            require(current.maximum_seconds >= 60, 'Insufficient session time for clock retry; VM stopped')
+            current.capture_dir = directory.with_name(f'{directory.name}-clock-{retry}')
+            current.clock_retry = retry
+            print(f'Retrying cold restart {current.restart_index}: fresh clock preflight {retry}/{CLOCK_RETRIES}',
+                  flush=True)
+        try:
+            return boot_once(current, previous)
+        except ClockAttemptLimit:
+            # boot_once has already unwound the launcher, job and TPM relay.
+            # Re-entering it revalidates the original handoff, disk allocation,
+            # binding, live file IDs, package pins, memory and free space.
+            if retry == CLOCK_RETRIES:
+                raise ClockAttemptLimit('WHPX clock attempts exhausted on all restart partitions; VM stopped') from None
 
 
 def run(a):
@@ -861,7 +908,7 @@ def run(a):
         if index:
             attempt.maximum_seconds = remaining
             print(f'Checking cold restart {index}/{limit}', flush=True)
-        previous = boot_once(attempt, previous)
+        previous = follow_reset(attempt, previous) if index else boot_once(attempt, None)
         if not guest_restart(previous):
             break
         if index == limit:

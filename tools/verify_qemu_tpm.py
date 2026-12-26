@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 
+from clock_admission import ClockAttemptLimit
 from firmware_probe import available_mib
 from verify_tpm_state import nv_commands
 from verify_tpm_worker import MAX_PACKET, SELECTION, command, pcr, require, response, u32
@@ -209,16 +210,35 @@ def boot_pipes(args):
         binding = ['--experimental-tpm-fixture', 'create' if fresh else 'restore', key.hex, digest]
     session = uuid.uuid4()
     summary = {}
+    clock_error = None
+    folder = args.vm / key.hex
+    if system == 'restore':
+        plain(folder, True)
+        plain(folder / 'permanent.dpapi', False)
+        checkpoint_before = hashlib.sha256((folder / 'permanent.dpapi').read_bytes()).digest()
     with relay_pipes(worker, args.vm, key, fresh, session=session,
                      system_window=getattr(args, 'system_window', None)) as pipes:
-        yield pipes, summary, binding, fixture_id
-    folder = args.vm / key.hex
+        try:
+            yield pipes, summary, binding, fixture_id
+        except ClockAttemptLimit as error:
+            # Let the supervisor close normally and prove it saw no commands.
+            # A failed relay, missing summary or changed checkpoint is fatal.
+            require(system == 'restore' and not fresh, 'Unexpected clock rejection outside system restore')
+            clock_error = error
     plain(folder / 'permanent.dpapi', False)
     summary.update(json.loads((folder / f'summary-{session.hex}.json').read_text()))
-    require(summary['restored'] is (not fresh) and summary['startup'] == 1 and summary['pcr_extend'] > 0,
-            'Unexpected TPM restore mode or missing startup/PCR extensions')
     require(b'MORPH TPM relay failed' not in (args.capture_dir / 'launcher-stderr.log').read_bytes(),
             'QEMU reported a TPM transport failure')
+    if clock_error is not None:
+        require(hashlib.sha256((folder / 'permanent.dpapi').read_bytes()).digest() == checkpoint_before,
+                'TPM checkpoint changed during clock preflight')
+        require(summary.get('restored') is True and summary.get('error_counts') == {}
+                and all(type(summary.get(k)) is int and summary[k] == 0
+                        for k in ('commands', 'startup', 'pcr_extend', 'errors')),
+                'Clock rejection did not have a clean, unused TPM relay')
+        raise clock_error
+    require(summary['restored'] is (not fresh) and summary['startup'] == 1 and summary['pcr_extend'] > 0,
+            'Unexpected TPM restore mode or missing startup/PCR extensions')
 
 
 @contextmanager
