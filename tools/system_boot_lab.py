@@ -417,6 +417,7 @@ def run_qmp(a, process, expected_start, performance=None):
     native_input = getattr(a, 'native_input', False)
     require(not native_input or (native_view and not a.iso), 'Native input requires disk-only native view')
     armed = False
+    clipboard_attached = tools_attached = False
     if not native_view:
         from PIL import Image, ImageChops
     optical_ref = None
@@ -566,11 +567,20 @@ def run_qmp(a, process, expected_start, performance=None):
                     arm_native_input(execute)
                     armed = True
                     if getattr(a, 'shared_clipboard', False):
-                        system_graphics.attach_clipboard(execute)
-                        if getattr(a, 'clipboard_helper_pin', None) is not None:
-                            clipboard_tools.attach(execute, a.capture_dir)
-                            print('Read-only MORPH TOOLS attached. Run MORPHCLP.EXE in the guest.', flush=True)
-                        print('Clipboard device attached. Enable sharing in the viewer and guest.', flush=True)
+                        try:
+                            system_graphics.attach_clipboard(execute)
+                            clipboard_attached = True
+                            if getattr(a, 'clipboard_helper_pin', None) is not None:
+                                clipboard_tools.attach(execute, a.capture_dir)
+                                tools_attached = True
+                                print('Read-only MORPH TOOLS attached. Run MORPHCLP.EXE in the guest.', flush=True)
+                            print('Clipboard device attached. Enable sharing in the viewer and guest.', flush=True)
+                        except (RuntimeError, TimeoutError, queue.Empty) as error:
+                            reason = 'clipboard-setup-failed'
+                            stop_detail = ('clipboard-timeout' if isinstance(error, (TimeoutError, queue.Empty))
+                                           else 'clipboard-tools' if clipboard_attached else 'clipboard-device')
+                            print(f'Clipboard setup failed: {stop_detail}', flush=True)
+                            break
                 time.sleep(1)
                 continue
             if performance is not None:
@@ -707,8 +717,7 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'storage-pause-timeout'
     record = {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
-            'clipboard_device_attached':armed and getattr(a, 'shared_clipboard', False),
-            'clipboard_tools_attached':armed and getattr(a, 'clipboard_helper_pin', None) is not None,
+            'clipboard_device_attached':clipboard_attached, 'clipboard_tools_attached':tools_attached,
             'presentation':'d3d11' if d3d else 'gdi' if native_view else 'screenshot',
             'display_ready_observed':display_ready, 'graphics_stats_requested':stats,
             'network_mode':network, 'network_attached':network_attached,
@@ -845,6 +854,8 @@ def boot_once(a, previous=None):
     else:
         if record['reason'].startswith('display-'):
             raise RuntimeError('Native presentation stopped without fallback: ' + record['reason'])
+        if record['reason'] == 'clipboard-setup-failed':
+            raise RuntimeError('Clipboard setup failed; VM stopped without fallback')
         if record['reason'] == 'network-setup-failed':
             raise RuntimeError('Network setup failed; VM stopped without fallback')
         if record['reason'] == 'resource-guard':

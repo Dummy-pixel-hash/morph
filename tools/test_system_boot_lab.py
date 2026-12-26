@@ -77,12 +77,16 @@ class FrameTests(unittest.TestCase):
             stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
             sleep = stack.enter_context(patch.object(lab.time, 'sleep'))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            for reason, ram, initial, polls, allow in (
-                    ('operator-stop', 4096, ready, 1, False),
-                    ('operator-stop', 4096, ready, 1, True),
-                    ('display-unavailable', 4096, gate + b'MORPH: native ramfb window unavailable\n', 0, True)):
+            for reason, ram, initial, polls, allow, share in (
+                    ('operator-stop', 4096, ready, 1, False, False),
+                    ('operator-stop', 4096, ready, 1, True, False),
+                    ('operator-stop', 4096, ready, 1, True, True),
+                    ('clipboard-setup-failed', 4096, ready, 1, True, True),
+                    ('display-unavailable', 4096, gate + b'MORPH: native ramfb window unavailable\n', 0, True, False)):
                 args.native_input = allow
-                armed = allow and reason == 'operator-stop'
+                args.shared_clipboard = share
+                armed = allow and reason != 'display-unavailable'
+                attached = share and reason == 'operator-stop'
                 log.write_bytes(initial)
                 memory.return_value = ram
                 sleep.side_effect = None
@@ -92,7 +96,8 @@ class FrameTests(unittest.TestCase):
                 process.poll.return_value = None
                 process.wait.return_value = 0
                 replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2,
-                           *([{'running': True}] * polls), *([False, {}, True] if armed else []), {}, {}]
+                           *([{'running': True}] * polls), *([False, {}, True] if armed else []),
+                           *([{}, True, attached] if share else []), {}, {}]
                 process.stdout = [json.dumps({'QMP': {}})] + [
                     json.dumps({'id': i, 'return': value}) for i, value in enumerate(replies, 1)]
                 result = lab.run_qmp(args, process, 1)
@@ -101,7 +106,10 @@ class FrameTests(unittest.TestCase):
                 commands = [json.loads(c.args[0])['execute'] for c in process.stdin.write.call_args_list]
                 self.assertEqual(result['native_input_armed'], armed)
                 arm = ['qom-get', 'qom-set', 'qom-get'] if armed else []
-                self.assertEqual(commands[4:], ['query-status'] * polls + arm + ['stop', 'quit'])
+                self.assertEqual(result['clipboard_device_attached'], attached)
+                self.assertFalse(result['clipboard_tools_attached'])
+                channel = ['device_add', 'qom-get', 'qom-get'] if share else []
+                self.assertEqual(commands[4:], ['query-status'] * polls + arm + channel + ['stop', 'quit'])
                 if armed:
                     request = json.loads(process.stdin.write.call_args_list[6].args[0])
                     self.assertEqual(request['arguments'], dict(path='/machine/peripheral/morph-ramfb',

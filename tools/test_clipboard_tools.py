@@ -98,6 +98,7 @@ class GuestToolsTests(unittest.TestCase):
         self.assertIs(graph['file']['read-only'], True)
         self.assertNotIn('bootindex', qmp.call_args_list[2].args[1])
         for wrong in (dict(ro=1), dict(ro=False), dict(file='other'), dict(drv='qcow2'),
+                      dict(image=None), dict(backing_file_depth=False),
                       dict(backing_file='private'), dict(image={'virtual-size': tools.SIZE+1})):
             qmp = Mock(side_effect=[{}, [node | wrong]])
             with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):

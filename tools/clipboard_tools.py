@@ -79,11 +79,14 @@ def attach(execute, directory):
     execute('blockdev-add', {'node-name': NODE, 'driver': 'raw', 'read-only': True,
                              'file': {'driver': 'file', 'read-only': True, 'filename': str(path)}}, timeout=2)
     nodes = execute('query-named-block-nodes', {'flat': True}, timeout=2)
+    if not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes):
+        raise RuntimeError('Unexpected clipboard block inventory')
     items = [n for n in nodes if n.get('node-name') == NODE]
     if len(items) != 1:
         raise RuntimeError('Missing clipboard helper volume')
     node = items[0]
     if (node.get('drv') != 'raw' or node.get('ro') is not True or node.get('backing_file_depth') != 0
+            or type(node.get('backing_file_depth')) is not int or not isinstance(node.get('image'), dict)
             or node.get('backing_file') or node['image'].get('virtual-size') != SIZE
             or local_path_key(node.get('file', '')) != local_path_key(path)):
         raise RuntimeError('Unexpected clipboard helper volume')
