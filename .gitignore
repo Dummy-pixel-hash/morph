@@ -11,5 +11,10 @@
 *.exe
 /.env
 /local/
+/HANDOFF.md
+*.raw
+*.ppm
+*.dpapi
+*.identity
 __pycache__/
 *.pyc

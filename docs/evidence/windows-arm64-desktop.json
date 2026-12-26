@@ -1,0 +1,54 @@
+{
+  "schema": "morph-desktop-observations-v1",
+  "boot": {
+    "iso_attached": false,
+    "dual_clock_attempt": 5,
+    "tpm_restored": true,
+    "pcr_extensions": 83,
+    "stop": "operator-stop"
+  },
+  "storage": {
+    "guard_verified": true,
+    "allocated_bytes_at_start": 17928355840,
+    "allocated_bytes_at_exit": 18644926464,
+    "pauses": 0
+  },
+  "host_memory": {
+    "minimum_available_mib": 902,
+    "pauses": 2
+  },
+  "host_display": {
+    "backend": "d3d11",
+    "input_armed": true,
+    "frames_presented": 15918,
+    "frames_dropped": 0,
+    "frames_coalesced": 140,
+    "device_losses": 0
+  },
+  "network": {
+    "mode": "nat",
+    "adapter": "ncm",
+    "data_interface_active": true,
+    "dhcp_ack_observed": true,
+    "markers": [
+      "post-dhcp-gateway-out-matched",
+      "gateway-arp-out",
+      "post-dhcp-gateway-in-matched",
+      "gateway-arp-in",
+      "post-dhcp-gateway-read-matched",
+      "gateway-arp-read",
+      "post-dhcp-resolver-out-matched",
+      "resolver-arp-out",
+      "post-dhcp-resolver-in-matched",
+      "resolver-arp-in",
+      "post-dhcp-resolver-read-matched",
+      "resolver-arp-read",
+      "dns-out",
+      "dns-in",
+      "dns-read",
+      "tcp-out",
+      "tcp-in",
+      "tcp-read"
+    ]
+  }
+}
