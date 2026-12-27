@@ -135,7 +135,19 @@ int main(void)
     link_state.attached = true;
     mc_reset_locked(&link_state, false);
     assert(mc_state(&link_state) == MC_DISABLED && receive().kind == MC_OFF);
-    mc_reset_locked(&link_state, true);
+    assert(!link_state.prompt_used); /* discovery alone does not ask */
+    r = mc_report(MC_REQUEST, receive().serial);
+    r.units = 1;
+    assert(!submit(helper, &r, sizeof(r)));
+    r.units = 0;
+    assert(submit(helper, &r, sizeof(r)) && !submit(helper, &r, sizeof(r)));
+    assert(receive().kind == MC_OFF && !link_state.heartbeat);
+    r = mc_report(MC_HELLO, receive().serial);
+    assert(!submit(helper, &r, sizeof(r))); /* cannot self-authorize */
+    mc_reset_locked(&link_state, false); /* user declined or VM reset */
+    r = mc_report(MC_REQUEST, receive().serial);
+    assert(!submit(helper, &r, sizeof(r)) && !host.reads && !guest.reads);
+    mc_reset_locked(&link_state, true); /* manual menu still works */
     r = receive();
     assert(r.kind == MC_HELLO);
     guest_seen = guest.sequence;

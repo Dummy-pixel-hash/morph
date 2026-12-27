@@ -37,7 +37,7 @@ class GuestToolsTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from('<6H', image, 512), (0xfff8, 0xffff, 3, 4, 0xffff, 0))
         directory = image[129*512:161*512]
         self.assertEqual(directory[:12], b'MORPH TOOLS\x08')
-        self.assertEqual(directory[32:44], b'MORPHCLPEXE\x21')
+        self.assertEqual(directory[32:44], b'SHARE   EXE\x21')
         self.assertEqual(struct.unpack_from('<HI', directory, 58), (2, len(self.exe)))
         self.assertFalse(any(directory[64:]))
         self.assertEqual(image[161*512:161*512+len(self.exe)], self.exe)

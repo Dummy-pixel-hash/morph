@@ -2,6 +2,7 @@
 /* Local Win32 output for standalone ramfb. Input starts disarmed. */
 #define MORPH_INPUT_STATE (WM_APP + 1)
 #define MORPH_PRESENT_FAILED (WM_APP + 2)
+#define MORPH_CLIP_REQUEST (WM_APP + 3)
 #define MORPH_SC_PASTE 0x1ec0 /* system commands reserve the low four bits */
 #define MORPH_SC_SHARE 0x1ed0
 #define MORPH_CLIP_TIMER 0x1ed1
@@ -193,31 +194,38 @@ static void morph_view_title(HWND hwnd, MorphView *v)
     SetWindowTextW(hwnd, title);
 }
 
-static void morph_toggle_clip(HWND hwnd, MorphView *v)
+static void morph_toggle_clip(HWND hwnd, MorphView *v, bool requested, uint32_t revision)
 {
-    if (mc_state(&v->clip) >= MC_WAITING) {
+    if (v->paste_prompt) { return; }
+    if (!requested && mc_state(&v->clip) >= MC_WAITING) {
         morph_clip_stop(v);
         KillTimer(hwnd, MORPH_CLIP_TIMER);
-    } else if (mc_state(&v->clip) == MC_DISABLED && morph_paste_allowed(&v->input, hwnd)) {
-        AcquireSRWLockShared(&v->clip.lock);
-        uint32_t serial = v->clip.offer.serial;
-        ReleaseSRWLockShared(&v->clip.lock);
-        if (MessageBoxW(hwnd, L"Allow automatic two-way text sharing with this VM?\n\n"
-                             L"The guest can read new copies and replace your clipboard. "
-                             L"Host changes transfer when you return to the viewer. "
-                             L"Do not copy secrets. Choose this menu item again to stop.\n\n"
-                             L"Requires the MORPH clipboard helper inside Windows.",
-                        L"MORPH - Share text both ways", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES ||
-            !morph_paste_allowed(&v->input, hwnd) || !SetTimer(hwnd, MORPH_CLIP_TIMER, 100, NULL)) {
-            return;
-        }
-        AcquireSRWLockExclusive(&v->clip.lock);
-        if (v->clip.offer.serial == serial && v->clip.attached) {
-            mc_reset_locked(&v->clip, true);
-            v->clip.waiting_since = GetTickCount64();
-        }
-        ReleaseSRWLockExclusive(&v->clip.lock);
+        morph_view_title(hwnd, v);
+        return;
     }
+    /* A delayed request must never toggle off a live session or grant
+     * access to another USB generation. Don't prompt over another app. */
+    AcquireSRWLockExclusive(&v->clip.lock);
+    uint32_t serial = v->clip.offer.serial;
+    bool eligible = v->clip.attached && v->clip.offer.kind == MC_OFF &&
+                    (!requested || (v->clip.prompt_used && serial == revision));
+    if (eligible) { v->clip.prompt_used = true; }
+    ReleaseSRWLockExclusive(&v->clip.lock);
+    if (!eligible) { return; }
+    v->paste_prompt = true;
+    bool yes = morph_paste_allowed(&v->input, hwnd) &&
+               MessageBoxW(hwnd, L"Share new clipboard text with this VM?\n\n"
+                                 L"The VM can read and replace copied text. Avoid passwords.\n"
+                                 L"Close the guest helper to stop sharing.",
+                           L"MORPH - Host clipboard", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES &&
+               morph_paste_allowed(&v->input, hwnd) && SetTimer(hwnd, MORPH_CLIP_TIMER, 100, NULL);
+    v->paste_prompt = false;
+    AcquireSRWLockExclusive(&v->clip.lock);
+    if (v->clip.offer.serial == serial && v->clip.attached) {
+        mc_reset_locked(&v->clip, yes);
+        if (yes) { v->clip.waiting_since = GetTickCount64(); }
+    }
+    ReleaseSRWLockExclusive(&v->clip.lock);
     morph_view_title(hwnd, v);
 }
 
@@ -260,13 +268,12 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
                 return 0;
             }
             break;
+        case MORPH_CLIP_REQUEST:
+            morph_toggle_clip(hwnd, view, true, (uint32_t)wp);
+            return 0;
         case WM_SYSCOMMAND:
             if ((wp & 0xfff0) == MORPH_SC_SHARE) {
-                if (!view->mode.full && !view->paste_prompt) {
-                    view->paste_prompt = true;
-                    morph_toggle_clip(hwnd, view);
-                    view->paste_prompt = false;
-                }
+                if (!view->mode.full) { morph_toggle_clip(hwnd, view, false, 0); }
                 return 0;
             }
             if ((wp & 0xfff0) == MORPH_SC_PASTE) {

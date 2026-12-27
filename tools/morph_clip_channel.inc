@@ -4,6 +4,7 @@
 typedef struct MorphClipChannel {
     SRWLOCK lock;
     bool attached, baseline;
+    bool prompt_used; /* Once per viewer, even across device resets and declines. */
     ULONGLONG heartbeat, waiting_since;
     MorphClipReport offer, pending;
     DWORD seen; /* UI thread only */
@@ -48,9 +49,15 @@ static inline bool mc_transfer(MorphClipChannel *c, MorphClipReport *r, bool get
         if (c->heartbeat) { c->heartbeat = now; }
         *r = c->offer;
         accepted = true;
-    } else if (c->attached && c->offer.kind != MC_OFF && mc_valid(r) &&
-               r->serial == c->offer.serial) {
-        if (r->kind == MC_HELLO && c->offer.kind == MC_HELLO) {
+    } else if (c->attached && mc_valid(r) && r->serial == c->offer.serial) {
+        if (c->offer.kind == MC_OFF) {
+            /* A helper request may ask the user, never enable sharing. Plain
+             * HID enumeration and repeated guest requests must not prompt. */
+            if (r->kind == MC_REQUEST && !c->prompt_used) {
+                c->prompt_used = true;
+                accepted = true;
+            }
+        } else if (r->kind == MC_HELLO && c->offer.kind == MC_HELLO) {
             c->offer = mc_report(MC_ON, r->serial + 1);
             c->heartbeat = now;
             accepted = true;

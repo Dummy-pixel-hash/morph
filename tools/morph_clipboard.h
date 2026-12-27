@@ -11,7 +11,7 @@
 enum {
     MC_VID = 0x0627, MC_PID = 0x4d43, MC_PAGE = 0xff4d,
     MC_VERSION = 1, MC_ID = 1, MC_UNITS = 1000,
-    MC_OFF = 0, MC_HELLO, MC_ON, MC_TEXT, MC_ACK, MC_BYE,
+    MC_OFF = 0, MC_HELLO, MC_ON, MC_TEXT, MC_ACK, MC_BYE, MC_REQUEST,
 };
 
 /* Fixed-size HID feature report, little-endian on both ARM64 endpoints.
@@ -30,7 +30,7 @@ static inline MorphClipReport mc_report(unsigned kind, uint32_t serial)
 
 static inline bool mc_valid(const MorphClipReport *r)
 {
-    if (r->id != MC_ID || r->version != MC_VERSION || r->reserved || r->kind > MC_BYE ||
+    if (r->id != MC_ID || r->version != MC_VERSION || r->reserved || r->kind > MC_REQUEST ||
         r->units > MC_UNITS || (r->kind == MC_TEXT) != (r->units != 0)) {
         return false;
     }

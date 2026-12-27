@@ -405,6 +405,30 @@ static void send_test(UINT message, WPARAM wp, LPARAM lp)
                                2000, &result));
 }
 
+/* Drive the request through the same window message as the USB callback.
+ * The only permitted effect before confirmation is a single host prompt. */
+static void test_clip_request(MorphView *view)
+{
+    unsigned prompts = confirmations, reads = clipboard_reads;
+    MorphClipReport r;
+    assert(mc_transfer(&view->clip, &r, true, GetTickCount64()) && r.kind == MC_OFF);
+    r = mc_report(MC_REQUEST, r.serial);
+    assert(mc_transfer(&view->clip, &r, false, GetTickCount64()));
+    assert(mc_state(&view->clip) == MC_DISABLED);
+    send_test(MORPH_CLIP_REQUEST, r.serial + 1, 0); /* stale */
+    assert(confirmations == prompts);
+    confirm_result = IDYES;
+    send_test(MORPH_CLIP_REQUEST, r.serial, 0);
+    assert(confirmations == prompts + 1 && mc_state(&view->clip) == MC_WAITING);
+    send_test(MORPH_CLIP_REQUEST, r.serial, 0); /* never toggle off */
+    assert(confirmations == prompts + 1 && mc_state(&view->clip) == MC_WAITING);
+    send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
+    assert(mc_state(&view->clip) == MC_DISABLED && clipboard_reads == reads);
+    assert(mc_transfer(&view->clip, &r, true, GetTickCount64()));
+    r = mc_report(MC_REQUEST, r.serial);
+    assert(!mc_transfer(&view->clip, &r, false, GetTickCount64()));
+}
+
 static void test_input(MorphView *view)
 {
     MorphInput *input = &view->input;
@@ -423,6 +447,7 @@ static void test_input(MorphView *view)
     view->clip.attached = true;
     mc_reset_locked(&view->clip, false);
     ReleaseSRWLockExclusive(&view->clip.lock);
+    test_clip_request(view);
     confirm_result = IDNO;
     send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
     assert(mc_state(&view->clip) == MC_DISABLED);

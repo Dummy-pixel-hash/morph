@@ -2,12 +2,12 @@
 
 ## Automatic text sharing (experimental)
 
-Use a trusted, approved disk-only build with `--native-view --native-input --shared-clipboard`. This last flag adds a local vendor-defined USB HID device **after** boot admission and input arming. It neither enables networking nor grants clipboard access by itself. Old engines are rejected before launch. There is no guest kernel driver, background service or host TCP endpoint.
+1. Inside Windows, open **This PC → MORPH TOOLS → SHARE**. Approve the guest and host prompts only if you trust both systems.
+2. When the title says **Text sharing ON**, use **Ctrl+C / Ctrl+V** in either direction. Close the helper to stop.
 
-1. In the guest, open **This PC → MORPH TOOLS → MORPHCLP.EXE** if the read-only helper volume was requested, or run a previously verified local copy. Accept the sharing prompt only for a trusted host. Leave its console open. Never disable Windows security to run a helper.
-2. Right-click the viewer title bar and select **Share text both ways…**. Confirm once. The title should change from **Waiting for guest clipboard** to **Text sharing ON**. The guest must connect within one minute.
-3. Copy new text with **Ctrl+C**, switch windows and paste with **Ctrl+V**. The host checks for changes when the viewer is focused, including on return. Allow a moment for USB delivery before pasting or leaving the guest. A new local copy takes priority over a competing update. No automatic paste, Enter, or commands are sent.
-4. Select the same menu item again or press **Esc** in the helper console to stop. A VM pause/reset, viewer minimization, disarm or loss of guest heartbeat ends sharing. Restart the helper and re-enable it to reconnect. Existing clipboard contents are not cleared.
+**No host prompt?** Older builds call the file **MORPHCLP**. Right-click the viewer title bar → **Share text both ways…**. The automatic prompt appears at most once per viewer, never on USB discovery alone. If sharing stops, reopen the helper and use the menu to reconnect.
+
+The host checks for changes while the viewer is focused, including on return. Give copies a moment to transfer before switching windows. A VM pause/reset, minimization, disarm or loss of guest heartbeat ends sharing. No automatic paste, Enter, or commands are sent.
 
 Only new `CF_UNICODETEXT` copies are shared, up to 1,000 UTF-16 code units, including Unicode, tabs and line breaks. Oversized or malformed text, images and file lists are not transferred. A clipboard item marked to exclude monitoring, history or cloud sharing is skipped. Imports are marked to exclude monitoring and aren't reflected back. Never copy secrets while sharing: any guest application could access or replace shared text. See the [trust boundary](../security.md#clipboard-trust-boundary).
 
@@ -15,7 +15,9 @@ The wire format is a fixed-size HID feature report. Guest helper and host valida
 
 ### Optional delivery without network access
 
-Build the helper in a Windows CLANGARM64 development shell with `clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE`. Keep it in `guest-tools/MORPHCLP.EXE` beside (not inside) the verified `qemu-package` directory. Record the SHA-256 from the trusted build. Add `--clipboard-helper-pin <sha256>` alongside `--shared-clipboard` only if you want to expose this helper in the guest. The controller creates an 8 MiB, single-file FAT16 volume under the private capture, holds it read-only, checks the block node before hotplug, and never autoruns or installs the file. This is not installer media or a host folder share. No input, clipboard or helper option is implicit in networking.
+Use a trusted disk-only build with `--native-view --native-input --shared-clipboard`. The USB HID channel is initially disabled and doesn't require networking or an installed driver. If you already have a verified guest copy of the helper, run it directly; otherwise request the read-only drive below.
+
+Build the helper in a Windows CLANGARM64 development shell with `clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE`. Keep it in `guest-tools/MORPHCLP.EXE` beside (not inside) the verified `qemu-package` directory. Record the SHA-256 from the trusted build. Add `--clipboard-helper-pin <sha256>` alongside `--shared-clipboard` only if you want to expose this helper in the guest. The controller presents the same pinned bytes as `SHARE.EXE` on an 8 MiB, single-file FAT16 volume under the private capture, holds it read-only, checks the block node before hotplug, and never autoruns or installs the file. This is not installer media or a host folder share. No input, clipboard or helper option is implicit in networking.
 
 ## One-way typing without the helper
 

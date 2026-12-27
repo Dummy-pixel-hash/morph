@@ -33,7 +33,9 @@ def make_image(program, pin):
         for i in range(2, last + 1):
             struct.pack_into('<H', data, start + 2*i, i+1 if i < last else 0xffff)
     struct.pack_into('<11sB', data, 129*512, b'MORPH TOOLS', 0x08)
-    struct.pack_into('<11sB14xHI', data, 129*512 + 32, b'MORPHCLPEXE', 0x21, 2, len(program))
+    # Give the single guest-facing file an action name. The host artifact
+    # remains MORPHCLP.EXE and must still match the explicit pin.
+    struct.pack_into('<11sB14xHI', data, 129*512 + 32, b'SHARE   EXE', 0x21, 2, len(program))
     data[161*512:161*512+len(program)] = program
     return data
 

@@ -49,18 +49,18 @@ int main(void)
         fputs("No MORPH clipboard device. Use --shared-clipboard on a native disk boot.\n", stderr);
         return 1;
     }
-    if (MessageBoxW(NULL, L"Allow new clipboard text to be copied automatically between this guest and the host?\n"
-                          L"Both sides can read and replace copied text. Do not copy secrets.\n"
-                          L"Press Esc in this console or close it to disconnect.",
-                    L"MORPH - Share text both ways", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
+    if (MessageBoxW(NULL, L"Share new clipboard text with the host PC?\n\n"
+                          L"Both sides can read and replace copied text. Avoid passwords.",
+                    L"MORPH - Guest clipboard", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES) {
         CloseHandle(device);
         return 0;
     }
     HWND owner = CreateWindowExW(0, L"STATIC", L"MORPH Text", 0, 0, 0, 0, 0,
                                  HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
     if (!owner) { CloseHandle(device); return 1; }
-    puts("Waiting for Share text both ways in the MORPH window menu. Press Esc to stop.");
-    bool linked = false;
+    SetConsoleTitleW(L"MORPH Clipboard");
+    bool linked = false, asked = false;
+    uint32_t request_revision = 0;
     DWORD seen = 0;
     unsigned failures = 0;
     uint32_t revision = 0;
@@ -72,11 +72,25 @@ int main(void)
         bool ok = HidD_GetFeature(device, &r, sizeof(r)) && mc_valid(&r);
         if (ok) {
             revision = r.serial;
-            if (r.kind == MC_HELLO && !linked) {
+            if (r.kind == MC_OFF && !linked) {
+                if (!asked) {
+                    asked = true;
+                    request_revision = revision;
+                    MorphClipReport request = mc_report(MC_REQUEST, revision);
+                    if (send_report(device, &request)) {
+                        puts("Confirm sharing on your host PC.");
+                    } else {
+                        puts("Right-click the MORPH title bar and choose Share text both ways.");
+                    }
+                } else if (revision != request_revision) {
+                    SecureZeroMemory(&r, sizeof(r));
+                    break; /* declined or reset */
+                }
+            } else if (r.kind == MC_HELLO && !linked) {
                 seen = GetClipboardSequenceNumber(); /* never send pre-existing text */
                 MorphClipReport hello = mc_report(MC_HELLO, revision);
                 linked = ok = send_report(device, &hello);
-                if (linked) { puts("Sharing new Unicode text. Press Esc here to stop."); }
+                if (linked) { puts("Clipboard on. Use Ctrl+C and Ctrl+V. Close this window to stop."); }
             } else if (linked && (r.kind == MC_ON || r.kind == MC_TEXT)) {
                 ok = exchange_text(owner, device, &seen, &r);
             } else if (linked) {

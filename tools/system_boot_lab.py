@@ -573,8 +573,9 @@ def run_qmp(a, process, expected_start, performance=None):
                             if getattr(a, 'clipboard_helper_pin', None) is not None:
                                 clipboard_tools.attach(execute, a.capture_dir)
                                 tools_attached = True
-                                print('Read-only MORPH TOOLS attached. Run MORPHCLP.EXE in the guest.', flush=True)
-                            print('Clipboard device attached. Enable sharing in the viewer and guest.', flush=True)
+                                print('In Windows, open MORPH TOOLS and run SHARE.EXE.', flush=True)
+                            else:
+                                print('Clipboard device attached. Run the guest helper to share text.', flush=True)
                         except (RuntimeError, TimeoutError, queue.Empty) as error:
                             reason = 'clipboard-setup-failed'
                             stop_detail = ('clipboard-timeout' if isinstance(error, (TimeoutError, queue.Empty))

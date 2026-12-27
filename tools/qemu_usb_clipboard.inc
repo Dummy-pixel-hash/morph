@@ -112,6 +112,10 @@ static void mc_control(USBDevice *dev, USBPacket *p, int request,
         if (v && runstate_is_running() && g_atomic_int_get(&v->input.enabled) &&
             !g_atomic_int_get(&v->presentation_failed)) {
             ok = mc_transfer(&v->clip, &r, get, GetTickCount64());
+            if (ok && !get && r.kind == MC_REQUEST) {
+                /* Never block QEMU on a dialog or send guest-controlled text. */
+                ok = v->render_hwnd && PostMessageW(v->render_hwnd, MORPH_CLIP_REQUEST, r.serial, 0);
+            }
         }
         if (get) {
             memcpy(data, &r, sizeof(r));
