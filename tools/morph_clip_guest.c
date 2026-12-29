@@ -63,7 +63,7 @@ int main(void)
     uint32_t request_revision = 0;
     DWORD seen = 0;
     unsigned failures = 0;
-    uint32_t revision = 0;
+    uint32_t session = 0;
     while (failures < 5) {
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { DispatchMessageW(&msg); }
@@ -71,8 +71,14 @@ int main(void)
         MorphClipReport r = mc_report(MC_OFF, 0);
         bool ok = HidD_GetFeature(device, &r, sizeof(r)) && mc_valid(&r);
         if (ok) {
-            revision = r.serial;
-            if (r.kind == MC_OFF && !linked) {
+            uint32_t revision = r.serial;
+            if (linked) {
+                if (!mc_in_session(&r, session)) {
+                    SecureZeroMemory(&r, sizeof(r));
+                    break;
+                }
+                ok = exchange_text(owner, device, &seen, &r);
+            } else if (r.kind == MC_OFF) {
                 if (!asked) {
                     asked = true;
                     request_revision = revision;
@@ -86,14 +92,17 @@ int main(void)
                     SecureZeroMemory(&r, sizeof(r));
                     break; /* declined or reset */
                 }
-            } else if (r.kind == MC_HELLO && !linked) {
+            } else if (r.kind == MC_HELLO) {
                 seen = GetClipboardSequenceNumber(); /* never send pre-existing text */
                 MorphClipReport hello = mc_report(MC_HELLO, revision);
                 linked = ok = send_report(device, &hello);
-                if (linked) { puts("Clipboard on. Use Ctrl+C and Ctrl+V. Close this window to stop."); }
-            } else if (linked && (r.kind == MC_ON || r.kind == MC_TEXT)) {
-                ok = exchange_text(owner, device, &seen, &r);
-            } else if (linked) {
+                if (linked) {
+                    session = revision;
+                    puts("Clipboard on. Use Ctrl+C and Ctrl+V. Close this window to stop.");
+                }
+            } else {
+                /* Don't keep a previous helper's session alive by polling it. */
+                puts("Sharing is still active. Close the other helper or wait for it to disconnect, then reopen SHARE.");
                 SecureZeroMemory(&r, sizeof(r));
                 break;
             }
@@ -102,16 +111,7 @@ int main(void)
         failures = ok ? 0 : failures + 1;
         Sleep(linked ? 125 : 500);
     }
-    if (linked) {
-        /* A guest copy may have advanced the host revision since GET. */
-        MorphClipReport last = mc_report(MC_OFF, 0);
-        if (HidD_GetFeature(device, &last, sizeof(last)) && mc_valid(&last)) {
-            revision = last.serial;
-        }
-        SecureZeroMemory(&last, sizeof(last));
-        MorphClipReport bye = mc_report(MC_BYE, revision);
-        send_report(device, &bye);
-    }
+    if (linked) { leave_session(device, session); }
     DestroyWindow(owner);
     CloseHandle(device);
     puts("Clipboard disconnected.");

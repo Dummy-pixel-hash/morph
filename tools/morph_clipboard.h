@@ -15,7 +15,9 @@ enum {
 };
 
 /* Fixed-size HID feature report, little-endian on both ARM64 endpoints.
- * serial identifies the latest host revision, not a clipboard sequence number. */
+ * serial identifies the host session and its current revision. Older peers
+ * can still treat it as opaque and echo it unchanged. */
+#define MC_REV_MASK UINT32_C(0x000fffff)
 typedef struct MorphClipReport {
     uint8_t id, version, kind, reserved;
     uint32_t serial, units;
@@ -77,13 +79,19 @@ static inline bool mc_shareable(void)
 }
 
 typedef enum MorphClipResult { MC_BUSY, MC_IGNORE, MC_OK } MorphClipResult;
+typedef bool (*MorphClipPermit)(HWND owner, void *opaque);
 
-/* Only inspect a new version. A busy clipboard is retried by the next tick. */
-static inline MorphClipResult mc_read(HWND owner, DWORD *seen, MorphClipReport *r)
+/* Only inspect a new version. Retry on contention or interrupted access. */
+static inline MorphClipResult mc_read(HWND owner, DWORD *seen, MorphClipReport *r,
+                                     MorphClipPermit permit, void *opaque)
 {
     DWORD sequence = GetClipboardSequenceNumber();
     if (!sequence || sequence == *seen) { return MC_IGNORE; }
     if (!OpenClipboard(owner)) { return MC_BUSY; }
+    if (permit && !permit(owner, opaque)) {
+        CloseClipboard();
+        return MC_BUSY;
+    }
     MorphClipResult result = MC_IGNORE;
     sequence = GetClipboardSequenceNumber();
     if (sequence && sequence != *seen && GetClipboardOwner() != owner && mc_shareable()) {
@@ -100,7 +108,8 @@ static inline MorphClipResult mc_read(HWND owner, DWORD *seen, MorphClipReport *
 }
 
 /* Allocate first, then check for a local copy racing the remote update. */
-static inline MorphClipResult mc_write(HWND owner, DWORD *seen, const MorphClipReport *r)
+static inline MorphClipResult mc_write(HWND owner, DWORD *seen, const MorphClipReport *r,
+                                      MorphClipPermit permit, void *opaque)
 {
     if (r->kind != MC_TEXT || !mc_valid(r)) { return MC_IGNORE; }
     SIZE_T bytes = (r->units + 1) * sizeof(uint16_t);
@@ -116,7 +125,7 @@ static inline MorphClipResult mc_write(HWND owner, DWORD *seen, const MorphClipR
             if (dst) {
                 memcpy(dst, r->text, bytes - sizeof(uint16_t));
                 GlobalUnlock(data);
-                if (EmptyClipboard()) {
+                if ((!permit || permit(owner, opaque)) && EmptyClipboard()) {
                     if (SetClipboardData(exclude, privacy)) {
                         privacy = NULL;
                         if (SetClipboardData(CF_UNICODETEXT, data)) {

@@ -422,8 +422,11 @@ static void test_clip_request(MorphView *view)
     assert(confirmations == prompts + 1 && mc_state(&view->clip) == MC_WAITING);
     send_test(MORPH_CLIP_REQUEST, r.serial, 0); /* never toggle off */
     assert(confirmations == prompts + 1 && mc_state(&view->clip) == MC_WAITING);
+    WCHAR title[128];
+    assert(GetWindowTextW(window, title, ARRAYSIZE(title)) && wcsstr(title, L"Waiting for guest clipboard"));
     send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
     assert(mc_state(&view->clip) == MC_DISABLED && clipboard_reads == reads);
+    assert(GetWindowTextW(window, title, ARRAYSIZE(title)) && !wcsstr(title, L"Waiting for guest clipboard"));
     assert(mc_transfer(&view->clip, &r, true, GetTickCount64()));
     r = mc_report(MC_REQUEST, r.serial);
     assert(!mc_transfer(&view->clip, &r, false, GetTickCount64()));

@@ -7,11 +7,11 @@
 
 **No host prompt?** Older builds call the file **MORPHCLP**. Right-click the viewer title bar → **Share text both ways…**. The automatic prompt appears at most once per viewer, never on USB discovery alone. If sharing stops, reopen the helper and use the menu to reconnect.
 
-The host checks for changes while the viewer is focused, including on return. Give copies a moment to transfer before switching windows. A VM pause/reset, minimization, disarm or loss of guest heartbeat ends sharing. No automatic paste, Enter, or commands are sent.
+The host reads and writes clipboard text only while the viewer is focused. A busy clipboard is retried; a newer pending guest copy replaces the older one, and a new local copy isn't overwritten by an older import waiting to be applied. A VM pause/reset, minimization, disarm or loss of guest heartbeat ends sharing and discards queued text. No automatic paste, Enter, or commands are sent.
 
 Only new `CF_UNICODETEXT` copies are shared, up to 1,000 UTF-16 code units, including Unicode, tabs and line breaks. Oversized or malformed text, images and file lists are not transferred. A clipboard item marked to exclude monitoring, history or cloud sharing is skipped. Imports are marked to exclude monitoring and aren't reflected back. Never copy secrets while sharing: any guest application could access or replace shared text. See the [trust boundary](../security.md#clipboard-trust-boundary).
 
-The wire format is a fixed-size HID feature report. Guest helper and host validate the version, size and UTF-16. Revision checks reject stale writes. Synthetic Windows tests exercise both peers and fake clipboards, not a live guest. Driver enumeration and delivery still require a Windows trial.
+The wire format is a fixed-size HID feature report. Guest helper and host validate the version, size and UTF-16. Revision checks reject stale replies. With the updated host and helper, an old helper also stops if the host has already started another session. Synthetic Windows tests exercise both peers with fake clipboards and simulated feature reports. Driver enumeration, real focus changes and delivery still require a Windows trial.
 
 ### Optional delivery without network access
 

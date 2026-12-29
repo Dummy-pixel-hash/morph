@@ -306,7 +306,12 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             break;
         case WM_SHOWWINDOW:
             g_atomic_int_set(&view->visible,wp && !IsIconic(hwnd));
-            if (!wp) { morph_clip_stop(view); morph_input_reset(input); morph_cancel_capture(hwnd,input); }
+            if (!wp) {
+                morph_clip_stop(view);
+                morph_input_reset(input);
+                morph_cancel_capture(hwnd,input);
+                if (view->clip_status >= MC_WAITING) { morph_view_title(hwnd, view); }
+            }
             if (view->render_kick) { SetEvent(view->render_kick); }
             break;
         case WM_DPICHANGED: {
@@ -364,6 +369,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             }
             if (wp == SIZE_MINIMIZED) {
                 morph_clip_stop(view);
+                if (view->clip_status >= MC_WAITING) { morph_view_title(hwnd, view); }
                 if (!view->min_start) { view->min_start = morph_tick(&view->stats); }
                 morph_cancel_capture(hwnd, input);
             }
@@ -622,7 +628,8 @@ static gpointer morph_window_thread(gpointer opaque)
             }
         } else if (!closing && result==WAIT_OBJECT_0+1) {
             if (g_atomic_int_exchange(&view->size_changed, 0) ||
-                ready != !!g_atomic_int_get(&view->input.ready)) {
+                ready != !!g_atomic_int_get(&view->input.ready) ||
+                (view->clip_status >= MC_WAITING && mc_state(&view->clip) != view->clip_status)) {
                 ready=!!g_atomic_int_get(&view->input.ready);
                 SendMessageW(hwnd,MORPH_INPUT_STATE,0,0);
             }
@@ -704,6 +711,7 @@ static void morph_view_reset(void *opaque)
     morph_clip_stop(v);
     g_atomic_int_set(&v->input.ready, 0);
     morph_input_reset(&v->input);
+    SetEvent(v->changed);
 }
 
 static void morph_refresh(DisplayChangeListener *listener)
