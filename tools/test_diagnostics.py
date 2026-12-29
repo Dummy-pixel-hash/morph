@@ -25,6 +25,46 @@ class ProfileTests(unittest.TestCase):
                 ' mmio_handle_hist=7,1,0,0,0 runtime_valid=1 vp_runtime_100ns=20000000'
                 ' hv_runtime_100ns=17000001')
 
+    regional = (extended.replace('read=0,4,1,0,0', 'read=0,1,1,0,0,3')
+                .replace('write=0,3,0,0,0', 'write=0,2,0,0,0,1')
+                .replace('max_handle_us=1000', 'max_handle_us=12000')
+                .replace('mmio_handle_us=950 max_mmio_handle_us=600',
+                         'mmio_handle_us=12500 max_mmio_handle_us=12000')
+                .replace('mmio_handle_hist=7,1,0,0,0', 'mmio_handle_hist=6,1,0,1,0')
+                + ' mmio_region_run_ge_10ms=0,0,0,0,0,2'
+                  ' mmio_region_handle_ge_10ms=0,1,0,0,0,0')
+
+    def test_regions_split_sp804_and_keep_long_run_and_handler_counts_separate(self):
+        row = parse(self.regional)
+        result = summarize([row, row, parse(self.regional.replace('cpu=0', 'cpu=1'))])
+        self.assertEqual(result['0']['regions']['sp804'], dict(
+            reads=6, writes=2, runs_10ms_or_more=4, handles_10ms_or_more=0))
+        self.assertEqual(result['0']['regions']['platform_other'], dict(
+            reads=2, writes=4, runs_10ms_or_more=0, handles_10ms_or_more=2))
+        self.assertEqual(result['1']['regions']['sp804']['runs_10ms_or_more'], 2)
+        self.assertNotIn('platform', result['0']['regions'])
+        for legacy in (self.record, self.extended):
+            old_regions = summarize([parse(legacy)])['0']['regions']
+            self.assertNotIn('sp804', old_regions)
+            self.assertEqual(old_regions['platform'], dict(reads=4, writes=3))
+        with self.assertRaisesRegex(ValueError, 'with and without regional timing'):
+            summarize([row, parse(self.extended)])
+
+    def test_reject_incomplete_or_inconsistent_regional_records(self):
+        for invalid in (
+            self.regional.rsplit(' ', 1)[0],  # Missing one vector
+            self.regional.replace('mmio_region_handle_ge_10ms=', 'mmio_region_run_ge_10ms='),
+            self.regional.replace('read=0,1,1,0,0,3', 'read=0,1,1,0,3'),
+            self.regional.replace('=0,0,0,0,0,2', '=0,0,0,0,2'),
+            self.regional.replace('=0,0,0,0,0,2', '=0,0,0,0,0,-2'),
+            self.regional.replace('=0,0,0,0,0,2', '=0,0,0,0,0,1'),  # Run histogram mismatch
+            self.regional.replace('=0,0,0,0,0,2', '=0,0,2,0,0,0'),  # More than PCI accesses
+            self.regional.replace('=0,1,0,0,0,0', '=0,0,0,0,0,0'),  # Handler histogram mismatch
+            self.regional.replace('=0,1,0,0,0,0', '=1,0,0,0,0,0'),  # No GIC accesses
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse(invalid)
+
     def test_windows_keep_run_and_handler_time_separate(self):
         first = parse(self.extended)
         missing = parse(self.extended.replace('runtime_valid=1', 'runtime_valid=0')

@@ -9,7 +9,10 @@ SCALARS = ("cpu", "window_us", "calls", "mmio", "canceled", "reset", "other",
 VECTORS = ("mmio_run_hist", "read", "write")
 TIMING = ("mmio_handle_us", "max_mmio_handle_us", "runtime_valid", "vp_runtime_100ns", "hv_runtime_100ns")
 HIST = "mmio_handle_hist"
+REGIONAL = ("mmio_region_run_ge_10ms", "mmio_region_handle_ge_10ms")
 REGIONS = ("gic", "platform", "pci_mmio", "pci_ecam", "other")
+# The newer vectors keep the old index order, but split SP804 out of platform.
+SPLIT_REGIONS = ("gic", "platform_other", "pci_mmio", "pci_ecam", "other", "sp804")
 BUCKETS = ("under_100us", "100us_to_1ms", "1_to_10ms", "10_to_100ms", "100ms_plus")
 
 
@@ -18,15 +21,20 @@ def parse(line):
         return None
     tokens = line.split()[1:]
     fields = dict(field.split("=", 1) for field in tokens)
-    extended = HIST in fields
+    regional = any(k in fields for k in REGIONAL)
+    extended = HIST in fields or regional
     scalars = SCALARS + TIMING if extended else SCALARS
     vectors = VECTORS + (HIST,) if extended else VECTORS
+    if regional:
+        vectors += REGIONAL
     if len(fields) != len(tokens) or set(fields) != set(scalars + vectors):
         raise ValueError('Unexpected or duplicate profile fields')
     row = {key: int(fields[key]) for key in scalars}
     row.update({key: [int(n) for n in fields[key].split(",")] for key in vectors})
+    region_count = len(SPLIT_REGIONS if regional else REGIONS)
     if (any(row[k] < 0 for k in scalars)
-            or any(len(row[k]) != 5 or any(n < 0 for n in row[k]) for k in vectors)
+            or any(len(row[k]) != (len(BUCKETS) if k in ("mmio_run_hist", HIST) else region_count)
+                   or any(n < 0 for n in row[k]) for k in vectors)
             or row["window_us"] < 5_000_000
             or row["calls"] != sum(row[k] for k in ("mmio", "canceled", "reset", "other"))
             or row["mmio"] != sum(row["mmio_run_hist"])
@@ -40,6 +48,12 @@ def parse(line):
                      or row['runtime_valid'] not in (0, 1)
                      or not row['runtime_valid'] and (row['vp_runtime_100ns'] or row['hv_runtime_100ns'])):
         raise ValueError('Inconsistent MMIO handling or VP runtime counters')
+    if regional:
+        accesses = [r + w for r, w in zip(row['read'], row['write'])]
+        for key, hist in zip(REGIONAL, ('mmio_run_hist', HIST)):
+            if (sum(row[key]) != sum(row[hist][3:])
+                    or any(n > count for n, count in zip(row[key], accesses))):
+                raise ValueError(f'Inconsistent regional MMIO counters: {key}')
     return row
 
 
@@ -58,6 +72,9 @@ def summarize(rows):
         raise ValueError("No valid WHPX profile records")
     if any((HIST in r) != (HIST in rows[0]) for r in rows):
         raise ValueError('Do not mix legacy and extended profile records')
+    regional = REGIONAL[0] in rows[0]
+    if any((REGIONAL[0] in r) != regional for r in rows):
+        raise ValueError('Do not mix profile records with and without regional timing')
     result = {}
     for cpu in sorted({row["cpu"] for row in rows}):
         windows = [r for r in rows if r["cpu"] == cpu]
@@ -75,10 +92,14 @@ def summarize(rows):
             total['mmio_handle_us'] = sum(r['mmio_handle_us'] for r in windows)
             total['max_mmio_handle_us'] = max(r['max_mmio_handle_us'] for r in windows)
             total['runtime'] = runtime_summary(windows)
-        total["regions"] = {
-            name: {"reads": sum(r["read"][i] for r in windows),
-                   "writes": sum(r["write"][i] for r in windows)}
-            for i, name in enumerate(REGIONS)}
+        total["regions"] = {}
+        for i, name in enumerate(SPLIT_REGIONS if regional else REGIONS):
+            counts = {"reads": sum(r["read"][i] for r in windows),
+                      "writes": sum(r["write"][i] for r in windows)}
+            if regional:
+                for key, label in zip(REGIONAL, ("runs_10ms_or_more", "handles_10ms_or_more")):
+                    counts[label] = sum(r[key][i] for r in windows)
+            total["regions"][name] = counts
         total["windows"] = len(windows)
         total["mmio_per_second"] = round(total["mmio"] * 1_000_000 / total["window_us"], 2)
         result[str(cpu)] = total

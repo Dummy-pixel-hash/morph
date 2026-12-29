@@ -24,7 +24,8 @@ replace("int whpx_vcpu_run(CPUState *cpu)\n{", r"""
 typedef struct MorphWhpxProfile {
     gint64 window_start;
     uint64_t calls, mmio, canceled, reset, other;
-    uint64_t read[5], write[5];
+    uint64_t read[6], write[6];
+    uint64_t region_run_ge_10ms[6], region_handle_ge_10ms[6];
     uint64_t mmio_run_hist[5], run_us, mmio_run_us, handle_us;
     uint64_t max_run_us, max_mmio_run_us, max_handle_us;
     uint64_t mmio_handle_us, max_mmio_handle_us, mmio_handle_hist[5];
@@ -55,7 +56,8 @@ static unsigned morph_mmio_region(uint64_t gpa)
         return 0; /* GIC region */
     }
     if (gpa >= 0x09000000 && gpa < 0x10000000) {
-        return 1; /* Low platform peripherals */
+        /* MORPH virt.c maps SP804 here; arm_timer.c declares a 4 KiB region. */
+        return gpa >= 0x090d0000 && gpa < 0x090d1000 ? 5 : 1;
     }
     if (gpa >= 0x10000000 && gpa < 0x3f000000) {
         return 2; /* Low PCI MMIO */
@@ -93,13 +95,21 @@ static void morph_record_exit(CPUState *cpu,
     case WHvRunVpExitReasonUnmappedGpa: {
         unsigned region = morph_mmio_region(ctx->MemoryAccess.Gpa);
         bool write = FIELD_EX32(ctx->MemoryAccess.Syndrome, DABORT_ISS, WNR);
+        unsigned run_bucket = morph_duration_bucket(run);
+        unsigned handle_bucket = morph_duration_bucket(handle);
         p->mmio++;
         p->mmio_run_us += run;
         p->max_mmio_run_us = MAX(p->max_mmio_run_us, run);
-        p->mmio_run_hist[morph_duration_bucket(run)]++;
+        p->mmio_run_hist[run_bucket]++;
         p->mmio_handle_us += handle;
         p->max_mmio_handle_us = MAX(p->max_mmio_handle_us, handle);
-        p->mmio_handle_hist[morph_duration_bucket(handle)]++;
+        p->mmio_handle_hist[handle_bucket]++;
+        if (run_bucket >= 3) { /* 10 ms or more */
+            p->region_run_ge_10ms[region]++;
+        }
+        if (handle_bucket >= 3) {
+            p->region_handle_ge_10ms[region]++;
+        }
         if (write) {
             p->write[region]++;
         } else {
@@ -134,22 +144,28 @@ static void morph_record_exit(CPUState *cpu,
             " handle_us=%" PRIu64 " max_run_us=%" PRIu64
             " max_mmio_run_us=%" PRIu64 " max_handle_us=%" PRIu64
             " mmio_run_hist=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
-            " read=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
-            " write=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+            " read=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+            " write=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
             " mmio_handle_us=%" PRIu64 " max_mmio_handle_us=%" PRIu64
             " mmio_handle_hist=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
-            " runtime_valid=%d vp_runtime_100ns=%" PRIu64 " hv_runtime_100ns=%" PRIu64 "\n",
+            " runtime_valid=%d vp_runtime_100ns=%" PRIu64 " hv_runtime_100ns=%" PRIu64
+            " mmio_region_run_ge_10ms=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+            " mmio_region_handle_ge_10ms=%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
             cpu->cpu_index, now - p->window_start,
             p->calls, p->mmio, p->canceled, p->reset, p->other,
             p->run_us, p->mmio_run_us, p->handle_us, p->max_run_us,
             p->max_mmio_run_us, p->max_handle_us,
             p->mmio_run_hist[0], p->mmio_run_hist[1], p->mmio_run_hist[2],
             p->mmio_run_hist[3], p->mmio_run_hist[4],
-            p->read[0], p->read[1], p->read[2], p->read[3], p->read[4],
-            p->write[0], p->write[1], p->write[2], p->write[3], p->write[4],
+            p->read[0], p->read[1], p->read[2], p->read[3], p->read[4], p->read[5],
+            p->write[0], p->write[1], p->write[2], p->write[3], p->write[4], p->write[5],
             p->mmio_handle_us, p->max_mmio_handle_us,
             p->mmio_handle_hist[0], p->mmio_handle_hist[1], p->mmio_handle_hist[2],
-            p->mmio_handle_hist[3], p->mmio_handle_hist[4], valid, total, hv);
+            p->mmio_handle_hist[3], p->mmio_handle_hist[4], valid, total, hv,
+            p->region_run_ge_10ms[0], p->region_run_ge_10ms[1], p->region_run_ge_10ms[2],
+            p->region_run_ge_10ms[3], p->region_run_ge_10ms[4], p->region_run_ge_10ms[5],
+            p->region_handle_ge_10ms[0], p->region_handle_ge_10ms[1], p->region_handle_ge_10ms[2],
+            p->region_handle_ge_10ms[3], p->region_handle_ge_10ms[4], p->region_handle_ge_10ms[5]);
         memset(p, 0, sizeof(*p));
         p->window_start = now;
         p->baseline = end;

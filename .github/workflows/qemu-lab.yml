@@ -124,7 +124,8 @@ jobs:
           ninja -j 4 qemu-system-aarch64.exe qemu-img.exe qemu-io.exe
           if [[ "$VARIANT" == sp804-dual-network-profile-d3d11 ]]; then
             # Check the linked image, not just the source patch or configure flags.
-            for marker in 'MORPH_WHPX_PROFILE ' 'MORPH: D3D11 first frame submitted' \
+            for marker in 'MORPH_WHPX_PROFILE ' 'mmio_region_run_ge_10ms=' 'mmio_region_handle_ge_10ms=' \
+                          'MORPH: D3D11 first frame submitted' \
                           'MORPH: dual clock preflight complete' 'MORPH sparse guard stopped writes' \
                           'morph-usb-ncm' 'MORPH: NCM profile v1' 'x-morph-stats'; do
               grep -aFq -- "$marker" qemu-system-aarch64.exe
