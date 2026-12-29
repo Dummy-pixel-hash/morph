@@ -6,7 +6,7 @@
 
 # ARM64 desktop virtualization on Windows
 
-MORPH is an **experimental, source-only** toolkit for running ARM64 guests on Windows on Snapdragon PCs. The goal is to make a local desktop VM easier to set up, inspect and run without building a new hypervisor.
+MORPH is an **experimental, source-only** toolkit for running ARM64 virtual machines on Snapdragon PCs with Windows. It pairs a Rust launcher with patched QEMU and Windows Hypervisor Platform (WHPX).
 
 **Windows 11 inside Windows 11:** on a Snapdragon X laptop, an installed Windows 11 Home ARM64 guest booted from virtual NVMe without the installer. The operator reached the desktop and loaded a public HTTPS page in Edge.
 

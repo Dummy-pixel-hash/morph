@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  codec:
+    name: Offline README demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile and run the CDC-NCM codec fixture
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tools/test_ncm.c -o ncm-test
+          ./ncm-test
+
   test:
     runs-on: windows-11-arm
     timeout-minutes: 10

@@ -26,7 +26,7 @@ A manifest from the same untrusted download is not an independent trust source. 
 
 The [NVMe lab](nvme-lab.md) also relies on locally reviewed reference frames. These are not packaged test fixtures. The system controller checks a supplied optical reference against its reviewed pin and accepts it only with installer media. A public reproduction still needs a validated clean-room procedure to prepare those inputs, a verified toolchain and package set, and a fresh inventory and Setup handoff. Never substitute the [public counters](evidence/windows-arm64-desktop.json) for a handoff.
 
-The blanket “never attaches a network” wording in step 3 of the [Setup record](system-boot-lab.md) applies to **ISO installation**. The [optional network variant](system-boot-lab.md#optional-network-variant) is disk-only. NAT can reach host-accessible LAN and VPN services.
+[ISO installation](system-boot-lab.md) stays offline. Only a reviewed [disk-only session](system-boot-lab.md#optional-network-variant) can opt into networking. NAT can reach host-accessible LAN and VPN services.
 
 ## Design constraints
 

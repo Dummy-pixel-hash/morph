@@ -24,7 +24,7 @@ cargo test --locked --offline
 python -B -m unittest discover -s tools -v
 ```
 
-These tests do not boot a guest. Python discovery uses the standard library. The RNDIS descriptor fixture can skip without `clang` or `cc`; [firmware source checks](docs/graphics/widescreen.md) can skip without a pinned `MORPH_EDK2_SOURCE`. Report skips separately. The bounded storage utility experiment is not part of this suite. Do not run lab workflows or hardware tests just to satisfy a PR checklist.
+These tests do not boot a guest. Python discovery uses the standard library. The RNDIS descriptor and [DNS profiling](docs/network-lab.md#separate-dns-delay-from-usb-delivery) fixtures can skip without `clang` or `cc`; [firmware source checks](docs/graphics/widescreen.md) can skip without a pinned `MORPH_EDK2_SOURCE`. Report skips separately. The bounded storage utility experiment is not part of this suite. Do not run lab workflows or hardware tests just to satisfy a PR checklist.
 
 ## Submit a patch
 
