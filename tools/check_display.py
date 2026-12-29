@@ -38,8 +38,9 @@ def main():
         parser.error('Put clang and pkgconf from the same Windows SDK on PATH')
     flags = shlex.split(run('GLib flags', pkgconf, '--cflags', '--libs', 'glib-2.0'))
     with tempfile.TemporaryDirectory(prefix='morph-display-') as directory:
+        hid = ['-lhid', '-lcfgmgr32', '-ladvapi32']
         for name, extra in [('morph_frame', []), ('ramfb_view', flags), ('clipboard', []),
-                            ('clip_guest', ['-lhid', '-lcfgmgr32', '-ladvapi32'])]:
+                            ('clip_guest', hid), ('clip_control', hid)]:
             exe = Path(directory)/f'{name}.exe'
             run(f'compile {name}', clang, '-Wall', '-Wextra', '-Werror',
                 f'tools/test_{name}.c', *extra, '-lgdi32', '-luser32', '-o', exe)

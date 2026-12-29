@@ -11,6 +11,7 @@ static const uint8_t mc_hid_report[] = {
 static const uint8_t mc_hid_desc[] = {
     9, USB_DT_HID, 0x11, 1, 0, 1, USB_DT_REPORT, sizeof(mc_hid_report), 0,
 };
+#ifndef MORPH_CLIP_CONTROL_TEST
 static const USBDescIface mc_interface = {
     .bInterfaceClass = USB_CLASS_HID, .bNumEndpoints = 1,
     .ndesc = 1, .descs = (USBDescOther[]) { { .data = mc_hid_desc } },
@@ -42,6 +43,9 @@ static MorphView *mc_view(void)
 
 typedef struct MorphClipDevice {
     USBDevice parent;
+    uint32_t observed; /* bounded, content-free diagnostics; BQL only */
+    uint32_t posted_serial;
+    bool posted;
     bool direct;
 } MorphClipDevice;
 
@@ -96,6 +100,33 @@ static void mc_device_reset(USBDevice *dev)
     SecureZeroMemory(dev->data_buf, sizeof(dev->data_buf));
 }
 
+#endif /* !MORPH_CLIP_CONTROL_TEST */
+
+/* At most one line per fixed stage over the lifetime of the device. Never
+ * report bytes, lengths of text, revisions, error strings or timing. */
+enum MorphClipStage {
+    MC_GET_OK, MC_GET_PADDED, MC_BAD_ID, MC_BAD_LENGTH, MC_UNAVAILABLE,
+    MC_BAD_REPORT, MC_REJECTED, MC_REPEATED, MC_POST_LOST, MC_REQUESTED,
+    MC_CONNECTED, MC_NO_CONFIG, MC_BAD_INTERFACE,
+};
+
+static void mc_observe(USBDevice *dev, enum MorphClipStage stage)
+{
+    static const char *const labels[] = {
+        "feature-read", "feature-read-larger-buffer", "unexpected-report-id",
+        "unexpected-length", "viewer-unavailable", "invalid-report", "session-rejected",
+        "duplicate-request", "notification-failed", "request-posted", "handshake-accepted",
+        "not-configured", "unexpected-interface",
+    };
+    MorphClipDevice *device = (MorphClipDevice *)dev;
+    uint32_t bit = 1u << stage;
+    if (!(device->observed & bit)) {
+        device->observed |= bit;
+        fprintf(stderr, "MORPH: clipboard HID %s\n", labels[stage]);
+        fflush(stderr);
+    }
+}
+
 static void mc_control(USBDevice *dev, USBPacket *p, int request,
                        int value, int index, int length, uint8_t *data)
 {
@@ -111,7 +142,12 @@ static void mc_control(USBDevice *dev, USBPacket *p, int request,
             return;
         }
     }
-    if (!dev->config || index) { goto stall; }
+    if (!dev->config || index) {
+        if (request == HID_GET_REPORT || request == HID_SET_REPORT) {
+            mc_observe(dev, index ? MC_BAD_INTERFACE : MC_NO_CONFIG);
+        }
+        goto stall;
+    }
     if (request == HID_SET_IDLE && !length) { return; }
     if (request == HID_GET_IDLE && length == 1) {
         data[0] = 0;
@@ -122,29 +158,64 @@ static void mc_control(USBDevice *dev, USBPacket *p, int request,
         data[0] = 2; data[1] = 0; p->actual_length = 2;
         return;
     }
-    if (value == (0x0300 | MC_ID) && length == sizeof(MorphClipReport) &&
-        (request == HID_GET_REPORT || request == HID_SET_REPORT)) {
-        MorphView *v = mc_view();
+    if (request == HID_GET_REPORT || request == HID_SET_REPORT) {
         bool get = request == HID_GET_REPORT;
+        if (value != (0x0300 | MC_ID)) {
+            mc_observe(dev, MC_BAD_ID);
+            goto stall;
+        }
+        /* For IN, wLength is capacity. A host may round it up to an EP0
+         * packet boundary. Never return more than the declared report or
+         * accept partial reads as heartbeats. OUT must be exact. */
+        if (length < (int)sizeof(MorphClipReport) || length > (int)sizeof(dev->data_buf) ||
+            (!get && length != (int)sizeof(MorphClipReport))) {
+            mc_observe(dev, MC_BAD_LENGTH);
+            goto stall;
+        }
+        MorphView *v = mc_view();
         MorphClipReport r = mc_report(MC_OFF, 0);
         bool ok = get;
-        if (!get) { memcpy(&r, data, sizeof(r)); }
+        if (!get) {
+            memcpy(&r, data, sizeof(r));
+            SecureZeroMemory(data, sizeof(r));
+            if (!mc_valid(&r)) {
+                mc_observe(dev, MC_BAD_REPORT);
+                SecureZeroMemory(&r, sizeof(r));
+                goto stall;
+            }
+        }
         if (v && runstate_is_running() && g_atomic_int_get(&v->input.enabled) &&
             !g_atomic_int_get(&v->presentation_failed)) {
             ok = mc_transfer(&v->clip, &r, get, GetTickCount64());
-            if (ok && !get && r.kind == MC_REQUEST) {
+            if (get) {
+                mc_observe(dev, length == (int)sizeof(r) ? MC_GET_OK : MC_GET_PADDED);
+            } else if (r.kind == MC_REQUEST && ok) {
                 /* Never block QEMU on a dialog or send guest-controlled text. */
                 ok = v->render_hwnd && PostMessageW(v->render_hwnd, MORPH_CLIP_REQUEST, r.serial, 0);
-            } else if (ok && !get && !g_atomic_int_exchange(&v->clip_changed, 1)) {
-                /* Wake immediately for a guest copy or ACK; never queue clipboard contents. */
-                SetEvent(v->changed);
+                MorphClipDevice *device = (MorphClipDevice *)dev;
+                device->posted = ok;
+                device->posted_serial = r.serial;
+                mc_observe(dev, ok ? MC_REQUESTED : MC_POST_LOST);
+            } else if (!ok) {
+                /* A duplicate notification can race the UI thread. An ACK
+                 * here is transport-only: no second prompt or permission. */
+                MorphClipDevice *device = (MorphClipDevice *)dev;
+                AcquireSRWLockShared(&v->clip.lock);
+                ok = r.kind == MC_REQUEST && device->posted && device->posted_serial == r.serial &&
+                     v->clip.attached && v->clip.prompt_used &&
+                     v->clip.offer.kind == MC_OFF && r.serial == v->clip.offer.serial;
+                ReleaseSRWLockShared(&v->clip.lock);
+                mc_observe(dev, ok ? MC_REPEATED : MC_REJECTED);
+            } else {
+                if (r.kind == MC_HELLO) { mc_observe(dev, MC_CONNECTED); }
+                if (!g_atomic_int_exchange(&v->clip_changed, 1)) { SetEvent(v->changed); }
             }
+        } else {
+            mc_observe(dev, MC_UNAVAILABLE);
         }
         if (get) {
             memcpy(data, &r, sizeof(r));
             p->actual_length = sizeof(r);
-        } else {
-            SecureZeroMemory(data, sizeof(r));
         }
         SecureZeroMemory(&r, sizeof(r));
         if (ok) { return; }
@@ -153,6 +224,7 @@ stall:
     p->status = USB_RET_STALL;
 }
 
+#ifndef MORPH_CLIP_CONTROL_TEST
 static void mc_data(USBDevice *dev, USBPacket *p)
 {
     p->status = p->pid == USB_TOKEN_IN && p->ep->nr == 1 ? USB_RET_NAK : USB_RET_STALL;
@@ -177,3 +249,4 @@ static const TypeInfo mc_type = {
     .name = "morph-usb-clipboard", .parent = TYPE_USB_DEVICE,
     .class_init = mc_class_init, .instance_size = sizeof(MorphClipDevice), .secure = true,
 };
+#endif /* !MORPH_CLIP_CONTROL_TEST */

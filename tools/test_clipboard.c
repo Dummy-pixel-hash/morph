@@ -79,8 +79,9 @@ static bool available(UINT fmt)
 #define GetFocus() foreground
 #include "morph_clip_channel.inc"
 
-static MorphClipChannel link_state;
 static ULONGLONG now = 100;
+#ifndef MORPH_CLIP_CONTROL_TEST
+static MorphClipChannel link_state;
 static bool submit(HANDLE h, void *report, unsigned size)
 {
     assert(h && size == sizeof(MorphClipReport));
@@ -95,6 +96,7 @@ static bool fetch(HANDLE h, void *report, unsigned size)
 #define HidD_SetFeature submit
 #define HidD_GetFeature fetch
 #include "morph_clip_exchange.inc"
+#endif
 
 static void copy(FakeClipboard *which, const WCHAR *text)
 {
@@ -111,6 +113,7 @@ static void expect(FakeClipboard *which, const WCHAR *text)
     assert(!wcscmp(GlobalLock(which->text), text));
     GlobalUnlock(which->text);
 }
+#ifndef MORPH_CLIP_CONTROL_TEST
 static MorphClipReport receive(void)
 {
     MorphClipReport r;
@@ -350,3 +353,4 @@ int main(void)
     puts("PASS: clipboard Unicode, privacy, contention, focus, paste readiness, stale offers and reconnect");
     return 0;
 }
+#endif

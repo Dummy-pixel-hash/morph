@@ -49,6 +49,7 @@ enum GuestView {
     GUEST_ENDED, GUEST_LOST,
 };
 enum GuestAction { GUEST_IDLE, GUEST_REQUEST, GUEST_HELLO, GUEST_EXCHANGE };
+enum GuestFault { FAULT_NONE, FAULT_READ, FAULT_SCHEMA, FAULT_REQUEST, FAULT_HELLO, FAULT_EXCHANGE };
 enum { DISCOVERY_MS = 15000, CONSENT_MS = 60000, POLL_MS = 125, SLOW_POLL_MS = 500 };
 
 typedef struct GuestLink {
@@ -57,6 +58,8 @@ typedef struct GuestLink {
     bool requested, saw_off;
     uint32_t off_serial, session;
     unsigned failures;
+    enum GuestFault fault;
+    DWORD error;
 } GuestLink;
 
 static void guest_find(GuestLink *link, ULONGLONG now)
@@ -94,21 +97,38 @@ static bool guest_discovered(GuestLink *link, ULONGLONG now, bool found)
     return true;
 }
 
-/* Only valid reports get here. No clipboard or device I/O in these decisions. */
+static void guest_poll_result(GuestLink *link, enum GuestFault fault, DWORD error)
+{
+    link->fault = fault;
+    link->error = fault == FAULT_READ || fault == FAULT_REQUEST || fault == FAULT_HELLO ? error : 0;
+    if (fault == FAULT_NONE) { link->failures = 0; }
+    /* Retry transient reads/exchanges, never replay an ambiguous consent write. */
+    else if (++link->failures >= 5 || (fault != FAULT_READ && fault != FAULT_EXCHANGE)) {
+        link->view = GUEST_LOST;
+    }
+}
+
+/* No clipboard or device I/O in these decisions. */
 static enum GuestAction guest_report(GuestLink *link, const MorphClipReport *r)
 {
+    if (link->view != GUEST_WAIT && link->view != GUEST_CONFIRM && link->view != GUEST_ON) {
+        return GUEST_IDLE;
+    }
+    if (!mc_valid(r) || (r->kind != MC_OFF && r->kind != MC_HELLO &&
+                         r->kind != MC_ON && r->kind != MC_TEXT)) {
+        guest_poll_result(link, FAULT_SCHEMA, 0);
+        return GUEST_IDLE;
+    }
     if (link->view == GUEST_CONFIRM || link->view == GUEST_ON) {
         if (!mc_in_session(r, link->session)) {
             link->view = GUEST_ENDED;
             return GUEST_IDLE;
         }
-        link->view = GUEST_ON;
         return GUEST_EXCHANGE;
     }
-    if (link->view != GUEST_WAIT) { return GUEST_IDLE; }
     if (r->kind == MC_HELLO) { return GUEST_HELLO; }
     if (r->kind != MC_OFF) {
-        link->view = (r->kind == MC_ON || r->kind == MC_TEXT) ? GUEST_OTHER_SESSION : GUEST_LOST;
+        link->view = GUEST_OTHER_SESSION;
         return GUEST_IDLE;
     }
     if (link->saw_off && r->serial != link->off_serial) {
@@ -123,12 +143,6 @@ static enum GuestAction guest_report(GuestLink *link, const MorphClipReport *r)
         }
     }
     return GUEST_IDLE;
-}
-
-static void guest_poll_result(GuestLink *link, bool ok)
-{
-    if (ok) { link->failures = 0; }
-    else if (++link->failures >= 5) { link->view = GUEST_LOST; }
 }
 
 typedef struct Guest {
@@ -153,7 +167,7 @@ static void guest_close_device(Guest *guest, bool goodbye)
     }
 }
 
-static void guest_show(HWND dialog, enum GuestView view);
+static void guest_show(HWND dialog, const GuestLink *link);
 
 static void guest_listen(HWND dialog, Guest *guest, bool enable)
 {
@@ -177,7 +191,7 @@ static void guest_stop(HWND dialog, Guest *guest, bool close)
     guest_close_device(guest, guest_has_session(guest->link.view));
     guest->link = (GuestLink){ .view = GUEST_ENDED };
     if (close) { EndDialog(dialog, 0); }
-    else { guest_show(dialog, guest->link.view); }
+    else { guest_show(dialog, &guest->link); }
 }
 
 static void guest_poll(HWND dialog, Guest *guest)
@@ -193,36 +207,41 @@ static void guest_poll(HWND dialog, Guest *guest)
         return;
     }
 
-    MorphClipReport r = mc_report(MC_OFF, 0);
-    bool ok = HidD_GetFeature(guest->device, &r, sizeof(r)) && mc_valid(&r);
-    if (ok && !guest_expired(link, GetTickCount64())) {
-        switch (guest_report(link, &r)) {
-        case GUEST_REQUEST: {
-            /* Older viewers may reject this. Stay available for manual approval. */
-            MorphClipReport request = mc_report(MC_REQUEST, r.serial);
-            send_report(guest->device, &request);
-            break;
-        }
-        case GUEST_HELLO: {
-            guest->seen = GetClipboardSequenceNumber(); /* never send pre-existing text */
-            MorphClipReport hello = mc_report(MC_HELLO, r.serial);
-            ok = send_report(guest->device, &hello);
-            if (ok) {
-                link->session = r.serial;
-                link->view = GUEST_CONFIRM;
-                guest->next_poll = now + POLL_MS;
+    /* Only the report ID is input. An untouched buffer must not look like MC_OFF. */
+    MorphClipReport r = { .id = MC_ID };
+    SetLastError(ERROR_SUCCESS);
+    if (!HidD_GetFeature(guest->device, &r, sizeof(r))) {
+        guest_poll_result(link, FAULT_READ, GetLastError());
+    } else if (!guest_expired(link, GetTickCount64())) {
+        enum GuestAction action = guest_report(link, &r);
+        if (action == GUEST_REQUEST || action == GUEST_HELLO) {
+            bool hello = action == GUEST_HELLO;
+            if (hello) { guest->seen = GetClipboardSequenceNumber(); } /* skip pre-existing text */
+            MorphClipReport reply = mc_report(hello ? MC_HELLO : MC_REQUEST, r.serial);
+            SetLastError(ERROR_SUCCESS);
+            bool sent = HidD_SetFeature(guest->device, &reply, sizeof(reply));
+            DWORD error = sent ? 0 : GetLastError();
+            SecureZeroMemory(&reply, sizeof(reply));
+            if (!sent) {
+                guest_poll_result(link, hello ? FAULT_HELLO : FAULT_REQUEST, error);
+            } else {
+                guest_poll_result(link, FAULT_NONE, 0);
+                if (hello) {
+                    link->session = r.serial;
+                    link->view = GUEST_CONFIRM;
+                    guest->next_poll = now + POLL_MS;
+                }
             }
-            break;
-        }
-        case GUEST_EXCHANGE:
-            ok = exchange_text(dialog, guest->device, &guest->seen, &r);
-            break;
-        case GUEST_IDLE:
-            break;
+        } else if (action == GUEST_EXCHANGE) {
+            /* Multiple APIs and cleanup calls: no reliable single GetLastError here. */
+            bool ok = exchange_text(dialog, guest->device, &guest->seen, &r);
+            guest_poll_result(link, ok ? FAULT_NONE : FAULT_EXCHANGE, 0);
+            if (ok) { link->view = GUEST_ON; }
+        } else if (link->view == GUEST_WAIT) {
+            guest_poll_result(link, FAULT_NONE, 0);
         }
     }
     SecureZeroMemory(&r, sizeof(r));
-    guest_poll_result(link, ok);
 }
 
 #define RECONNECT L"\n\nTo reconnect, choose Try again, then Connect."
@@ -247,8 +266,7 @@ static const WCHAR *const guest_status[] = {
     [GUEST_OTHER_SESSION] = L"The host already has a sharing session. Close the other helper, "
                             L"or turn sharing off in the host viewer, before choosing Try again.",
     [GUEST_ENDED] = L"This sharing session ended. Sharing is off." RECONNECT,
-    [GUEST_LOST] = L"The clipboard device stopped responding. This helper is no longer sharing.\n\n"
-                   L"Check that the VM is running, then choose Try again.",
+    [GUEST_LOST] = L"Sharing is off. Check the host viewer." RECONNECT,
 };
 
 enum { ID_STARTUP = 101 };
@@ -280,12 +298,30 @@ static void guest_change_startup(HWND dialog)
     guest_show_startup(dialog, startup_check(&s));
 }
 
-static void guest_show(HWND dialog, enum GuestView view)
+static const WCHAR *guest_message(const GuestLink *link, WCHAR message[256])
 {
+    static const WCHAR *const reasons[] = {
+        [FAULT_READ] = L"HID feature read failed. Check the VM's clipboard device.",
+        [FAULT_SCHEMA] = L"Invalid host report. Check that the helper and viewer versions match.",
+        [FAULT_REQUEST] = L"HID request write failed. On older viewers, enable sharing on the host first.",
+        [FAULT_HELLO] = L"HID hello write failed. Check host approval.",
+        [FAULT_EXCHANGE] = L"Text exchange failed. Check that the host viewer is active.",
+    };
+    if (link->view != GUEST_LOST || !link->fault) { return guest_status[link->view]; }
+    WCHAR code[40] = {0};
+    if (link->error) { swprintf(code, ARRAYSIZE(code), L" Windows error %lu.", link->error); }
+    swprintf(message, 256, L"Sharing is off. %ls%ls" RECONNECT, reasons[link->fault], code);
+    return message;
+}
+
+static void guest_show(HWND dialog, const GuestLink *link)
+{
+    enum GuestView view = link->view;
+    WCHAR message[256];
     HWND action = GetDlgItem(dialog, IDOK);
     bool retry = view >= GUEST_NO_DEVICE;
     SetWindowTextW(dialog, view == GUEST_ON ? L"MORPH Text Sharing — On" : L"MORPH Text Sharing");
-    SetDlgItemTextW(dialog, 100, guest_status[view]);
+    SetDlgItemTextW(dialog, 100, guest_message(link, message));
     SetDlgItemTextW(dialog, IDCANCEL, guest_has_session(view) ? L"&Stop sharing" :
                     view == GUEST_ASK || retry ? L"&Close" : L"&Cancel");
     if (view == GUEST_ASK || retry) {
@@ -330,7 +366,7 @@ static INT_PTR CALLBACK guest_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp
         SendMessageW(dialog, DM_SETDEFID, IDCANCEL, 0);
         Startup s;
         guest_show_startup(dialog, startup_check(&s));
-        guest_show(dialog, guest->link.view);
+        guest_show(dialog, &guest->link);
         SetFocus(GetDlgItem(dialog, IDCANCEL)); /* Never default to consent. */
         return FALSE;
     }
@@ -352,7 +388,7 @@ static INT_PTR CALLBACK guest_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp
         if (guest->link.view >= GUEST_NO_DEVICE) { guest_find(&guest->link, now); }
         else { guest_connect(&guest->link, now); }
         guest->next_poll = now;
-        guest_show(dialog, guest->link.view);
+        guest_show(dialog, &guest->link);
         return TRUE;
     }
     bool copied = msg == WM_CLIPBOARDUPDATE && guest->listening && guest->link.view == GUEST_ON;
@@ -378,7 +414,7 @@ static INT_PTR CALLBACK guest_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp
             if (after >= GUEST_NO_DEVICE) {
                 guest_close_device(guest, after == GUEST_LOST && guest_has_session(before));
             }
-            guest_show(dialog, after);
+            guest_show(dialog, &guest->link);
             if (after == GUEST_ON && !guest->changing_startup) { ShowWindow(dialog, SW_MINIMIZE); }
         }
         return TRUE;
