@@ -31,6 +31,9 @@ typedef struct MorphView {
     bool d3d, repaint, gave_up;
     bool paste_prompt; /* owned by the window thread */
     MorphClipChannel clip;
+    bool clip_grant; /* protected by clip.lock; one explicit Manager approval */
+    gint clip_changed; /* coalesce USB notifications into a single UI wake */
+    bool clip_ticking;
     unsigned clip_status; /* UI thread only */
     gint occluded, presentation_failed;
     volatile LONG geometry_epoch;
@@ -47,6 +50,7 @@ typedef struct MorphView {
 static void morph_clip_stop(MorphView *v)
 {
     AcquireSRWLockExclusive(&v->clip.lock);
+    v->clip_grant = false;
     mc_reset_locked(&v->clip, false);
     ReleaseSRWLockExclusive(&v->clip.lock);
 }
@@ -209,15 +213,19 @@ static void morph_toggle_clip(HWND hwnd, MorphView *v, bool requested, uint32_t 
     uint32_t serial = v->clip.offer.serial;
     bool eligible = v->clip.attached && v->clip.offer.kind == MC_OFF &&
                     (!requested || (v->clip.prompt_used && serial == revision));
-    if (eligible) { v->clip.prompt_used = true; }
+    bool approved = eligible && requested && v->clip_grant;
+    if (eligible) {
+        v->clip.prompt_used = true;
+        v->clip_grant = false;
+    }
     ReleaseSRWLockExclusive(&v->clip.lock);
     if (!eligible) { return; }
     v->paste_prompt = true;
     bool yes = morph_paste_allowed(&v->input, hwnd) &&
-               MessageBoxW(hwnd, L"Share new clipboard text with this VM?\n\n"
+               (approved || MessageBoxW(hwnd, L"Share new clipboard text with this VM?\n\n"
                                  L"The VM can read and replace copied text. Avoid passwords.\n"
                                  L"Close the guest helper to stop sharing.",
-                           L"MORPH - Host clipboard", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES &&
+                           L"MORPH - Host clipboard", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES) &&
                morph_paste_allowed(&v->input, hwnd) && SetTimer(hwnd, MORPH_CLIP_TIMER, 100, NULL);
     v->paste_prompt = false;
     AcquireSRWLockExclusive(&v->clip.lock);
@@ -227,6 +235,48 @@ static void morph_toggle_clip(HWND hwnd, MorphView *v, bool requested, uint32_t 
     }
     ReleaseSRWLockExclusive(&v->clip.lock);
     morph_view_title(hwnd, v);
+}
+
+/* The guest pulls text over HID asynchronously. Keep the *original* key
+ * transitions in order while a fresh host copy is in flight. Never fabricate
+ * a Ctrl+V, synthesize text, or block the window/QEMU threads on a guest. */
+static void morph_clip_sync(HWND hwnd, MorphView *view, bool paste)
+{
+    MorphInput *input = &view->input;
+    MorphClipChannel *clip = &view->clip;
+    if (view->clip_ticking) { return; } /* delayed render may pump messages */
+    view->clip_ticking = true;
+    ULONGLONG now = GetTickCount64();
+    if (morph_paste_allowed(input, hwnd) && !view->paste_prompt) {
+        mc_tick(clip, hwnd, now);
+    } else {
+        AcquireSRWLockExclusive(&clip->lock);
+        mc_expire_locked(clip, now);
+        ReleaseSRWLockExclusive(&clip->lock);
+    }
+    bool focused = !view->paste_prompt && morph_paste_allowed(input, hwnd);
+    bool pending = focused && mc_paste_pending(clip);
+    AcquireSRWLockShared(&clip->lock);
+    bool active = clip->attached && clip->heartbeat && !clip->baseline;
+    uint32_t session = clip->offer.serial & ~MC_REV_MASK;
+    ReleaseSRWLockShared(&clip->lock);
+    DWORD sequence = active && focused ? GetClipboardSequenceNumber() : 0;
+    AcquireSRWLockExclusive(&input->lock);
+    if (input->clip_deadline) {
+        if (!active || !sequence || input->clip_sequence != sequence ||
+            input->clip_session != session || GetTickCount64() >= input->clip_deadline) {
+            morph_input_reset_locked(input, false);
+        } else if (!pending) {
+            input->clip_deadline = 0;
+            morph_input_kick_locked(input);
+        }
+    } else if (paste && active && sequence && pending && input->ctrl_mask) {
+        input->clip_sequence = sequence;
+        input->clip_session = session;
+        input->clip_deadline = now + 750;
+    }
+    ReleaseSRWLockExclusive(&input->lock);
+    view->clip_ticking = false;
 }
 
 static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
@@ -254,14 +304,7 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             break;
         case WM_TIMER:
             if (wp == MORPH_CLIP_TIMER) {
-                ULONGLONG now = GetTickCount64();
-                if (morph_paste_allowed(input, hwnd) && !view->paste_prompt) {
-                    mc_tick(&view->clip, hwnd, now);
-                } else {
-                    AcquireSRWLockExclusive(&view->clip.lock);
-                    mc_expire_locked(&view->clip, now);
-                    ReleaseSRWLockExclusive(&view->clip.lock);
-                }
+                morph_clip_sync(hwnd, view, false);
                 unsigned state = mc_state(&view->clip);
                 if (state < MC_WAITING) { KillTimer(hwnd, MORPH_CLIP_TIMER); }
                 if (state != view->clip_status) { morph_view_title(hwnd, view); }
@@ -295,6 +338,9 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             }
             morph_view_title(hwnd, view);
             return 0;
+        case WM_SETFOCUS:
+            if (mc_state(&view->clip) == MC_SHARING) { morph_clip_sync(hwnd, view, false); }
+            break;
         case WM_KILLFOCUS:
         case WM_CANCELMODE:
             morph_cancel_capture(hwnd, input);
@@ -337,6 +383,12 @@ static LRESULT CALLBACK morph_window_proc(HWND hwnd, UINT msg,
             if (wp==VK_RETURN && view->mode.eat_enter &&
                 (msg==WM_KEYUP || msg==WM_SYSKEYUP)) {
                 view->mode.eat_enter=false; return 0;
+            }
+            if (msg == WM_KEYDOWN && wp == 'V' && !(lp & (1u << 30)) &&
+                (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+                !(GetKeyState(VK_SHIFT) & 0x8000) && mc_state(&view->clip) == MC_SHARING) {
+                if (view->clip_ticking || !morph_paste_allowed(input, hwnd)) { return 0; }
+                morph_clip_sync(hwnd, view, true);
             }
             if (g_atomic_int_get(&input->ready) && GetFocus() == hwnd &&
                 morph_key(input, msg, wp, lp)) {
@@ -627,6 +679,9 @@ static gpointer morph_window_thread(gpointer opaque)
                 if (IsWindow(hwnd)) { morph_cancel_capture(hwnd,&view->input); ShowWindow(hwnd,SW_HIDE); }
             }
         } else if (!closing && result==WAIT_OBJECT_0+1) {
+            if (g_atomic_int_exchange(&view->clip_changed, 0)) {
+                morph_clip_sync(hwnd, view, false);
+            }
             if (g_atomic_int_exchange(&view->size_changed, 0) ||
                 ready != !!g_atomic_int_get(&view->input.ready) ||
                 (view->clip_status >= MC_WAITING && mc_state(&view->clip) != view->clip_status)) {

@@ -102,22 +102,29 @@ static inline MorphClipResult mc_read(HWND owner, DWORD *seen, MorphClipReport *
             GlobalUnlock(data);
         }
     }
-    *seen = GetClipboardSequenceNumber();
+    sequence = GetClipboardSequenceNumber();
     CloseClipboard();
+    if (!sequence) { return MC_BUSY; }
+    *seen = sequence;
     return result;
 }
 
-/* Allocate first, then check for a local copy racing the remote update. */
+/* MC_OK is committed, MC_IGNORE is a deliberate drop, MC_BUSY is retryable. */
 static inline MorphClipResult mc_write(HWND owner, DWORD *seen, const MorphClipReport *r,
                                       MorphClipPermit permit, void *opaque)
 {
     if (r->kind != MC_TEXT || !mc_valid(r)) { return MC_IGNORE; }
-    SIZE_T bytes = (r->units + 1) * sizeof(uint16_t);
+    DWORD sequence = GetClipboardSequenceNumber();
+    if (!sequence || sequence != *seen) {
+        return MC_IGNORE; /* Never overwrite a new local copy, even if it holds the lock. */
+    }
     UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    if (!exclude) { return MC_IGNORE; }
+    SIZE_T bytes = (r->units + 1) * sizeof(uint16_t);
     HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
     HGLOBAL privacy = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
     MorphClipResult result = MC_BUSY;
-    if (exclude && data && privacy && OpenClipboard(owner)) {
+    if (data && privacy && OpenClipboard(owner)) {
         if (GetClipboardSequenceNumber() != *seen) {
             result = MC_IGNORE;
         } else {
@@ -126,6 +133,8 @@ static inline MorphClipResult mc_write(HWND owner, DWORD *seen, const MorphClipR
                 memcpy(dst, r->text, bytes - sizeof(uint16_t));
                 GlobalUnlock(data);
                 if ((!permit || permit(owner, opaque)) && EmptyClipboard()) {
+                    /* Do not empty the clipboard over and over on a publish failure. */
+                    result = MC_IGNORE;
                     if (SetClipboardData(exclude, privacy)) {
                         privacy = NULL;
                         if (SetClipboardData(CF_UNICODETEXT, data)) {

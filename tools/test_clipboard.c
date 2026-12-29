@@ -12,7 +12,8 @@ typedef struct FakeClipboard {
     bool busy, excluded, files, opened;
     HWND owner, opener;
     HGLOBAL text;
-    unsigned reads, writes;
+    unsigned reads, writes, sequence_reads;
+    UINT fail_format;
 } FakeClipboard;
 static FakeClipboard host, guest, *desk;
 static HWND viewer = (HWND)(uintptr_t)1, helper = (HWND)(uintptr_t)2;
@@ -47,6 +48,7 @@ static HANDLE fake_data(UINT fmt)
 static HANDLE fake_set(UINT fmt, HANDLE data)
 {
     assert(desk->opened && data);
+    if (fmt == desk->fail_format) { return NULL; }
     if (fmt == 0xc000) {
         desk->excluded = true;
         GlobalFree(data);
@@ -63,7 +65,7 @@ static bool available(UINT fmt)
     if (fmt == CF_UNICODETEXT) { return desk->text != NULL; }
     return fmt == CF_HDROP ? desk->files : desk->excluded;
 }
-#define GetClipboardSequenceNumber() desk->sequence
+#define GetClipboardSequenceNumber() (desk->sequence_reads++, desk->sequence)
 #define GetClipboardOwner() desk->owner
 #define OpenClipboard fake_open
 #define CloseClipboard fake_close
@@ -82,6 +84,7 @@ static ULONGLONG now = 100;
 static bool submit(HANDLE h, void *report, unsigned size)
 {
     assert(h && size == sizeof(MorphClipReport));
+    if (((MorphClipReport *)report)->kind == MC_ACK) { assert(!guest.opened); }
     return mc_transfer(&link_state, report, false, now);
 }
 static bool fetch(HANDLE h, void *report, unsigned size)
@@ -121,6 +124,7 @@ static void replace_pending(void)
 }
 static void revoke(void) { mc_reset_locked(&link_state, false); }
 static void lose_focus(void) { foreground = NULL; }
+static void expire_offer(void) { now = link_state.offer_since + MC_OFFER_MS; }
 static DWORD guest_seen;
 static void cycle(void)
 {
@@ -131,6 +135,85 @@ static void cycle(void)
     desk = &guest;
     assert(exchange_text(helper, helper, &guest_seen, &r));
 }
+
+static void test_paste_pending(void)
+{
+    copy(&host, L"host baseline");
+    copy(&guest, L"guest baseline");
+    mc_reset_locked(&link_state, true);
+    MorphClipReport r = receive();
+    guest_seen = guest.sequence;
+    assert(submit(helper, &r, sizeof(r)));
+    cycle();
+
+    copy(&host, L"unread at refocus");
+    lose_focus();
+    unsigned probes = host.sequence_reads;
+    mc_tick(&link_state, viewer, ++now);
+    assert(!mc_paste_pending(&link_state) && host.sequence_reads == probes);
+    foreground = viewer;
+    host.busy = true;
+    mc_tick(&link_state, viewer, ++now);
+    assert(mc_paste_pending(&link_state) && receive().kind == MC_ON);
+    host.busy = false;
+    mc_tick(&link_state, viewer, ++now);
+    r = receive();
+    assert(r.kind == MC_TEXT && mc_paste_pending(&link_state));
+    desk = &guest;
+    guest.busy = true;
+    assert(exchange_text(helper, helper, &guest_seen, &r) && receive().serial == r.serial);
+    guest.busy = false;
+    assert(exchange_text(helper, helper, &guest_seen, &r));
+    expect(&guest, L"unread at refocus");
+    desk = &host;
+    assert(!mc_paste_pending(&link_state));
+
+    copy(&host, L"superseded offer");
+    mc_tick(&link_state, viewer, ++now);
+    r = receive();
+    assert(r.kind == MC_TEXT);
+    copy(&host, L"still locked newer copy");
+    host.busy = true;
+    mc_tick(&link_state, viewer, ++now);
+    assert(mc_paste_pending(&link_state) && receive().kind == MC_ON);
+    desk = &guest;
+    assert(exchange_text(helper, helper, &guest_seen, &r));
+    expect(&guest, L"unread at refocus");
+    host.busy = false;
+    desk = &host;
+    mc_tick(&link_state, viewer, ++now);
+    assert(receive().kind == MC_TEXT);
+
+    /* The probe at the deadline invalidates even a report fetched just before it. */
+    now = link_state.offer_since + MC_OFFER_MS - 2;
+    r = receive();
+    assert(r.kind == MC_TEXT && mc_paste_pending(&link_state));
+    desk = &guest;
+    on_open = expire_offer;
+    assert(exchange_text(helper, helper, &guest_seen, &r));
+    on_open = NULL;
+    expect(&guest, L"unread at refocus");
+    MorphClipReport ack = mc_report(MC_ACK, r.serial);
+    assert(!submit(helper, &ack, sizeof(ack)));
+    desk = &host;
+    mc_tick(&link_state, viewer, ++now);
+    assert(receive().kind == MC_ON && !link_state.offer.text[0] && !mc_paste_pending(&link_state));
+
+    /* A failure after EmptyClipboard is a deliberate drop, not an endless retry. */
+    copy(&host, L"publish fails");
+    guest.fail_format = CF_UNICODETEXT;
+    cycle();
+    assert(guest.excluded && !guest.text && guest_seen == guest.sequence && receive().kind == MC_ON);
+    guest.fail_format = 0;
+    desk = &host;
+    assert(!mc_paste_pending(&link_state));
+    revoke();
+    copy(&host, L"sharing off");
+    probes = host.sequence_reads;
+    mc_tick(&link_state, viewer, ++now);
+    assert(!mc_paste_pending(&link_state) && host.sequence_reads == probes);
+}
+
 int main(void)
 {
     MorphClipReport r = mc_report(MC_TEXT, 42);
@@ -200,9 +283,14 @@ int main(void)
     expect(&host, L"new host"); expect(&guest, L"new host");
     copy(&host, L"older host offer");
     guest.busy = true; cycle(); guest.busy = false;
-    copy(&guest, L"new guest copy"); cycle();
+    copy(&guest, L"new guest copy");
+    lose_focus();
+    unsigned probes = host.sequence_reads;
+    cycle();
     expect(&guest, L"new guest copy");
-    cycle(); cycle(); expect(&host, L"new guest copy");
+    assert(host.sequence_reads == probes && link_state.pending.kind == MC_TEXT);
+    foreground = viewer;
+    cycle(); expect(&host, L"new guest copy");
     copy(&guest, L"cancel me"); cycle();
     mc_reset_locked(&link_state, false);
     assert(!link_state.pending.kind && !link_state.pending.text[0]);
@@ -257,7 +345,8 @@ int main(void)
     link_state.waiting_since = now;
     now += 60001;
     assert(receive().kind == MC_OFF);
+    test_paste_pending();
     GlobalFree(host.text); GlobalFree(guest.text);
-    puts("PASS: clipboard Unicode, privacy, contention, focus, revision races and reconnect");
+    puts("PASS: clipboard Unicode, privacy, contention, focus, paste readiness, stale offers and reconnect");
     return 0;
 }

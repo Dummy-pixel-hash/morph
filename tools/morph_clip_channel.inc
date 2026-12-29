@@ -5,8 +5,9 @@ typedef struct MorphClipChannel {
     SRWLOCK lock;
     bool attached, baseline;
     bool prompt_used; /* Once per viewer, even across device resets and declines. */
-    ULONGLONG heartbeat, waiting_since;
+    ULONGLONG heartbeat, waiting_since, offer_since;
     MorphClipReport offer, pending;
+    HWND owner; /* UI thread only */
     DWORD seen; /* UI thread only */
 } MorphClipChannel;
 
@@ -17,10 +18,12 @@ static void mc_reset_locked(MorphClipChannel *c, bool enabled)
     c->offer = mc_report(enabled && c->attached ? MC_HELLO : MC_OFF, revision);
     c->heartbeat = 0;
     c->waiting_since = 0;
+    c->offer_since = 0;
     c->baseline = true;
 }
 
 enum { MC_ABSENT, MC_DISABLED, MC_WAITING, MC_SHARING };
+enum { MC_OFFER_MS = 1000 };
 
 static unsigned mc_state(MorphClipChannel *c)
 {
@@ -29,6 +32,16 @@ static unsigned mc_state(MorphClipChannel *c)
                      c->offer.kind == MC_HELLO ? MC_WAITING : MC_SHARING;
     ReleaseSRWLockShared(&c->lock);
     return state;
+}
+
+static void mc_finish_offer_locked(MorphClipChannel *c)
+{
+    if ((c->offer.serial & MC_REV_MASK) == MC_REV_MASK - 1) {
+        mc_reset_locked(c, false);
+    } else {
+        c->offer = mc_report(MC_ON, c->offer.serial + 1);
+        c->offer_since = 0;
+    }
 }
 
 static void mc_expire_locked(MorphClipChannel *c, ULONGLONG now)
@@ -40,6 +53,10 @@ static void mc_expire_locked(MorphClipChannel *c, ULONGLONG now)
         (c->offer.kind == MC_HELLO && c->waiting_since && now > c->waiting_since &&
          now - c->waiting_since > 60000)) {
         mc_reset_locked(c, false);
+    } else if (c->offer.kind == MC_TEXT && now > c->offer_since &&
+               now - c->offer_since >= MC_OFFER_MS) {
+        /* A polling but busy guest must not retain this offer or stall its own copies. */
+        mc_finish_offer_locked(c);
     }
 }
 
@@ -69,7 +86,7 @@ static inline bool mc_transfer(MorphClipChannel *c, MorphClipReport *r, bool get
             mc_reset_locked(c, false);
             accepted = true;
         } else if (c->offer.kind == MC_TEXT && r->kind == MC_ACK) {
-            c->offer = mc_report(MC_ON, r->serial + 1);
+            mc_finish_offer_locked(c);
             accepted = true;
         } else if (c->offer.kind == MC_ON && r->kind == MC_TEXT && !c->baseline) {
             /* Latest copy wins even while the viewer is in the background. */
@@ -92,6 +109,20 @@ static bool mc_focused(HWND hwnd)
     return GetFocus() == hwnd && GetForegroundWindow() == hwnd;
 }
 
+/* UI thread, after mc_tick. Busy local reads leave their sequence unconsumed.
+ * Incoming guest text does not gate a paste going in the other direction. */
+static bool mc_paste_pending(MorphClipChannel *c)
+{
+    AcquireSRWLockShared(&c->lock);
+    bool active = c->attached && c->heartbeat && !c->baseline;
+    bool offered = active && c->offer.kind == MC_TEXT;
+    ReleaseSRWLockShared(&c->lock);
+    if (!active || !c->owner || !mc_focused(c->owner)) { return false; }
+    if (offered) { return true; }
+    DWORD sequence = GetClipboardSequenceNumber();
+    return sequence && sequence != c->seen;
+}
+
 static bool mc_tick_current(HWND hwnd, void *opaque)
 {
     MorphClipTick *tick = opaque;
@@ -105,42 +136,55 @@ static bool mc_tick_current(HWND hwnd, void *opaque)
 static void mc_tick(MorphClipChannel *c, HWND hwnd, ULONGLONG now)
 {
     if (!mc_focused(hwnd)) { return; }
+    c->owner = hwnd;
     AcquireSRWLockExclusive(&c->lock);
     mc_expire_locked(c, now);
     if (!c->heartbeat) {
         ReleaseSRWLockExclusive(&c->lock);
         return;
     }
+    DWORD sequence = GetClipboardSequenceNumber(); /* Metadata only; never renders text. */
     if (c->baseline) {
-        c->baseline = false;
+        if (sequence && mc_focused(hwnd)) {
+            c->seen = sequence;
+            c->baseline = false;
+        }
         ReleaseSRWLockExclusive(&c->lock);
-        c->seen = GetClipboardSequenceNumber();
         return;
+    }
+    if (c->offer.kind == MC_TEXT && sequence && sequence != c->seen) {
+        /* Invalidate stale text even if the new copy still locks the clipboard. */
+        mc_finish_offer_locked(c);
+        if (!c->heartbeat) {
+            ReleaseSRWLockExclusive(&c->lock);
+            return;
+        }
     }
     uint32_t revision = c->offer.serial;
     MorphClipReport incoming = c->pending;
     ReleaseSRWLockExclusive(&c->lock);
 
     /* Never let delayed rendering block the USB device or hold a QEMU lock. */
-    DWORD before = c->seen;
+    DWORD seen = c->seen;
     MorphClipReport outgoing = mc_report(MC_TEXT, revision + 1);
     MorphClipTick tick = { c, revision };
-    MorphClipResult result = mc_read(hwnd, &c->seen, &outgoing, mc_tick_current, &tick);
-    bool changed = before != c->seen;
+    MorphClipResult result = mc_read(hwnd, &seen, &outgoing, mc_tick_current, &tick);
+    bool changed = seen != c->seen;
     if (!changed && result != MC_BUSY && incoming.kind == MC_TEXT) {
         /* Authorize the write after opening. Don't hold the channel lock
          * across EmptyClipboard, which can notify the previous owner. */
         result = mc_write(hwnd, &c->seen, &incoming, mc_tick_current, &tick);
     }
     AcquireSRWLockExclusive(&c->lock);
-    if (c->offer.serial == revision && result != MC_BUSY && mc_focused(hwnd)) {
+    if (c->offer.serial == revision && result != MC_BUSY && mc_focused(hwnd) &&
+        (!changed || GetClipboardSequenceNumber() == seen)) {
         if (changed) {
-            /* A new host copy supersedes an undelivered guest write. */
+            /* Only consume a host copy once its decision can be published. */
+            c->seen = seen;
             c->offer = result == MC_OK ? outgoing : mc_report(MC_ON, revision + 1);
+            c->offer_since = result == MC_OK ? now : 0;
         }
         SecureZeroMemory(&c->pending, sizeof(c->pending));
-    } else if (changed) {
-        c->seen = before; /* retry the local copy when current and focused */
     }
     ReleaseSRWLockExclusive(&c->lock);
     SecureZeroMemory(&incoming, sizeof(incoming));

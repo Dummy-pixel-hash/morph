@@ -13,15 +13,50 @@ static bool send_report(HANDLE device, MorphClipReport *r)
     return ok;
 }
 
+typedef struct MorphClipOfferCheck {
+    HANDLE device;
+    uint32_t serial;
+    MorphClipResult probe;
+} MorphClipOfferCheck;
+
+static bool mc_guest_current(HWND owner, void *opaque)
+{
+    (void)owner;
+    MorphClipOfferCheck *check = opaque;
+    MorphClipReport current = mc_report(MC_OFF, 0);
+    if (!HidD_GetFeature(check->device, &current, sizeof(current)) || !mc_valid(&current)) {
+        check->probe = MC_BUSY;
+    } else if (current.kind != MC_TEXT || current.serial != check->serial) {
+        check->probe = MC_IGNORE;
+    }
+    SecureZeroMemory(&current, sizeof(current));
+    return check->probe == MC_OK;
+}
+
 static bool exchange_text(HWND owner, HANDLE device, DWORD *seen, const MorphClipReport *r)
 {
+    uint32_t serial = r->serial;
     if (r->kind == MC_TEXT) {
-        /* A racing local copy stays unread until the next poll. */
-        if (mc_write(owner, seen, r, NULL, NULL) == MC_BUSY) { return true; }
-        MorphClipReport ack = mc_report(MC_ACK, r->serial);
-        return send_report(device, &ack);
+        /* Recheck after opening: the host may have replaced or revoked its offer. */
+        MorphClipOfferCheck check = { device, serial, MC_OK };
+        MorphClipResult result = mc_write(owner, seen, r, mc_guest_current, &check);
+        if (result == MC_BUSY) { return check.probe != MC_BUSY; }
+        MorphClipReport ack = mc_report(MC_ACK, serial);
+        bool acked = send_report(device, &ack);
+        if (acked && (result == MC_OK || GetClipboardSequenceNumber() == *seen)) { return true; }
+
+        /* If a local copy won, send it promptly rather than waiting a full poll.
+         * A rejected ACK can also mean the revision moved before it arrived. */
+        MorphClipReport next = mc_report(MC_OFF, 0);
+        bool moved = HidD_GetFeature(device, &next, sizeof(next)) && mc_valid(&next) &&
+                     (next.kind != MC_TEXT || next.serial != serial);
+        bool send_local = moved && result == MC_IGNORE && next.kind == MC_ON &&
+                          mc_in_session(&next, serial);
+        serial = next.serial;
+        SecureZeroMemory(&next, sizeof(next));
+        if (!send_local) { return acked || moved; }
     }
-    MorphClipReport reply = mc_report(MC_TEXT, r->serial);
+    MorphClipReport reply = mc_report(MC_TEXT, serial);
     DWORD version = *seen;
     MorphClipResult local = mc_read(owner, &version, &reply, NULL, NULL);
     bool ok = true;

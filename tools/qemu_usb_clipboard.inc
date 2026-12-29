@@ -40,6 +40,15 @@ static MorphView *mc_view(void)
     return obj ? RAMFB(obj)->view : NULL;
 }
 
+typedef struct MorphClipDevice {
+    USBDevice parent;
+    bool direct;
+} MorphClipDevice;
+
+static const Property mc_properties[] = {
+    DEFINE_PROP_BOOL("x-morph-direct-clipboard", MorphClipDevice, direct, false),
+};
+
 static void mc_realize(USBDevice *dev, Error **errp)
 {
     MorphView *v = mc_view();
@@ -51,6 +60,8 @@ static void mc_realize(USBDevice *dev, Error **errp)
     usb_desc_init(dev);
     AcquireSRWLockExclusive(&v->clip.lock);
     v->clip.attached = true;
+    /* Only the freshly approved host device carries this one-use grant. */
+    v->clip_grant = ((MorphClipDevice *)dev)->direct && !v->clip.prompt_used;
     mc_reset_locked(&v->clip, false);
     ReleaseSRWLockExclusive(&v->clip.lock);
     SetEvent(v->changed);
@@ -62,6 +73,7 @@ static void mc_unrealize(USBDevice *dev)
     if (v) {
         AcquireSRWLockExclusive(&v->clip.lock);
         v->clip.attached = false;
+        v->clip_grant = false;
         mc_reset_locked(&v->clip, false);
         ReleaseSRWLockExclusive(&v->clip.lock);
         SetEvent(v->changed);
@@ -72,7 +84,15 @@ static void mc_unrealize(USBDevice *dev)
 static void mc_device_reset(USBDevice *dev)
 {
     MorphView *v = mc_view();
-    if (v) { morph_clip_stop(v); }
+    if (v) {
+        /* USB enumeration resets the device before the user can connect.
+         * Revoke every handshake/session; never reissue a used Start grant. */
+        AcquireSRWLockExclusive(&v->clip.lock);
+        if (v->clip.prompt_used) { v->clip_grant = false; }
+        mc_reset_locked(&v->clip, false);
+        ReleaseSRWLockExclusive(&v->clip.lock);
+        SetEvent(v->changed);
+    }
     SecureZeroMemory(dev->data_buf, sizeof(dev->data_buf));
 }
 
@@ -115,6 +135,9 @@ static void mc_control(USBDevice *dev, USBPacket *p, int request,
             if (ok && !get && r.kind == MC_REQUEST) {
                 /* Never block QEMU on a dialog or send guest-controlled text. */
                 ok = v->render_hwnd && PostMessageW(v->render_hwnd, MORPH_CLIP_REQUEST, r.serial, 0);
+            } else if (ok && !get && !g_atomic_int_exchange(&v->clip_changed, 1)) {
+                /* Wake immediately for a guest copy or ACK; never queue clipboard contents. */
+                SetEvent(v->changed);
             }
         }
         if (get) {
@@ -139,6 +162,7 @@ static void mc_class_init(ObjectClass *klass, const void *opaque)
 {
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
     DeviceClass *dc = DEVICE_CLASS(klass);
+    device_class_set_props(dc, mc_properties);
     uc->realize = mc_realize;
     uc->unrealize = mc_unrealize;
     uc->handle_reset = mc_device_reset;
@@ -151,5 +175,5 @@ static void mc_class_init(ObjectClass *klass, const void *opaque)
 }
 static const TypeInfo mc_type = {
     .name = "morph-usb-clipboard", .parent = TYPE_USB_DEVICE,
-    .class_init = mc_class_init, .instance_size = sizeof(USBDevice), .secure = true,
+    .class_init = mc_class_init, .instance_size = sizeof(MorphClipDevice), .secure = true,
 };

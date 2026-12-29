@@ -286,7 +286,8 @@ static HRESULT fixture_cloak(HWND hwnd,DWORD name,void *out,DWORD bytes)
 #define DwmGetWindowAttribute fixture_cloak
 #define IsWindowVisible(hwnd) ((void)(hwnd),TRUE)
 #define MonitorFromRect(rect,flags) ((void)(rect),(void)(flags),(HMONITOR)(UINT_PTR)1)
-#define GetKeyState(key) ((void)(key),(SHORT)0)
+static gint fixture_ctrl;
+#define GetKeyState(key) ((SHORT)((key) == VK_CONTROL && g_atomic_int_get(&fixture_ctrl) ? 0x8000 : 0))
 #define BeginPaint fixture_begin
 #define EndPaint fixture_end
 
@@ -432,6 +433,65 @@ static void test_clip_request(MorphView *view)
     assert(!mc_transfer(&view->clip, &r, false, GetTickCount64()));
 }
 
+static void test_direct_clip(MorphView *view)
+{
+    MorphClipChannel *clip = &view->clip;
+    MorphInput *input = &view->input;
+    unsigned prompts = confirmations, reads = clipboard_reads;
+    AcquireSRWLockExclusive(&clip->lock);
+    clip->prompt_used = false; /* new synthetic device with explicit Start consent */
+    view->clip_grant = true;
+    mc_reset_locked(clip, false);
+    ReleaseSRWLockExclusive(&clip->lock);
+    MorphClipReport r;
+    assert(mc_transfer(clip, &r, true, GetTickCount64()) && r.kind == MC_OFF);
+    send_test(MORPH_CLIP_REQUEST, r.serial, 0); /* not a real HID request */
+    assert(mc_state(clip) == MC_DISABLED && view->clip_grant);
+    r = mc_report(MC_REQUEST, r.serial);
+    assert(mc_transfer(clip, &r, false, GetTickCount64()));
+    send_test(MORPH_CLIP_REQUEST, r.serial + 1, 0);
+    assert(view->clip_grant && mc_state(clip) == MC_DISABLED);
+    send_test(MORPH_CLIP_REQUEST, r.serial, 0);
+    assert(!view->clip_grant && mc_state(clip) == MC_WAITING && confirmations == prompts);
+    assert(mc_transfer(clip, &r, true, GetTickCount64()) && r.kind == MC_HELLO);
+    assert(mc_transfer(clip, &r, false, GetTickCount64()));
+    send_test(WM_TIMER, MORPH_CLIP_TIMER, 0); /* capture baseline only */
+    assert(mc_state(clip) == MC_SHARING && clipboard_reads == reads);
+    for (int cancel = 0; cancel < 3; ++cancel) {
+        AcquireSRWLockExclusive(&clip->lock);
+        clip->offer = mc_report(MC_TEXT, clip->offer.serial + 1);
+        clip->offer.units = 1; clip->offer.text[0] = 'a';
+        clip->offer_since = GetTickCount64();
+        ReleaseSRWLockExclusive(&clip->lock);
+        unsigned before = key_events;
+        g_atomic_int_set(&fixture_ctrl, 1);
+        send_test(WM_KEYDOWN, VK_CONTROL, 0x1d << 16);
+        send_test(WM_KEYDOWN, 'V', 0x2f << 16);
+        send_test(WM_KEYUP, 'V', 0x2f << 16);
+        g_atomic_int_set(&fixture_ctrl, 0);
+        send_test(WM_KEYUP, VK_CONTROL, 0x1d << 16);
+        assert(input->clip_deadline && input->count == 4);
+        bh->cb(bh->opaque);
+        assert(key_events == before && retry->armed);
+        if (cancel == 1) { send_test(WM_KILLFOCUS, 0, 0); }
+        if (cancel == 2) {
+            AcquireSRWLockExclusive(&input->lock);
+            input->clip_deadline = 1;
+            ReleaseSRWLockExclusive(&input->lock);
+        }
+        assert(mc_transfer(clip, &r, true, GetTickCount64()) && r.kind == MC_TEXT);
+        r = mc_report(MC_ACK, r.serial);
+        assert(mc_transfer(clip, &r, false, GetTickCount64()));
+        send_test(WM_TIMER, MORPH_CLIP_TIMER, 0);
+        drain();
+        assert(!input->count && !input->clip_deadline && !input->kbd->held[0x1d] && !input->kbd->held[0x2f]);
+        assert(key_events == before + (cancel ? 0 : 4));
+    }
+    send_test(WM_SYSCOMMAND, MORPH_SC_SHARE, 0);
+    assert(mc_state(clip) == MC_DISABLED && !view->clip_grant && prompts == confirmations);
+    assert(clipboard_reads == reads);
+}
+
 static void test_input(MorphView *view)
 {
     MorphInput *input = &view->input;
@@ -552,6 +612,10 @@ static void test_input(MorphView *view)
     }
     drain();
     assert(!input->kbd->held[0x1e]);
+    AcquireSRWLockExclusive(&view->clip.lock);
+    view->clip.attached = true;
+    ReleaseSRWLockExclusive(&view->clip.lock);
+    test_direct_clip(view);
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     drain();
     assert(input->kbd->held[0x1e]);

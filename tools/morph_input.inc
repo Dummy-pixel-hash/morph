@@ -23,6 +23,10 @@ typedef struct MorphInput {
     uint64_t paste_epoch; /* invalidates an outstanding confirmation on hard reset */
     HWND paste_owner;
     int64_t paste_next, paste_deadline;
+    ULONGLONG clip_deadline; /* Hold the real Ctrl+V and following releases, never inject text. */
+    DWORD clip_sequence;
+    uint32_t clip_session;
+    unsigned ctrl_mask;
     QEMUBH *wake; /* Protected by lock, including scheduling and detach. */
     gint enabled;
     gint ready;
@@ -57,6 +61,8 @@ static void morph_drop_paste_locked(MorphInput *input)
 static void morph_input_reset_locked(MorphInput *input, bool hard)
 {
     morph_drop_paste_locked(input);
+    input->clip_deadline = 0;
+    input->ctrl_mask = 0;
     input->count = 0;
     input->reset = true;
     input->paste_epoch += hard;
@@ -91,7 +97,7 @@ static bool morph_enqueue_paste(MorphInput *input, HWND hwnd, uint64_t epoch,
      * It is safe to replace a pending move but never discard a release. */
     bool idle = !input->count || (input->count == 1 && input->events[0].kind == MORPH_MOVE);
     bool ok = count && count <= MORPH_PASTE_LIMIT && idle &&
-              count <= G_N_ELEMENTS(input->events) && input->wake &&
+              count <= G_N_ELEMENTS(input->events) && input->wake && !input->clip_deadline &&
               morph_paste_allowed(input, hwnd) && input->paste_epoch == epoch &&
               morph_input_generation(input) == generation;
     if (ok) {
@@ -137,14 +143,18 @@ static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
         if (input->count < G_N_ELEMENTS(input->events)) {
             event.enqueued = morph_tick(input->stats);
             input->events[input->count++] = event;
+            if (event.kind == MORPH_KEY && (event.code == 0x1d || event.code == 0x9d)) {
+                unsigned bit = event.code == 0x1d ? 1 : 2;
+                if (event.down) { input->ctrl_mask |= bit; }
+                else { input->ctrl_mask &= ~bit; }
+            }
             accepted = true;
         } else if (event.kind == MORPH_MOVE) {
             /* Dropping motion must not reset queued transitions or capture. */
             accepted = true;
         } else {
             /* Never lose a key/button release behind a full queue. */
-            input->count = 0;
-            input->reset = true;
+            morph_input_reset_locked(input, false);
         }
         morph_input_kick_locked(input);
     }
@@ -241,10 +251,19 @@ static unsigned morph_input_pump(MorphInput *input, QemuConsole *con, bool usabl
     ready = ready && generation && morph_input_generation(input) == generation;
     if (!ready) {
         morph_drop_paste_locked(input);
+        input->clip_deadline = 0;
+        input->ctrl_mask = 0;
         input->count = 0;
         input->reset |= g_atomic_int_get(&input->ready) != 0;
     }
     g_atomic_int_set(&input->ready, ready);
+    if (input->clip_deadline) {
+        if (GetTickCount64() < input->clip_deadline) {
+            ReleaseSRWLockExclusive(&input->lock);
+            return 20; /* The UI releases the queue after clipboard synchronization. */
+        }
+        morph_input_reset_locked(input, false); /* timeout: never paste stale text */
+    }
     reset = input->reset;
     /* Paused QEMU drops releases. Replay the reset only after resume. */
     input->reset = reset && !running;
