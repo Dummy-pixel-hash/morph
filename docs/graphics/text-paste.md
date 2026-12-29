@@ -2,10 +2,17 @@
 
 ## Automatic text sharing (experimental)
 
-1. Inside Windows, open **This PC → MORPH TOOLS → SHARE**. Approve the guest and host prompts only if you trust both systems.
-2. When the title says **Text sharing ON**, use **Ctrl+C / Ctrl+V** in either direction. Close the helper to stop.
+Sharing starts off. If your VM has the optional tools drive, you don't need to install anything.
 
-**No host prompt?** Older builds call the file **MORPHCLP**. Right-click the viewer title bar → **Share text both ways…**. The automatic prompt appears at most once per viewer, never on USB discovery alone. If sharing stops, reopen the helper and use the menu to reconnect.
+1. In Windows, open **This PC → MORPH TOOLS → SHARE.EXE** (shown as **SHARE** if extensions are hidden). Older builds call the helper **MORPHCLP**.
+2. Only if you trust both systems, choose **Allow sharing** in Windows and approve the separate prompt on the host PC within one minute.
+3. When the viewer title says **Text sharing ON**, copy new text with **Ctrl+C** and paste with **Ctrl+V** in either direction. Leave the helper open. To stop, choose **Stop sharing**, press **Esc** in the helper, or close it.
+
+**No host prompt?** Right-click the MORPH viewer's title bar on the host PC and choose **Share text both ways…**. If the title bar is hidden, press **Ctrl+Alt+Enter** in the viewer first. The automatic prompt appears at most once per viewer, never on USB discovery alone. Older viewers may require the menu every time.
+
+**Device not found?** The updated helper checks for up to 15 seconds. Choose **Try again** if Windows is still detecting the device. If the drive or device stays missing, check the [host startup options](#optional-delivery-without-network-access).
+
+**Declined, timed out or disconnected?** Choose **Try again** in the updated helper (or reopen an older helper), allow sharing again in Windows, then use the host menu if there's no prompt. Close any other running helper first. If the viewer already says **Waiting for guest clipboard**, don't toggle the menu item off; allow sharing in the guest. The helper doesn't reconnect automatically.
 
 The host reads and writes clipboard text only while the viewer is focused. A busy clipboard is retried; a newer pending guest copy replaces the older one, and a new local copy isn't overwritten by an older import waiting to be applied. A VM pause/reset, minimization, disarm or loss of guest heartbeat ends sharing and discards queued text. No automatic paste, Enter, or commands are sent.
 
