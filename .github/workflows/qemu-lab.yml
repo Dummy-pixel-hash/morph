@@ -95,7 +95,7 @@ jobs:
                 python tools/patch_ramfb_view.py qemu "${shaders[@]}"
                 python -B tools/check_display.py --native-only
                 clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c \
-                  -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE
+                  -lhid -lcfgmgr32 -luser32 -ladvapi32 -o MORPHCLP.EXE
               fi
               if [[ "$VARIANT" != sp804-dual-gate ]]; then
                 python tools/patch_qemu_tpm.py qemu
@@ -182,7 +182,7 @@ jobs:
           printf '%s\n' 'Experimental diagnostic binary; not a production release.' > output/NOTICE.txt
           if [[ -f MORPHCLP.EXE ]]; then
             mkdir guest-tools
-            cp MORPHCLP.EXE tools/morph_clip_guest.c tools/morph_clipboard.h tools/morph_clip_exchange.inc guest-tools/
+            cp MORPHCLP.EXE tools/morph_clip_guest.c tools/morph_clipboard.h tools/morph_clip_exchange.inc tools/morph_clip_startup.inc guest-tools/
             (cd guest-tools && sha256sum MORPHCLP.EXE > SHA256SUMS)
           fi
           tar --exclude=.git --exclude=build -czf qemu-corresponding-source.tar.gz -C qemu .
