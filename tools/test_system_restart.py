@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import queue
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -69,6 +70,118 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(record['events'], [{'event': 'STOP', 'data': {}}] * 31 + [self.reset])
         self.assertEqual(record['shutdown_count'], 2)
         self.assertFalse(lab.guest_restart(record))
+
+    def test_shutdown_requires_clean_stream_even_beyond_recent_history(self):
+        directory = self.args.capture_dir
+        directory.mkdir()
+        log = directory/'launcher-stderr.log'
+        gate = b'MORPH: dual clock bounds accepted attempt=1\nMORPH: dual clock preflight complete\n'
+        args = SimpleNamespace(capture_dir=directory, vm=directory, iso=None, native_view=True,
+                               maximum_seconds=120, optical_ref=None)
+        replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2, {'running': True}]
+        start = [json.dumps({'QMP': {}})] + [json.dumps({'id': i, 'return': v})
+                                               for i, v in enumerate(replies, 1)]
+        shutdown = dict(event='SHUTDOWN', data=dict(guest=True, reason='guest-shutdown'))
+        noise = [json.dumps(dict(event='DEVICE_DELETED'))] * 40
+        for conflict in (None, 'SHUTDOWN', 'RESET', 'WATCHDOG', 'POWERDOWN', 'STOP', 'SUSPEND_DISK',
+                         'GUEST_PANICKED', 'malformed', 'duplicate-key', 'close', 'storage', 'tpm', 'graphics'):
+            with self.subTest(conflict=conflict), contextlib.ExitStack() as stack:
+                log.write_bytes(gate + lab.system_graphics.WINDOW + b'\n' + lab.system_graphics.FIRST_PRESENT + b'\n')
+                args.native_d3d11 = True
+                proc = MagicMock()
+                proc.poll.side_effect = [None, 0, 0]
+                proc.wait.return_value = 0
+                prefix = []
+                if conflict == 'malformed':
+                    prefix = ['{"event":"SHUTDOWN"']
+                elif conflict == 'duplicate-key':
+                    prefix = ['{"event":"SHUTDOWN","event":"DEVICE_DELETED"}']
+                elif conflict in ('close', 'storage', 'tpm', 'graphics'):
+                    marker = {'close': b'MORPH: native ramfb close requested', 'storage': lab.GUARD_FAILURE,
+                              'tpm': lab.TPM_FAILURE, 'graphics': lab.system_graphics.FAILURE}[conflict]
+                    def late_failure(timeout):
+                        with log.open('ab') as stream:
+                            stream.write(marker + b'\n')
+                        return 0
+                    proc.wait.side_effect = late_failure
+                elif conflict:
+                    prefix = [json.dumps(dict(event=conflict))]
+                proc.stdout = start + prefix + noise + [json.dumps(shutdown)]
+                stack.enter_context(patch.object(lab, 'check_inventory'))
+                stack.enter_context(patch.object(lab, 'validate_blocks', return_value=1))
+                stack.enter_context(patch.object(lab, 'available_mib', return_value=4096))
+                stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
+                stack.enter_context(patch.object(lab.time, 'sleep'))
+                record = self.record | lab.run_qmp(args, proc, 1)
+                self.assertEqual(len(record['events']), 32)
+                self.assertEqual(record['shutdown_count'], 2 if conflict == 'SHUTDOWN' else 1)
+                self.assertEqual(lab.guest_shutdown(record), conflict is None)
+                self.assertFalse(lab.guest_restart(record))
+                self.assertNotIn('quit', [json.loads(c.args[0])['execute'] for c in proc.stdin.write.call_args_list])
+
+    def test_network_pause_and_recovered_ram_pause_before_shutdown(self):
+        directory = self.args.capture_dir
+        directory.mkdir()
+        (directory/'launcher-stderr.log').write_bytes(
+            b'MORPH: dual clock bounds accepted attempt=1\nMORPH: dual clock preflight complete\n'
+            b'MORPH: native ramfb window created\n')
+        args = SimpleNamespace(capture_dir=directory, vm=directory, iso=None, native_view=True,
+                               maximum_seconds=120, optical_ref=None, network='nat', adapter='ncm',
+                               network_identity='a' * 64)
+        running, paused = {'running': True}, {'running': False, 'status': 'paused'}
+        def attach(execute, *args):
+            execute('stop')
+            execute('cont')
+        for recover, events, clean in [
+                (False, ['STOP', 'RESUME'], True),
+                (True, ['STOP', 'RESUME'] * 2, True),
+                (False, ['STOP', 'RESUME'] * 2, False),
+                (False, ['RESUME', 'STOP'], False),
+                (False, ['STOP'], False),
+                (False, [], False),
+                (True, ['STOP', 'STOP', 'RESUME', 'RESUME'], False),
+                (False, ['early', 'STOP', 'RESUME'], False)]:
+            with self.subTest(events=events, recover=recover), contextlib.ExitStack() as stack:
+                proc = MagicMock()
+                proc.poll.side_effect = [None] * (2 if recover else 1) + [0, 0]
+                proc.wait.return_value = 0
+                replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2]
+                if recover:
+                    replies.extend([running, {}, paused, paused, {}])
+                replies.extend([{}, {}, running])
+                requests = queue.SimpleQueue()
+                proc.stdin.write.side_effect = lambda line: requests.put(json.loads(line))
+                def stream():
+                    yield json.dumps({'QMP': {}})
+                    transitions = iter(events)
+                    if events[:1] == ['early']:
+                        next(transitions)
+                        for event in transitions:  # unsolicited pair before controller stop
+                            yield json.dumps({'event': event})
+                    for value in replies:
+                        request = requests.get(timeout=2)
+                        if request['execute'] in ('stop', 'cont'):
+                            event = next(transitions, None)
+                            if event:
+                                yield json.dumps({'event': event})
+                        yield json.dumps({'id': request['id'], 'return': value})
+                    for event in transitions:
+                        yield json.dumps({'event': event})
+                    for _ in range(40):  # evict the pause evidence
+                        yield json.dumps({'event': 'DEVICE_DELETED'})
+                    yield json.dumps({'event': 'SHUTDOWN', 'data': {'guest': True, 'reason': 'guest-shutdown'}})
+                proc.stdout = stream()
+                stack.enter_context(patch.object(lab, 'check_inventory'))
+                stack.enter_context(patch.object(lab, 'validate_blocks', return_value=1))
+                stack.enter_context(patch.object(lab, 'available_mib', side_effect=(
+                    [4096, 1200, 4096] if recover else [4096, 4096])))
+                stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
+                stack.enter_context(patch.object(lab.time, 'sleep'))
+                stack.enter_context(patch.object(lab.system_network, 'attach', side_effect=attach))
+                record = self.record | lab.run_qmp(args, proc, 1)
+                self.assertEqual(record['verified_pause_pairs'], 2 if recover else 1)
+                self.assertEqual(lab.guest_shutdown(record), clean)
+                self.assertFalse(lab.guest_restart(record))
 
     def test_final_tpm_failure_disqualifies_otherwise_clean_reset(self):
         directory = self.args.capture_dir
@@ -204,6 +317,20 @@ class RestartTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'clock gate failed'):
             lab.run(self.args)
         self.assertEqual(boot.call_count, 2)
+
+    @patch.object(lab, 'boot_once')
+    def test_guest_shutdown_ends_first_or_following_partition(self, boot):
+        shutdown = self.record | dict(guest_restart=False, guest_shutdown=True, native_view=False,
+                                      shutdown_stream_clean=True, events=[dict(event='SHUTDOWN',
+                                      data=dict(guest=True, reason='guest-shutdown'))])
+        self.assertTrue(lab.guest_shutdown(shutdown))
+        with self.assertRaises(RuntimeError):
+            lab.check_disk_restart(shutdown | dict(guest_restart=True), 'b' * 64, 'a' * 64, 2**34)
+        for results in ([shutdown], [self.record, shutdown]):
+            boot.reset_mock()
+            boot.side_effect = results
+            self.assertIs(lab.run(self.args), shutdown)
+            self.assertEqual(boot.call_count, len(results))
 
     @patch.object(lab, 'boot_once')
     def test_no_implicit_restart_or_iso_replay(self, boot):

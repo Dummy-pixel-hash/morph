@@ -42,6 +42,12 @@ For an authorized disk-only run with the original QEMU package, `--interactive` 
 
 Close unused host apps if memory is low: pausing does not reclaim the guest's entire working set. The original session deadline, three consecutive readings below 1024 MiB, Rust watchdog and disk reserve remain in force. A resource stop is not a guest restart and is never automatically retried.
 
+## Ending a disk-only session
+
+In Windows, choose **Start > Power > Shut down**. A verified shutdown ends the session successfully with `guest_shutdown: true` and `guest_restart: false` in `result.json`. This applies even with `--max-restarts` enabled: no new partition is started. Setup still requires `guest-reset`; a normal shutdown cannot authorize a Setup handoff or a cold restart.
+
+The controller requires a natural launcher exit with integer code `0`, exactly one `SHUTDOWN` in the complete QMP stream, `guest: true` and the pinned QEMU reason `guest-shutdown`. The controller pauses and resumes Windows to attach networking or recover from resource pressure. A completed pause is allowed only when each `STOP`/`RESUME` follows the corresponding controller request and the full stream's pair count matches the number of completed pauses. Unmatched events, extra pauses, QMP powerdown, reset, watchdog, suspend or panic disqualify the result. For example, QEMU can report `guest-shutdown` after `SUSPEND_DISK` (hibernate/S4); that pair is not a verified shutdown. A controller-initiated termination is not a guest shutdown. Clock, storage guard, native presentation and TPM checks still apply.
+
 ## Following Windows restarts (D1)
 
 Disk-only runs can opt in with `--max-restarts 1`, `2` or `3` on `tools/system_boot_lab.py`. Zero (the default) retains the single-boot behavior. This option never repeats the ISO installation or authorizes a previously interrupted disk. Two restarts means at most three admitted guest boots, all sharing one monotonic `--maximum-seconds` budget, including admission and restart overhead. A new boot needs at least 60 seconds remaining. Between verified guest resets and the next viewer launch, the controller can wait up to 30 seconds for host RAM to recover before starting another worker. This consumes the original session budget; it never renews it. The launcher keeps `-no-reboot`: this is a sequence of cold boots, not a WHPX partition reset.

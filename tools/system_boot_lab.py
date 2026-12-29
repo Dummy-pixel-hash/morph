@@ -45,6 +45,8 @@ RAM_RESUME_MIB = 1536
 RESTART_WAIT_SECONDS = 30
 CLOCK_RETRIES = 2  # additional pre-guest partitions per verified restart
 KEYS = {'ret', 'spc', 'tab', 'esc', 'up', 'down', 'left', 'right'}
+SHUTDOWN_CONFLICTS = ('POWERDOWN', 'RESET', 'WATCHDOG',
+                      'SUSPEND', 'SUSPEND_DISK', 'WAKEUP', 'GUEST_PANICKED', 'GUEST_CRASHLOADED')
 
 
 def require(ok, message):
@@ -132,19 +134,43 @@ def disk_allocation(a):
     return int(match[2])
 
 
-def guest_restart(record):
-    """With -no-reboot, only a guest-reset SHUTDOWN is a restart request."""
+def _guest_exit(record, reason, *, legacy_count=False):
     events = record.get('events', [])
     if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
         return False
     shutdowns = [e.get('data') for e in events if e.get('event') == 'SHUTDOWN']
-    # Older reviewed Setup records predate the stream-wide count. In new
-    # captures a duplicate SHUTDOWN cannot hide outside the recent-event ring.
-    count = record.get('shutdown_count', len(shutdowns))
+    count = record.get('shutdown_count', len(shutdowns) if legacy_count else None)
     return (type(count) is int and count == 1
             and record.get('reason') == 'guest-exited' and type(record.get('exit')) is int
             and record['exit'] == 0 and len(shutdowns) == 1 and isinstance(shutdowns[0], dict)
-            and shutdowns[0].get('guest') is True and shutdowns[0].get('reason') == 'guest-reset')
+            and shutdowns[0].get('guest') is True and shutdowns[0].get('reason') == reason)
+
+def guest_restart(record):
+    """With -no-reboot, only a guest-reset SHUTDOWN is a restart request."""
+    # Older reviewed Setup records predate the stream-wide count.
+    return _guest_exit(record, 'guest-reset', legacy_count=True)
+
+def guest_shutdown(record):
+    """Accept a normal guest power-off only as the end of a disk-only run."""
+    # QEMU's pinned ShutdownCause distinguishes guest-shutdown from guest-reset.
+    native_view = record.get('native_view')
+    if not _guest_exit(record, 'guest-shutdown'):
+        return False
+    # The bounded history may start inside a verified pause. The reader checks
+    # the full sequence; a visible STOP must still have a matching RESUME.
+    pairs = record.get('verified_pause_pairs', 0)
+    if type(pairs) is not int or pairs < 0:
+        return False
+    pauses = [e['event'] for e in record['events'] if e.get('event') in ('STOP', 'RESUME', 'SHUTDOWN')]
+    if pauses.pop() != 'SHUTDOWN' or len(pauses) > 2 * pairs:
+        return False
+    if any(event != ('RESUME', 'STOP')[i % 2] for i, event in enumerate(reversed(pauses))):
+        return False
+    return (record.get('iso_attached') is False and record.get('shutdown_stream_clean') is True
+            and not any(e.get('event') in SHUTDOWN_CONFLICTS for e in record['events'])
+            and record.get('gate_verified') is True and record.get('storage_guard_verified') is True
+            and (native_view is False or (native_view is True and record.get('display_ready_observed') is True))
+            and restored_tpm(record))
 
 
 def restored_tpm(record):
@@ -372,26 +398,53 @@ def run_qmp(a, process, expected_start, performance=None):
     messages = queue.Queue()
     recent_events = deque(maxlen=32)
     shutdown_count = 0
+    shutdown_stream_clean = True
+    # Only allow STOP/RESUME after the corresponding controller command.
+    # Network hotplug and resource recovery both perform a temporary pause.
+    expected_transitions = queue.SimpleQueue()
+    observed_transitions = verified_pairs = 0
+    stream_drained = False
     serial = 0
 
     def remember(message):
-        nonlocal shutdown_count
-        if message['event'] == 'SHUTDOWN':
+        nonlocal shutdown_count, shutdown_stream_clean, observed_transitions
+        event = message['event']
+        if event == 'SHUTDOWN':
             shutdown_count += 1
-        recent_events.append({'event': message['event'], 'data': message.get('data', {})})
+        elif event in ('STOP', 'RESUME'):
+            try:
+                expected = expected_transitions.get_nowait()
+            except queue.Empty:
+                expected = None
+            if shutdown_count or event != expected:
+                shutdown_stream_clean = False
+            observed_transitions += 1
+        if not isinstance(event, str) or event in SHUTDOWN_CONFLICTS:
+            shutdown_stream_clean = False
+        recent_events.append({'event': event, 'data': message.get('data', {})})
+
+    def qmp_object(pairs):
+        nonlocal shutdown_stream_clean
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            shutdown_stream_clean = False
+        return obj
 
     empty_stream = False
 
     def read():
-        nonlocal empty_stream
+        nonlocal empty_stream, shutdown_stream_clean, stream_drained
         received = False
         try:
             for line in process.stdout:
                 received = True
                 try:
-                    message = json.loads(line)
+                    message = json.loads(line, object_pairs_hook=qmp_object)
                 except ValueError:
+                    shutdown_stream_clean = False
                     continue
+                if not isinstance(message, dict):
+                    shutdown_stream_clean = False
                 # Fold asynchronous events into the bounded history immediately,
                 # even while the controller sleeps or prepares a frame. Only this
                 # reader writes the history; the controller reads it after join.
@@ -400,6 +453,7 @@ def run_qmp(a, process, expected_start, performance=None):
                 else:
                     messages.put(message)
             empty_stream = not received
+            stream_drained = True
         finally:
             messages.put(None)
 
@@ -417,7 +471,11 @@ def run_qmp(a, process, expected_start, performance=None):
         return message
 
     def execute(name, arguments=None, *, timeout=12):
-        nonlocal serial
+        nonlocal serial, shutdown_stream_clean
+        if name in ('stop', 'cont'):
+            expected_transitions.put('STOP' if name == 'stop' else 'RESUME')
+        elif name == 'quit':
+            shutdown_stream_clean = False
         serial += 1
         request = {'execute': name, 'id': serial}
         if arguments is not None:
@@ -557,6 +615,7 @@ def run_qmp(a, process, expected_start, performance=None):
                     time.sleep(1)
                     continue
                 execute('cont')
+                verified_pairs += 1
                 ram_paused = storage_paused = False
                 # Never replay a click that arrived as the session paused.
                 if interactive:
@@ -582,6 +641,7 @@ def run_qmp(a, process, expected_start, performance=None):
                 try:
                     if not network_attached:
                         system_network.attach(execute, network, a.network_identity, deadline, adapter)
+                        verified_pairs += 1
                         network_attached = True
                         print(f'Network attached: {network} ({adapter}, guest driver unverified)', flush=True)
                     else:
@@ -748,6 +808,7 @@ def run_qmp(a, process, expected_start, performance=None):
                     break
                 time.sleep(.05)
     if process.poll() is None:
+        shutdown_stream_clean = False
         # Pause before disconnecting on a bounded stop; no host process is
         # terminated unless the enclosing launcher cannot close its own job.
         try:
@@ -775,8 +836,14 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'memory-pause-timeout'
     elif storage_paused and reason == 'deadline':
         reason = 'storage-pause-timeout'
+    if reason == 'guest-exited' and native_view and display_ready:
+        # The launcher may have exited before the live poll saw a display failure or close.
+        display_ready = system_graphics.display_status(final_stderr.splitlines(), 0, d3d) == 'ready'
     record = {'reason':reason,'exit':exit_code,'gate_attempt':gate, 'native_view':native_view,
             'native_input_armed':armed, 'shutdown_count':shutdown_count,
+            'verified_pause_pairs':verified_pairs,
+            'shutdown_stream_clean':(stream_drained and shutdown_stream_clean and expected_transitions.empty()
+                                     and observed_transitions == 2 * verified_pairs),
             'clipboard_device_attached':clipboard_attached, 'clipboard_tools_attached':tools_attached,
             'presentation':'d3d11' if d3d else 'gdi' if native_view else 'screenshot',
             'display_ready_observed':display_ready, 'graphics_stats_requested':stats,
@@ -905,6 +972,7 @@ def boot_once(a, previous=None):
                                    == record['gate_attempt'])
     except RuntimeError:
         record['gate_verified'] = False
+    record['guest_shutdown'] = guest_shutdown(record)
     if record['graphics_stats_requested']:
         record['graphics_report'] = system_graphics.save_report(
             a.capture_dir, (a.capture_dir/'launcher-stderr.log').read_bytes())
@@ -928,8 +996,8 @@ def boot_once(a, previous=None):
             raise RuntimeError('Network setup failed; VM stopped without fallback')
         if record['reason'] == 'resource-guard':
             raise RuntimeError('Resource guard stopped VM: ' + record['stop_detail'])
-        require(record['guest_restart'] or record['reason'] == 'operator-stop',
-                'Disk boot ended without a guest restart or reviewed stop')
+        require(record['guest_restart'] or record['guest_shutdown'] or record['reason'] == 'operator-stop',
+                'Disk boot ended without a verified guest restart, shutdown or reviewed stop')
     return record
 
 
@@ -1008,7 +1076,7 @@ def run(a):
             attempt.maximum_seconds = remaining
             print(f'Checking cold restart {index}/{limit}', flush=True)
         previous = follow_reset(attempt, previous) if index else boot_once(attempt, None)
-        if not guest_restart(previous):
+        if not guest_restart(previous):  # A clean shutdown is terminal, not a reset.
             break
         if index == limit:
             print('Restart limit reached.', flush=True)
@@ -1053,4 +1121,5 @@ if __name__ == '__main__':
         print('Session failed', flush=True)
         raise
     if a.max_restarts:
-        print('Session ended: ' + result['reason'], flush=True)
+        end_reason = 'guest-shutdown' if result.get('guest_shutdown') else result['reason']
+        print('Session ended: ' + end_reason, flush=True)

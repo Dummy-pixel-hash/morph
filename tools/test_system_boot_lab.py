@@ -294,6 +294,38 @@ class HandoffTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 lab.check_handoff(self.record | change, self.identity)
 
+    def test_clean_shutdown_is_disk_only_and_never_restart_evidence(self):
+        shutdown = dict(event='SHUTDOWN', data=dict(guest=True, reason='guest-shutdown'))
+        record = self.record | dict(iso_attached=False, native_view=False, events=[shutdown],
+                                    shutdown_count=1, shutdown_stream_clean=True,
+                                    storage_guard_verified=True)
+        self.assertTrue(lab.guest_shutdown(record))
+        self.assertFalse(lab.guest_restart(record))
+        self.assertFalse(lab.guest_shutdown(record | dict(events=[self.restart])))
+        with self.assertRaisesRegex(RuntimeError, 'Missing clean Setup restart evidence'):
+            lab.check_handoff(record | dict(iso_attached=True), self.identity)
+        for change in (dict(iso_attached=True), dict(iso_attached=0), dict(exit=False), dict(exit=0.0),
+                       dict(exit=1), dict(reason='operator-stop'), dict(reason='deadline'),
+                       dict(reason='resource-guard'), dict(reason='display-failed'),
+                       dict(reason='tpm-transport-failed'), dict(shutdown_count=True),
+                       dict(shutdown_count=2), dict(shutdown_stream_clean=False),
+                       dict(events=[]), dict(events=[shutdown, shutdown]),
+                       dict(events=[dict(event='SHUTDOWN')]), dict(events=[dict(event='STOP'), shutdown]),
+                       dict(gate_verified=False), dict(storage_guard_verified=False),
+                       dict(tpm_relay=None), dict(native_view=True, display_ready_observed=False)):
+            with self.subTest(change=change):
+                self.assertFalse(lab.guest_shutdown(record | change))
+        for field in ('iso_attached', 'exit', 'events', 'shutdown_count', 'shutdown_stream_clean',
+                      'gate_verified', 'storage_guard_verified', 'tpm_relay'):
+            with self.subTest(missing=field):
+                self.assertFalse(lab.guest_shutdown({k: v for k, v in record.items() if k != field}))
+        for data in (dict(reason='guest-shutdown'), dict(guest=1, reason='guest-shutdown'),
+                     dict(guest=False, reason='guest-shutdown'), dict(guest=True),
+                     *(dict(guest=True, reason=r) for r in ('host-qmp-quit', 'host-ui', 'guest-panic',
+                                                            'host-qmp-system-reset', 'GUEST-SHUTDOWN'))):
+            with self.subTest(data=data):
+                self.assertFalse(lab.guest_shutdown(record | dict(events=[shutdown | dict(data=data)])))
+
     def test_missing_or_mismatched_vm_evidence_is_rejected(self):
         for change in (dict(iso_attached=False), dict(vm_binding_sha256='d' * 64),
                        dict(initial_allocated=65536), dict(final_allocated=0), dict(final_allocated=True),
