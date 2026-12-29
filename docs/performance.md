@@ -79,7 +79,11 @@ The UI thread coalesces adjacent pointer motion in a bounded queue. QEMU drains 
 
 ## A3: separate long VP runs from slow device handling
 
-The optional `sp804-dual-profile` lab build applies the WHPX profiler on top of the same dual clock gate, TPM, sparse guard and viewer patches as `sp804-dual-view`. It does not apply the legacy MMIO batching experiment. The controller's `--profile` option alone cannot enable this instrumentation in an existing binary. Do **not** swap a bound VM's manifest or package. Live comparisons need separate qualified test fixtures and explicit authorization.
+The optional `sp804-dual-profile` lab build applies the WHPX profiler on top of `sp804-dual-view`. For a desktop comparison, the manual QEMU workflow also accepts `variants` set to `["sp804-dual-network-d3d11","sp804-dual-network-profile-d3d11"]`. The second variant adds WHPX counters to the first variant's dual clock gate, TPM, sparse guard, D3D11 viewer and USB network models. Neither uses the legacy MMIO batching experiment. A build does not enable networking or run a guest.
+
+Keep the power mode, guest workload, native display options, explicitly chosen network mode, and controller profiling flags identical across both runs. Only the instrumented engine emits `MORPH_WHPX_PROFILE` lines; `--profile` by itself cannot turn those on. Use `tools/summarize_whpx_profile.py` on the private launcher log. Compare with `performance.json`, `graphics.json` and, for profiled NAT/NCM sessions, [DNS and USB counters](network-lab.md#separate-dns-delay-from-usb-delivery). These reports cover different intervals. Do not equate a long VP run with a slow exit handler, or infer a cause from totals alone.
+
+The combined variant is a build recipe, not a hardware result. Do **not** swap a bound VM's manifest or package. Live comparisons need separate qualified test fixtures and explicit authorization.
 
 For an existing private log, `py -3.14 -B tools/summarize_whpx_profile.py <launcher-stderr.log>` reads counters only. No VM or screenshots are required. Each vCPU reports independently after at least five seconds, on an exit. Partial final windows are not emitted. A long window may represent one long VP run.
 

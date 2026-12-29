@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       variants:
-        description: 'JSON array of diagnostic variants'
+        description: 'JSON array of diagnostic variants, e.g. ["sp804-dual-network-profile-d3d11"] for the instrumented desktop'
         default: '["control","batched-mmio"]'
         required: true
         type: string
@@ -40,11 +40,11 @@ jobs:
             mingw-w64-clang-aarch64-meson
             mingw-w64-clang-aarch64-ninja
       - name: Compile the host presentation shaders with Windows SDK FXC
-        if: matrix.variant == 'sp804-dual-d3d11' || matrix.variant == 'sp804-dual-network-d3d11'
+        if: matrix.variant == 'sp804-dual-d3d11' || matrix.variant == 'sp804-dual-network-d3d11' || matrix.variant == 'sp804-dual-network-profile-d3d11'
         shell: pwsh
         run: ./tools/build_graphics_shaders.ps1 -OutputDirectory ./morph-dxbc
       - name: Install user-mode networking dependency for network variants only
-        if: matrix.variant == 'sp804-dual-network' || matrix.variant == 'sp804-dual-network-d3d11'
+        if: matrix.variant == 'sp804-dual-network' || matrix.variant == 'sp804-dual-network-d3d11' || matrix.variant == 'sp804-dual-network-profile-d3d11'
         shell: msys2 {0}
         run: pacman -S --needed --noconfirm mingw-w64-clang-aarch64-libslirp
       - name: Retrieve pinned QEMU source
@@ -68,10 +68,10 @@ jobs:
             sp804-profile) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_mmio.py qemu && python tools/patch_whpx_profile.py qemu ;;
             host-origin) python tools/patch_whpx_host_origin.py qemu ;;
             sp804-host-origin) python tools/patch_sp804_qemu.py qemu && python tools/patch_whpx_host_origin.py qemu ;;
-            sp804-dual-gate|sp804-dual-tpm|sp804-dual-view|sp804-dual-profile|sp804-dual-network|sp804-dual-d3d11|sp804-dual-network-d3d11)
+            sp804-dual-gate|sp804-dual-tpm|sp804-dual-view|sp804-dual-profile|sp804-dual-network|sp804-dual-d3d11|sp804-dual-network-d3d11|sp804-dual-network-profile-d3d11)
               python tools/patch_sp804_qemu.py qemu
               python tools/patch_whpx_dual_gate.py qemu
-              if [[ "$VARIANT" == sp804-dual-profile ]]; then
+              if [[ "$VARIANT" == sp804-dual-profile || "$VARIANT" == sp804-dual-network-profile-d3d11 ]]; then
                 python tools/patch_whpx_profile.py qemu
               fi
               if [[ "$VARIANT" == sp804-dual-network* ]]; then
@@ -116,12 +116,20 @@ jobs:
           cd build
           extra=()
           case "$VARIANT" in
-            sp804-dual-network|sp804-dual-network-d3d11) extra+=(--enable-tpm --enable-slirp --disable-slirp-smbd) ;;
+            sp804-dual-network|sp804-dual-network-d3d11|sp804-dual-network-profile-d3d11) extra+=(--enable-tpm --enable-slirp --disable-slirp-smbd) ;;
             sp804-dual-d3d11) extra+=(--enable-tpm --disable-slirp) ;;
             sp804-dual-tpm|sp804-dual-view|sp804-dual-profile) extra+=(--enable-tpm) ;;
           esac
           ../configure --target-list=aarch64-softmmu --cc=clang --enable-whpx --enable-tcg --disable-docs --disable-guest-agent --enable-tools --disable-sdl --disable-gtk --disable-werror "${extra[@]}"
           ninja -j 4 qemu-system-aarch64.exe qemu-img.exe qemu-io.exe
+          if [[ "$VARIANT" == sp804-dual-network-profile-d3d11 ]]; then
+            # Check the linked image, not just the source patch or configure flags.
+            for marker in 'MORPH_WHPX_PROFILE ' 'MORPH: D3D11 first frame submitted' \
+                          'MORPH: dual clock preflight complete' 'MORPH sparse guard stopped writes' \
+                          'morph-usb-ncm' 'MORPH: NCM profile v1' 'x-morph-stats'; do
+              grep -aFq -- "$marker" qemu-system-aarch64.exe
+            done
+          fi
           ./qemu-img.exe --version
           ./qemu-io.exe --version
           ./qemu-system-aarch64.exe -accel help | tee accelerators.txt
