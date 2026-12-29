@@ -81,6 +81,7 @@ jobs:
                 timeout 15 ./oid-test.exe
                 clang -std=c11 -Wall -Wextra -Werror tools/test_ncm.c -o ncm-test.exe
                 timeout 15 ./ncm-test.exe
+                python -B tools/test_ncm_receive.py --cc clang
                 clang -std=c11 -Wall -Wextra -Werror tools/test_win_poll.c \
                   $(pkgconf --cflags --libs glib-2.0) -lws2_32 -o poll-test.exe
                 timeout 15 ./poll-test.exe

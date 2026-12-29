@@ -21,6 +21,8 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror tools/test_ncm.c -o ncm-test
           ./ncm-test
+      - name: Exercise the NCM receive path with simulated USB and DNS
+        run: python3 -B tools/test_ncm_receive.py --cc cc
 
   test:
     runs-on: windows-11-arm
