@@ -33,11 +33,14 @@ jobs:
           cd edk2
           test "$(git rev-parse HEAD)" = 3d244c3b364bd4e21261380662186d064659161c
           git submodule update --init --recursive --depth 1
-      - name: Check pinned widescreen GOP sources
+      - name: Check pinned widescreen GOP sources and verifier
         if: matrix.variant == 'sp804-secure-wide'
         env:
           MORPH_EDK2_SOURCE: edk2
-        run: python3 -B -m unittest discover -s tools -p test_ramfb_modes.py -v
+        run: |
+          test ! -e edk2/Build/ArmVirtQemu-AARCH64/RELEASE_GCC5
+          python3 -B -m unittest discover -s tools -p test_ramfb_modes.py -v
+          python3 -B -m unittest discover -s tools -p test_verify_wide_firmware.py -v
       - name: Apply diagnostic variant
         working-directory: edk2
         env:
@@ -83,6 +86,22 @@ jobs:
             flags+=(-D SECURE_BOOT_ENABLE=TRUE -D TPM2_ENABLE=TRUE -D TPM2_CONFIG_ENABLE=TRUE)
           fi
           build -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtQemu.dsc -n 2 "${flags[@]}"
+      - name: Verify compiled widescreen GOP table
+        if: matrix.variant == 'sp804-secure-wide'
+        working-directory: edk2
+        run: |
+          shopt -s nullglob nocaseglob
+          # A pattern in the filename itself makes the GUID case-insensitive.
+          drivers=(Build/ArmVirtQemu-AARCH64/RELEASE_GCC5/FV/Ffs/*/[dD]ce1b094-7dc6-45d0-9fdd-d7fc3cc3e4ef.ffs)
+          if [ "${#drivers[@]}" -ne 1 ] || [ ! -f "${drivers[0]}" ]; then
+            echo 'Expected one uncompressed QemuRamfbDxe FFS from this build' >&2
+            exit 1
+          fi
+          mkdir -p ../output/wide-gop
+          cp OvmfPkg/QemuRamfbDxe/QemuRamfb.c ../output/wide-gop/
+          cp "${drivers[0]}" ../output/wide-gop/QemuRamfbDxe.ffs
+          python3 -B ../tools/verify_wide_firmware.py ../output/wide-gop/QemuRamfb.c \
+            ../output/wide-gop/QemuRamfbDxe.ffs > ../output/wide-gop/evidence.json
       - name: Collect artifacts
         working-directory: edk2
         run: |
