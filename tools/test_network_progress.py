@@ -3,6 +3,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -17,6 +19,60 @@ RECORD = dict(network_mode='nat', network_attached=True,
 
 
 class ProgressTests(unittest.TestCase):
+    def test_profile_from_native_ncm_fixture(self):
+        compiler = shutil.which('clang') or shutil.which('cc')
+        if not compiler:
+            self.skipTest('C compiler not on PATH')
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp)/'check.exe'
+            source = Path(__file__).with_name('test_dns_profile.c')
+            subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', source, '-o', exe],
+                           check=True, timeout=30)
+            data = subprocess.check_output([exe], timeout=5)
+        self.assertNotIn(b'private', data)
+        self.assertNotIn(b'49152', data)
+        self.assertNotIn(b'12345', data)
+        row = RECORD | dict(network_adapter='ncm', ncm_data_observed=True)
+        result = progress.evidence(row, data)
+        self.assertIsNone(result['internet_verified'])
+        self.assertNotIn('ncm_profile', progress.evidence(row, b''))
+        self.assertNotIn('ncm_profile', progress.evidence(RECORD, data))
+        self.assertNotIn('ncm_profile', progress.evidence(row | dict(network_mode='isolated'), data))
+        summary = result['ncm_profile']
+        self.assertEqual(summary['status'], 'observed')
+        self.assertEqual(summary['dns'], {'queries': 6, 'repeated_keys': 1, 'retired': 1,
+            'pending_at_exit': 0, 'unmatched_replies': 1, 'matched_replies': 4,
+            'with_answers': 1, 'no_answers': 1, 'error_rcode': 1, 'truncated': 1,
+            'query_to_adapter': [1, 0, 1, 1, 1], 'adapter_to_usb': [3, 1, 0, 0, 0]})
+        self.assertEqual(summary['usb_in'], {'completed_blocks': 4, 'multi_frame_blocks': 1, 'frames': 6})
+
+    def test_bad_ncm_counters_never_appear_in_report(self):
+        line = (b'MORPH: NCM profile v1 queries=0 repeats=0 retired=0 unmatched=0 '
+                b'answers=0 empty=0 errors=0 truncated=0 resolver_ms=0,0,0,0,0 '
+                b'usb_ms=0,0,0,0,0 blocks=0 batched=0 datagrams=0')
+        self.assertEqual(progress.ncm_profile(line)['status'], 'observed')
+        for invalid in (line + b' private', line + b'\n' + line, line[:-1], line + b'0'*600,
+                        line.replace(b'queries=0', b'queries=65'), line.replace(b'repeats=0', b'repeats=1'),
+                        line.replace(b'unmatched=0', b'unmatched=4294967296'),
+                        line.replace(b'errors=0', b'errors=1'), line.replace(b'usb_ms=0', b'usb_ms=1'),
+                        line.replace(b'batched=0', b'batched=1'), line.replace(b'datagrams=0', b'datagrams=1')):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(progress.ncm_profile(invalid), {'status': 'invalid'})
+
+    def test_profile_only_for_explicit_profiled_ncm_nat_disk_boot(self):
+        name = 'MORPH_EXPERIMENTAL_NCM_PROFILE'
+        with patch.dict(lab.os.environ, {name: '1', 'MORPH_EXPERIMENTAL_EXTRA': '1'}, clear=True):
+            for mode in ('off', 'nat', 'isolated'):
+                for adapter in ('rndis', 'ncm', None):
+                    for profile in (False, True):
+                        for iso in (None, 'installer.iso'):
+                            args = SimpleNamespace(network=mode, adapter=adapter, profile=profile, iso=iso)
+                            env = lab.launcher_environment(args)
+                            self.assertEqual(env['MORPH_EXPERIMENTAL_DUAL_GATE'], '1')
+                            self.assertNotIn('MORPH_EXPERIMENTAL_EXTRA', env)
+                            self.assertEqual(env.get(name), '1' if mode == 'nat' and adapter == 'ncm'
+                                             and profile and not iso else None)
+
     def test_control_errors_are_not_driver_identification(self):
         lines = [b'usbnet: failed control transaction: request ' + text for text in [
             b'0x8006 value 0x600 index 0x0 length 0xa',

@@ -331,7 +331,7 @@ def patch(root):
     if any(model.count(line) != 1 for line in (state, receiver, accept, '#include "qemu/osdep.h"')):
         raise ValueError('Unexpected USB network receive path')
     observer = Path(__file__).with_name('morph_dhcp.inc').read_text(encoding='utf-8')
-    model = model.replace('#include "qemu/osdep.h"', '#include "qemu/osdep.h"\n#include "qemu/bswap.h"')
+    model = model.replace('#include "qemu/osdep.h"', '#include "qemu/osdep.h"\n#include "qemu/bswap.h"\n#include "qemu/timer.h"')
     model = model.replace(state, state + '\n    bool morph_observe;\n    bool morph_dhcp_seen;\n    unsigned morph_stages;')
     model = patch_oid_handlers(model)
     # These fixed, once-per-device messages distinguish a failed driver bind
@@ -359,7 +359,7 @@ def patch(root):
     type_register_static(&morph_rndis_info);
     type_register_static(&morph_ncm_info);''')
     ncm = '\n'.join(Path(__file__).with_name(name).read_text(encoding='utf-8')
-                    for name in ('morph_ncm.h', 'qemu_usb_ncm.inc'))
+                    for name in ('morph_ncm.h', 'morph_dns_profile.inc', 'qemu_usb_ncm.inc'))
     model = model.replace(anchor, ADAPTER + ncm + '\n' + register)
     backend = backend.replace(config, '''#if !SLIRP_CHECK_VERSION(4, 9, 0)
 #error MORPH network lab requires libslirp 4.9 or newer

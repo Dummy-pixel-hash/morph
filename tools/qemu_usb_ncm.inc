@@ -11,12 +11,32 @@ typedef struct MorphNcm {
     uint16_t sequence;
     bool active, rx_filling;
     unsigned notification;
+    MnDnsProfile *profile;
+    Notifier profile_exit;
 } MorphNcm;
+
+static void mn_profile_exit(Notifier *notifier, void *opaque)
+{
+    MorphNcm *n = container_of(notifier, MorphNcm, profile_exit);
+    mn_dns_report(n->profile, stderr);
+}
+
+static void mn_unrealize(USBDevice *dev)
+{
+    MorphNcm *n = (MorphNcm *)dev;
+    if (n->profile) {
+        qemu_remove_exit_notifier(&n->profile_exit);
+        mn_dns_report(n->profile, stderr);
+        g_clear_pointer(&n->profile, g_free);
+    }
+    usb_net_unrealize(dev);
+}
 
 static void mn_reset(USBDevice *dev)
 {
     MorphNcm *n = (MorphNcm *)dev;
     n->rx_size = n->rx_pos = n->tx_size = 0;
+    if (n->profile) { mn_dns_reset(n->profile); }
     n->input_limit = MN_NTB_MAX;
     n->sequence = 0;
     n->active = n->rx_filling = false;
@@ -36,6 +56,7 @@ static void mn_interface(USBDevice *dev, int iface, int old, int alt)
     if (iface != 1) {
         return;
     }
+    if (n->profile) { mn_dns_reset(n->profile); }
     n->active = alt == 1;
     n->rx_filling = false;
     n->rx_size = n->rx_pos = n->tx_size = 0;
@@ -190,6 +211,7 @@ static ssize_t mn_receive(NetClientState *nc, const uint8_t *buf, size_t size)
         }
         n->rx_size = block;
     }
+    if (n->profile) { mn_dns_observe(n->profile, buf, size, false); }
     morph_data_stage(s, buf, size, MORPH_IN);
     if (!s->morph_dhcp_seen) {
         s->morph_dhcp_seen = morph_dhcp_ack(buf, size, s->conf.macaddr.a);
@@ -222,6 +244,7 @@ static void mn_bulk_in(MorphNcm *n, USBPacket *p)
         /* Own encoder: walk the local NDP, excluding its zero terminator. */
         const uint8_t *ndp = n->rx + mn_get16(n->rx + 10);
         size_t table = mn_get16(ndp + 4);
+        if (n->profile) { mn_dns_read(n->profile, (table - 12) / 4); }
         for (size_t i = 8; i + 4 < table; i += 4) {
             morph_data_stage(&n->parent, n->rx + mn_get16(ndp + i),
                              mn_get16(ndp + i + 2), MORPH_READ);
@@ -261,6 +284,7 @@ static void mn_bulk_out(MorphNcm *n, USBPacket *p)
     }
     for (unsigned i = 0; i < count; i++) {
         const uint8_t *frame = n->tx + spans[i].offset;
+        if (n->profile) { mn_dns_observe(n->profile, frame, spans[i].length, true); }
         morph_data_stage(&n->parent, frame, spans[i].length, MORPH_OUT);
         qemu_send_packet(qemu_get_queue(n->parent.nic), frame, spans[i].length);
     }
@@ -325,8 +349,14 @@ static void mn_descriptors(USBDescDevice *device, USBDescConfig *config,
 
 static void mn_realize(USBDevice *dev, Error **errp)
 {
+    MorphNcm *n = (MorphNcm *)dev;
     mn_reset(dev);
     morph_usb_net_realize(dev, &morph_ncm_net_info);
+    if (g_strcmp0(g_getenv("MORPH_EXPERIMENTAL_NCM_PROFILE"), "1") == 0) {
+        n->profile = g_new0(MnDnsProfile, 1);
+        n->profile_exit.notify = mn_profile_exit;
+        qemu_add_exit_notifier(&n->profile_exit);
+    }
 }
 
 static void mn_class_init(ObjectClass *klass, const void *data)
@@ -354,6 +384,7 @@ static void mn_class_init(ObjectClass *klass, const void *data)
     uc->usb_desc = &desc;
     uc->product_desc = strings[STRING_PRODUCT];
     uc->realize = mn_realize;
+    uc->unrealize = mn_unrealize;
     uc->handle_attach = usb_desc_attach;
     uc->handle_reset = mn_reset;
     uc->handle_control = mn_control;

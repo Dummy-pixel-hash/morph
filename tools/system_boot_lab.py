@@ -734,6 +734,15 @@ def run_qmp(a, process, expected_start, performance=None):
     return record
 
 
+def launcher_environment(a):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('MORPH_EXPERIMENTAL_')}
+    env['MORPH_EXPERIMENTAL_DUAL_GATE'] = '1'
+    if (getattr(a, 'profile', False) and not a.iso and getattr(a, 'network', 'off') == 'nat'
+            and getattr(a, 'adapter', None) == 'ncm'):
+        env['MORPH_EXPERIMENTAL_NCM_PROFILE'] = '1'
+    return env
+
+
 def boot_once(a, previous=None):
     preflight()
     for name in ('morph','qemu','worker','firmware','vars','vm','capture_dir'):
@@ -802,8 +811,7 @@ def boot_once(a, previous=None):
         tpm_lab_worker=(a.worker,a.worker_pin),vm=a.vm,capture_dir=a.capture_dir,
         system_window=a.maximum_seconds
     )
-    env={k:v for k,v in os.environ.items() if not k.upper().startswith('MORPH_EXPERIMENTAL_')}
-    env['MORPH_EXPERIMENTAL_DUAL_GATE']='1'
+    env = launcher_environment(a)
     with clipboard_tools.media(a), boot_pipes(profile) as ((handles,startup,ends),summary,binding,_):
         with (a.capture_dir/'launcher-stderr.log').open('wb') as err:
             if previous is not None:
@@ -970,7 +978,7 @@ if __name__ == '__main__':
                    help='With --network isolated or nat only: rndis (default) or experimental ncm')
     p.add_argument('--network', choices=system_network.MODES, default='off',
                    help='Disk-only network lab: off (default), isolated (restricted), or nat (outbound IPv4 including LAN)')
-    p.add_argument('--profile', action='store_true', help='Write aggregate host, NVMe and controller timings to performance.json')
+    p.add_argument('--profile', action='store_true', help='Collect host, NVMe and controller timings; include passive DNS/USB counters on supported NAT/NCM builds')
     p.add_argument('--interactive', action='store_true', help='Adaptive disk-only PPM viewer with early RAM pause')
     p.add_argument('--native-view', action='store_true', help='Disk-only Win32 display; no screenshot or input files')
     p.add_argument('--native-input', action='store_true', help='Allow focused local keyboard and pointer input with --native-view')

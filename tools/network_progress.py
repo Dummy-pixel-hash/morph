@@ -68,6 +68,39 @@ def failed_controls(stderr):
     return counts
 
 
+# One line at normal teardown. No per-request records, destinations or IDs.
+_NCM = re.compile(
+    rb'MORPH: NCM profile v1 queries=(\d+) repeats=(\d+) retired=(\d+) unmatched=(\d+) '
+    rb'answers=(\d+) empty=(\d+) errors=(\d+) truncated=(\d+) '
+    rb'resolver_ms=(\d+,\d+,\d+,\d+,\d+) usb_ms=(\d+,\d+,\d+,\d+,\d+) '
+    rb'blocks=(\d+) batched=(\d+) datagrams=(\d+)')
+
+
+def ncm_profile(stderr):
+    lines = [line for line in stderr.splitlines() if line.startswith(b'MORPH: NCM profile')]
+    if not lines:
+        return None  # old package, disabled or incomplete run; not zero counts
+    if len(lines) != 1 or len(lines[0]) > 512 or not (match := _NCM.fullmatch(lines[0])):
+        return {'status': 'invalid'}
+    values = [int(n) for field in match.groups() for n in field.split(b',')]
+    queries, repeats, retired, unmatched, answers, empty, errors, truncated = values[:8]
+    resolver, usb = values[8:13], values[13:18]
+    blocks, batched, datagrams = values[18:]
+    matched = sum(resolver)
+    pending = queries - repeats - retired - matched
+    if (max(values) >= 2**32 or not 0 <= pending <= 64 or
+            matched != answers + empty + errors + truncated or
+            sum(usb) > min(blocks, matched + unmatched) or batched > blocks or
+            not blocks + batched <= datagrams <= blocks + 15 * batched):
+        return {'status': 'invalid'}
+    return {'status': 'observed', 'upper_bounds_ms': [10, 50, 250, 1000, None],
+            'dns': {'queries': queries, 'repeated_keys': repeats, 'pending_at_exit': pending,
+                    'retired': retired, 'unmatched_replies': unmatched, 'matched_replies': matched,
+                    'with_answers': answers, 'no_answers': empty, 'error_rcode': errors,
+                    'truncated': truncated, 'query_to_adapter': resolver, 'adapter_to_usb': usb},
+            'usb_in': {'completed_blocks': blocks, 'multi_frame_blocks': batched, 'frames': datagrams}}
+
+
 def evidence(record, stderr):
     mode = record.get('network_mode')
     attached = record.get('network_attached')
@@ -98,10 +131,15 @@ def evidence(record, stderr):
         stage = 'initialize-requested'
     else:
         stage = 'adapter-attached-only'
-    return {'mode': mode, 'adapter': adapter, 'stage': stage, 'requests': requests,
-            'oid_results': oid_results(stderr) if adapter == 'rndis' else [], 'data_path': data_path(stderr),
-            'failed_usb_controls': failures, adapter + '_data_observed': ready,
-            'dhcp_ack_observed': ack, 'internet_verified': None}
+    result = {'mode': mode, 'adapter': adapter, 'stage': stage, 'requests': requests,
+              'oid_results': oid_results(stderr) if adapter == 'rndis' else [], 'data_path': data_path(stderr),
+              'failed_usb_controls': failures, adapter + '_data_observed': ready,
+              'dhcp_ack_observed': ack, 'internet_verified': None}
+    if attached and adapter == 'ncm' and mode == 'nat':
+        profile = ncm_profile(stderr)
+        if profile is not None:
+            result['ncm_profile'] = profile
+    return result
 
 
 def summarize(directory):

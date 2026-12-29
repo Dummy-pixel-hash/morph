@@ -74,6 +74,21 @@ On the tested Windows build `FD_SETSIZE` is 64. The pinned QEMU main loop puts a
 
 For an authorized NAT session compare a first and repeat lookup with `nslookup google.com 10.0.2.3` inside the guest. In the guest's PowerShell run `curl.exe -4 -sS -o NUL -m 15 -w 'dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} status=%{http_code}' https://www.google.com/` and compare with the host. Times are cumulative seconds; do not disable certificate validation or change the host resolver. This is a separate HTTP client, not an Edge benchmark.
 
+### Winsock connect failures
+
+The December 27 desktop session reached a second Winsock batch. This confirms the multi-batch path ran, not that the earlier browser delays were all caused by the socket limit. There is a separate edge case: [libslirp 4.9.8](https://gitlab.freedesktop.org/slirp/libslirp/-/blob/v4.9.8/src/slirp.c) requests `OUT | ERR` for a pending TCP connection. Windows `select` puts a refused connect in `exceptfds`, not `writefds`. MORPH now reports that exception as an error when the socket is not connected, without clearing `SO_ERROR` or misreporting urgent data on an established connection. The default `tools/test_win_poll.c` test uses no sockets. Its optional `--loopback` mode checks refusal and success on an exclusive loopback port owned by the test process. Neither test measures browsing speed.
+
+### Separate DNS delay from USB delivery
+
+On a compatible build, the combination `--network nat --adapter ncm --profile` produces an optional `ncm_profile` in `network_progress.py` output after shutdown. It generates no queries, changes no resolver settings and makes no additional QMP calls. Older packages or missing shutdown lines produce no profile, not zero timings. Only fixed counters and histograms are emitted; no names, addresses, ports, IDs, payloads or timestamps are logged.
+
+- `dns.query_to_adapter` measures the first observed outbound query through arrival of its matching response at the virtual NIC. This includes libslirp, the network, the resolver and any backend queueing. It is **not** a pure DNS-server benchmark.
+- `dns.adapter_to_usb` measures from the first DNS reply buffered in each block to completion of that block's USB read. Several replies can share a block. `usb_in` counts completed blocks, multi-frame blocks and datagrams for all inbound traffic.
+- Both histograms count virtual-time delays of ≤10, ≤50, ≤250, ≤1,000 and >1,000 ms, excluding VM pauses. Only unfragmented IPv4 UDP between the default lease and virtual resolver is eligible. Encrypted DNS, cached lookups, other leases and TCP DNS aren't measured.
+- Correlation uses at most 64 temporary client-port/transaction-ID pairs. Keys are cleared on a match or reset, replaced on overflow, and aged out on the next observation after 30 seconds. Reused keys can be ambiguous. `retired` and `pending_at_exit` are **not** confirmed packet losses. The answer counts only classify response headers, not correctness, resolver acceptance or internet access.
+
+Offline check: `python -B -m unittest discover -s tools -p test_network_progress.py` with Clang or `cc` on PATH compiles the C observer against synthetic frames and checks its actual report in Python.
+
 ## Offline DHCP and ARP check
 
 `tools/test_ncm.c` covers ordered bursts at both USB packet sizes, the 16-datagram cap, the negotiated byte limit, and short-transfer padding. It also checks that a rejected append leaves the pending block unchanged.
