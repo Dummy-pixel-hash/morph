@@ -12,6 +12,53 @@ from unittest.mock import MagicMock, patch
 import system_boot_lab as lab
 
 
+class LiveStderrTests(unittest.TestCase):
+    def test_reads_only_appends_and_matches_whole_log_detectors(self):
+        transcript = b''
+        reads = []
+
+        class Reader(io.BytesIO):
+            def read(self, size):
+                data = super().read(size)
+                reads.append((size, len(data)))
+                return data
+
+        path = MagicMock()
+        path.open.side_effect = lambda *args, **kwargs: Reader(transcript)
+        live = lab.LiveStderr()
+        graphics = lab.system_graphics
+        request = b'MORPH: RNDIS query requested'
+        data = b'MORPH: Ethernet dns out'
+        with patch.object(lab, 'LIVE_READ_SIZE', 7):
+            for part in (b'x' * 1024 + graphics.WINDOW + b'\n',
+                         graphics.WINDOW[:13], graphics.WINDOW[13:], b' extra\r', b'\n',
+                         graphics.WINDOW + b'\r\n' + graphics.FIRST_PRESENT + b'\n',
+                         request[:8], request[8:] + b'\n' + data + b'\r',
+                         b'\nMORPH: Ethernet dns in\n' + data + b'\n',
+                         b'MORPH: native ramfb close requested\n' + graphics.FAILURE[:9],
+                         graphics.FAILURE[9:] + b': ' + b'x' * 1024,
+                         b'\nMORPH: native ramfb window unavailable\n',
+                         b'x' * 1024 + lab.GUARD_FAILURE[:11], lab.GUARD_FAILURE[11:] + b'\n'):
+                transcript += part
+                with self.subTest(size=len(transcript)):
+                    reads.clear()
+                    live.update(path)
+                    self.assertEqual(sum(count for _, count in reads), len(part))
+                    self.assertTrue(all(0 < size <= 7 for size, _ in reads))
+                    self.assertEqual(live.size, len(transcript))
+                    self.assertEqual(live.storage_blocked, lab.GUARD_FAILURE in transcript)
+                    lines = live.lines()
+                    for d3d in (False, True):
+                        for elapsed in (0, 10, 30):
+                            self.assertEqual(graphics.display_status(lines, elapsed, d3d),
+                                             graphics.display_status(transcript.splitlines(), elapsed, d3d))
+                    for parse in (lab.network_progress.requests_seen, lab.network_progress.data_path):
+                        self.assertEqual(parse(b'\n'.join(lines)), parse(transcript))
+                    reads.clear()
+                    live.update(path)
+                    self.assertEqual(reads, [])
+
+
 class ResourceTests(unittest.TestCase):
     def test_incremental_system_admission(self):
         gib = 1024**3
@@ -77,10 +124,15 @@ class FrameTests(unittest.TestCase):
             stack.enter_context(patch.object(lab.shutil, 'disk_usage', return_value=SimpleNamespace(free=100 << 30)))
             sleep = stack.enter_context(patch.object(lab.time, 'sleep'))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            late_markers = {'operator-stop': b'MORPH: native ramfb close requested',
+                            'storage-write-blocked': lab.GUARD_FAILURE,
+                            'tpm-transport-failed': b'MORPH TPM relay failed'}
             for reason, ram, initial, polls, allow, share in (
                     ('operator-stop', 4096, ready, 1, False, False),
                     ('operator-stop', 4096, ready, 1, True, False),
                     ('operator-stop', 4096, ready, 1, True, True),
+                    ('storage-write-blocked', 4096, ready, 1, False, False),
+                    ('tpm-transport-failed', 4096, ready, 1, False, False),
                     ('clipboard-setup-failed', 4096, ready, 1, True, True),
                     ('display-unavailable', 4096, gate + b'MORPH: native ramfb window unavailable\n', 0, True, False)):
                 args.native_input = allow
@@ -90,8 +142,11 @@ class FrameTests(unittest.TestCase):
                 log.write_bytes(initial)
                 memory.return_value = ram
                 sleep.side_effect = None
-                if reason == 'operator-stop':
-                    sleep.side_effect = lambda _: log.write_bytes(ready + b'MORPH: native ramfb close requested\n')
+                if reason in late_markers:
+                    def append_marker(_):
+                        with log.open('ab') as output:
+                            output.write(late_markers[reason] + b'\n')
+                    sleep.side_effect = append_marker
                 process = MagicMock()
                 process.poll.return_value = None
                 process.wait.return_value = 0

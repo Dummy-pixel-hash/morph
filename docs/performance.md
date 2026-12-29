@@ -15,6 +15,12 @@ The [desktop proof of concept](proof-of-concept.md) reached Windows 11 and loade
 
 Physical device assignment is later research, not a prerequisite for display or networking.
 
+## A4: live launcher log reads
+
+The controller scans only newly appended launcher stderr for live storage, display and network markers. It reads in blocks of at most 16 KiB and keeps marker state rather than the transcript. An unchanged log costs zero bytes on this scan; for example, 100 unchanged polls of an 8 MiB log avoid 800 MiB of reads into Python, not necessarily 800 MiB of physical disk I/O. The separate TPM tail check and the one-time admission and final report reads are unchanged. The capture log is launcher-owned and append-only while running.
+
+This reduces controller work, not the guest memory requirement or the job cap. The desktop trial paused and recorded a minimum of 582 MiB host memory available; that does not establish the cause of the pressure or how much this change will help on a live run.
+
 ## A1: optional system profile
 
 `tools/system_boot_lab.py` accepts `--profile` on an explicitly authorized [system lab](system-boot-lab.md) run. It does not change launcher arguments, pinning, RAM, devices, networking or the deadline. Without the flag there are no additional QMP requests, process queries or output files. On controller completion, look for `performance.json` beside the normal private `result.json`. The performance report contains numeric observations and fixed labels only; the surrounding directory still contains private screenshots and VM records. Keep it local. Performance data is never restart evidence.

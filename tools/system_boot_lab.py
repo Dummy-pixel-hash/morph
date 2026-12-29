@@ -189,6 +189,63 @@ def tpm_transport_failed(log):
         return b'MORPH TPM relay failed' in f.read()
 
 
+# The live consumers need only these exact lines and one failure prefix.
+LIVE_LINES = {*network_progress.REQUESTS, *network_progress.DATA_MARKERS,
+              system_graphics.WINDOW, system_graphics.FIRST_PRESENT,
+              b'MORPH: native ramfb window unavailable', b'MORPH: native ramfb close requested'}
+LIVE_LINE_LIMIT = max(map(len, LIVE_LINES | {system_graphics.FAILURE})) + 1
+LIVE_READ_SIZE = 16 * 1024
+
+
+class LiveStderr:
+    """Scan an append-only launcher log without holding or replaying its contents."""
+    def __init__(self):
+        self.size = 0
+        self.storage_blocked = False
+        self._guard_tail = self._line = b''
+        self._seen = {}
+
+    @staticmethod
+    def _marker(line):
+        if line.startswith(system_graphics.FAILURE):
+            return system_graphics.FAILURE
+        if line in LIVE_LINES:
+            return line
+
+    def lines(self):
+        # splitlines() used to include the last line even before its newline.
+        pending = self._marker(self._line)
+        lines = tuple(self._seen)
+        return lines + (pending,) if pending is not None and pending not in self._seen else lines
+
+    def update(self, path):
+        with path.open('rb', buffering=0) as source:
+            end = source.seek(0, 2)
+            if end < self.size:
+                self.__init__()
+            if end == self.size:
+                return
+            source.seek(self.size)
+            while self.size < end:
+                block = source.read(min(LIVE_READ_SIZE, end - self.size))
+                if not block:
+                    break
+                self.size += len(block)
+                overlap = len(GUARD_FAILURE) - 1
+                if not self.storage_blocked:
+                    self.storage_blocked = (GUARD_FAILURE in block or
+                                            GUARD_FAILURE in self._guard_tail + block[:overlap])
+                    self._guard_tail = (self._guard_tail + block[-overlap:])[-overlap:]
+                for part in block.splitlines(keepends=True):
+                    # The extra byte rules out exact matches with trailing text.
+                    self._line += part[:LIVE_LINE_LIMIT - len(self._line)].rstrip(b'\r\n')
+                    if part.endswith((b'\r', b'\n')):
+                        marker = self._marker(self._line)
+                        if marker is not None:
+                            self._seen[marker] = None
+                        self._line = b''
+
+
 def check_input_budget(index, *, installer):
     # Operator stops are always allowed, including at the installer limit.
     require(not installer or index <= 24, 'Reached installer input limit')
@@ -398,7 +455,9 @@ def run_qmp(a, process, expected_start, performance=None):
     check_memory_inventory(execute('query-memory-size-summary'), 4096)
     cpus = execute('query-cpus-fast')
     require(len(cpus) == 2 and all(x['target']=='aarch64' for x in cpus), 'Wrong CPU profile')
-    gate = check_dual_gate((a.capture_dir/'launcher-stderr.log').read_bytes())
+    log = a.capture_dir/'launcher-stderr.log'
+    gate = check_dual_gate(log.read_bytes())
+    live_stderr = LiveStderr()
     network = getattr(a, 'network', 'off')
     adapter = getattr(a, 'adapter', None) or 'rndis'
     network_attached = False
@@ -448,7 +507,6 @@ def run_qmp(a, process, expected_start, performance=None):
         free_ram = available_mib()
         minimum = min(minimum, free_ram)
         low_memory = low_memory+1 if free_ram < 1024 else 0
-        log = a.capture_dir/'launcher-stderr.log'
         if tpm_transport_failed(log):
             reason = 'tpm-transport-failed'
             break
@@ -459,13 +517,12 @@ def run_qmp(a, process, expected_start, performance=None):
             reason = 'resource-guard'
             stop_detail = 'host-ram' if low_memory >= 3 else 'host-storage'
             break
-        stderr = log.read_bytes()
-        if GUARD_FAILURE in stderr:
+        live_stderr.update(log)
+        if live_stderr.storage_blocked:
             reason = 'storage-write-blocked'
             break
         if native_view:
-            lines = stderr.splitlines()
-            state = system_graphics.display_status(lines, time.monotonic() - started, d3d)
+            state = system_graphics.display_status(live_stderr.lines(), time.monotonic() - started, d3d)
             if state not in ('ready', 'waiting'):
                 reason = state
                 break
@@ -509,10 +566,10 @@ def run_qmp(a, process, expected_start, performance=None):
                 announced = None
                 print('Resources recovered: resumed the same guest.', flush=True)
             # Passive USB milestones can arrive long after DHCP. Reuse the
-            # launcher log already read for the guards; no extra QMP polling.
-            if network_attached and len(stderr) != network_log_size:
-                network_log_size = len(stderr)
-                for marker in network_progress.data_path(stderr):
+            # markers collected with the storage check; no extra QMP polling.
+            if network_attached and live_stderr.size != network_log_size:
+                network_log_size = live_stderr.size
+                for marker in network_progress.data_path(b'\n'.join(live_stderr.lines())):
                     if marker not in reported_data:
                         reported_data.add(marker)
                         print(f'Ethernet observed: {marker}', flush=True)
@@ -532,7 +589,7 @@ def run_qmp(a, process, expected_start, performance=None):
                     else:
                         # Revision 3 exposes four one-shot markers. Keep these
                         # separate from confirmed data and DHCP observations.
-                        for name in network_progress.requests_seen(stderr):
+                        for name in network_progress.requests_seen(b'\n'.join(live_stderr.lines())):
                             if name not in reported_requests:
                                 reported_requests.add(name)
                                 print(f'RNDIS request observed: {name}', flush=True)
@@ -705,7 +762,7 @@ def run_qmp(a, process, expected_start, performance=None):
     # the exit. A process exit alone says nothing about the guest's intent.
     reader.join(timeout=5)
     require(not reader.is_alive(), 'QMP stream did not close after launcher exit')
-    final_stderr = (a.capture_dir/'launcher-stderr.log').read_bytes()
+    final_stderr = log.read_bytes()
     if GUARD_FAILURE in final_stderr:
         reason = 'storage-write-blocked'
     elif d3d and any(line.startswith(system_graphics.FAILURE) for line in final_stderr.splitlines()):
