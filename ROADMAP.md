@@ -9,7 +9,7 @@ The goal is a desktop VM that a Windows-on-ARM developer can set up, inspect and
 | Responsiveness | [Host counters](docs/graphics/performance.md) and [timer controls](docs/whp-timer-reproducer.md). Interaction can lag. | Collect independent hardware reports. Compare the same workload with and without profiling, separating guest progress, host memory pressure, storage, input and frame pacing. |
 | Networking | Experimental CDC-NCM with opt-in IPv4 NAT. Edge loaded a page; lookups can fail. [DNS and USB timing counters](docs/network-lab.md#separate-dns-delay-from-usb-delivery) have synthetic coverage. | Compare guest DNS, TCP, TLS and page load times with the host. Repeat after cold boots before claiming a fix. Keep offline as the default. |
 | Display | 800×600 guest, host GDI or D3D11, focused input and fullscreen scaling. | Qualify [widescreen firmware](docs/graphics/widescreen.md) on fresh state and verify actual guest pixels. Evaluate a signed ARM64 display driver separately from [guest 3D research](docs/research/gpu-acceleration.md). |
-| Integration | Read-only inventory; consent-based text sharing tested with synthetic peers. | Verify opt-in, transfer, disconnection and privacy behavior on a disposable guest before recommending it. Define safe state transitions before adding manager controls. |
+| Integration | Read-only inventory, [supervised offline Start](docs/desktop-session.md) for a reviewed desktop, and consent-based text sharing tested with synthetic peers. | Validate Start, cancellation, guest shutdown and clipboard reconnection on a disposable guest before recommending them. |
 
 ## First contributions
 

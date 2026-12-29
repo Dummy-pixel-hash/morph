@@ -1,10 +1,16 @@
-//! Read-only native Windows dialog. Inventory never opens guest data streams.
+//! Native inventory and optional start consent. Never boots or opens guest data streams.
 use crate::resources::available_memory_mib;
 use crate::storage::{
     SYSTEM_RESERVE_BYTES, is_system_lab,
     usage::{ManagedDisk, ManagedInventory, managed_inventory},
 };
-use std::{io, path::Path, ptr};
+use std::{
+    cell::RefCell,
+    ffi::OsString,
+    io::{self, Write},
+    path::Path,
+    ptr,
+};
 
 const LABEL: i32 = 100;
 const INVENTORY: i32 = 101;
@@ -12,8 +18,53 @@ const STATUS: i32 = 102;
 const HEADROOM: i32 = 103;
 const REFRESH: i32 = 1; // IDOK: the dialog's default button
 const CANCEL: i32 = 2;
+const START: i32 = 104;
+const SESSION: i32 = 105;
+const APPROVED: isize = 104;
 // Matches VIEWER_START_MIB in tools/system_boot_lab.py, not the headless gate.
 const DESKTOP_LAB_RAM_MIB: u64 = 6144;
+
+fn parse_target(args: &[OsString]) -> Result<Option<&str>, String> {
+    match args {
+        [] => return Ok(None),
+        [flag, name] if flag == "--select-start" => {
+            if let Some(name) = name.to_str()
+                && is_system_lab(Path::new(name))
+                && let Some(suffix) = name.strip_prefix("win11-lab-")
+                && (1..=32).contains(&suffix.len())
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Ok(Some(name));
+            }
+        }
+        _ => {}
+    }
+    Err("Expected manager or manager --select-start win11-lab-[a-z0-9-]{1,32}".into())
+}
+
+fn eligible(target: &str, inventory: &ManagedInventory, ram: Option<u64>) -> bool {
+    ram.is_some_and(|mib| mib >= DESKTOP_LAB_RAM_MIB)
+        && inventory.vms.iter().any(|vm| {
+            vm.name == target
+                && matches!(vm.disk, ManagedDisk::Measured { allocated: 1.., .. })
+                && vm
+                    .disk
+                    .system_required_free_bytes()
+                    .is_some_and(|required| {
+                        inventory
+                            .volume_free_bytes
+                            .is_some_and(|free| free >= required)
+                    })
+        })
+}
+
+fn approval_signal(target: Option<&str>, result: isize) -> Option<String> {
+    target
+        .filter(|_| result == APPROVED)
+        .map(|name| format!("MORPH_START_V1 {name}\n"))
+}
 
 fn size_label(bytes: u64) -> String {
     for (unit, factor) in [
@@ -168,6 +219,8 @@ unsafe extern "system" {
         param: isize,
     ) -> isize;
     fn EndDialog(window: Window, result: isize) -> i32;
+    fn EnableWindow(window: Window, enable: i32) -> i32;
+    fn IsWindowEnabled(window: Window) -> i32;
     fn GetDlgItem(window: Window, id: i32) -> Window;
     fn SetDlgItemTextW(window: Window, id: i32, text: *const u16) -> i32;
     fn GetClientRect(window: Window, rect: *mut Rect) -> i32;
@@ -177,6 +230,39 @@ unsafe extern "system" {
     fn SetDialogDpiChangeBehavior(window: Window, mask: u32, values: u32) -> i32;
 }
 
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn SetWindowSubclass(
+        window: Window,
+        proc: extern "system" fn(Window, u32, usize, isize, usize, usize) -> isize,
+        id: usize,
+        data: usize,
+    ) -> i32;
+    fn DefSubclassProc(window: Window, message: u32, wparam: usize, lparam: isize) -> isize;
+}
+
+// Windows normally promotes a focused push button to the Enter action.
+// Claim Enter without activating; Space, Alt+S and accessibility clicks still work.
+extern "system" fn start_proc(
+    window: Window,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _: usize,
+    _: usize,
+) -> isize {
+    match (message, wparam) {
+        (0x0087, 13) => 0x2000 | 4, // WM_GETDLGCODE: DLGC_BUTTON | DLGC_WANTMESSAGE
+        (0x0087, _) => 0x2000,      // no default-button promotion on focus
+        (0x0100 | 0x0101 | 0x0102, 13) => 0, // VK_RETURN / CR
+        _ => unsafe { DefSubclassProc(window, message, wparam, lparam) },
+    }
+}
+
+// Keep the target on the modal dialog thread, not in a window-message pointer.
+thread_local! {
+    static TARGET: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 const WS_POPUP: u32 = 0x80000000;
 const WS_CAPTION: u32 = 0x00C00000;
 const WS_SYSMENU: u32 = 0x00080000;
@@ -204,8 +290,8 @@ const STATIC: u16 = 0x82;
 #[repr(align(4))]
 struct Template([u16; 256]);
 
-fn template() -> Template {
-    let controls = [
+fn template(select: bool) -> Template {
+    let mut controls = vec![
         (HEADROOM, STATIC, "", 0, 0),
         (LABEL, STATIC, "&Managed virtual machines", 0, 0),
         (
@@ -224,6 +310,16 @@ fn template() -> Template {
             0,
         ),
     ];
+    if select {
+        controls.push((SESSION, STATIC, "", 0, 0));
+        controls.push((
+            START,
+            BUTTON,
+            "&Start",
+            WS_TABSTOP | 0x08000000, /* WS_DISABLED */
+            0,
+        ));
+    }
     let words = |value: u32| [value as u16, (value >> 16) as u16];
     let style = WS_POPUP
         | WS_CAPTION
@@ -234,7 +330,17 @@ fn template() -> Template {
         | DS_CENTER
         | DS_SETFONT;
     let mut data = Vec::from(words(style));
-    data.extend([0, 0, controls.len() as u16, 0, 0, 322, 205, 0, 0]);
+    data.extend([
+        0,
+        0,
+        controls.len() as u16,
+        0,
+        0,
+        322,
+        if select { 260 } else { 205 },
+        0,
+        0,
+    ]);
     data.extend("MORPH VM Manager\0".encode_utf16());
     data.push(9); // Segoe UI, points
     data.extend("Segoe UI\0".encode_utf16());
@@ -253,18 +359,47 @@ fn template() -> Template {
     template
 }
 
-fn refresh(window: Window) {
+fn selecting(window: Window) -> bool {
+    unsafe { GetDlgItem(window, START) != 0 }
+}
+
+fn refresh(window: Window) -> bool {
+    let start = unsafe { GetDlgItem(window, START) };
+    let target = TARGET.with_borrow(Clone::clone);
     let inventory = managed_inventory();
     let free = inventory
         .as_ref()
         .ok()
         .and_then(|data| data.volume_free_bytes);
-    let headroom = headroom_text(available_memory_mib().ok(), free);
+    let ram = available_memory_mib().ok();
+    let headroom = headroom_text(ram, free);
+    let set = |id, text: &str| {
+        let text: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+        unsafe { SetDlgItemTextW(window, id, text.as_ptr()) != 0 }
+    };
+    let mut ready = false;
+    if start != 0
+        && let Some(name) = target.as_deref()
+    {
+        ready = inventory
+            .as_ref()
+            .is_ok_and(|data| eligible(name, data, ram));
+        let state = if ready { "Ready" } else { "Not ready" };
+        ready &= set(
+            SESSION,
+            &format!(
+                "Start: {name}\r\nOffline, 2 vCPUs, 4 GiB RAM, D3D11, local input\r\n60 min, no automatic restarts. {state}."
+            ),
+        );
+    }
     let (rows, status) = inventory_text(inventory);
     for (id, text) in [(HEADROOM, headroom), (INVENTORY, rows), (STATUS, status)] {
-        let text: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
-        unsafe { SetDlgItemTextW(window, id, text.as_ptr()) };
+        ready &= set(id, &text);
     }
+    if start != 0 {
+        unsafe { EnableWindow(start, i32::from(ready)) };
+    }
+    ready
 }
 
 fn scale(window: Window) -> impl Fn(i32) -> i32 {
@@ -281,7 +416,8 @@ fn layout(window: Window) {
     let margin = dp(12);
     let width = (area.right - 2 * margin).max(0);
     let list_top = dp(137);
-    let footer = area.bottom - dp(84);
+    let select = selecting(window);
+    let footer = area.bottom - dp(if select { 154 } else { 84 });
     let button = dp(92);
     for (id, x, y, w, h) in [
         (HEADROOM, margin, margin, width, dp(94)),
@@ -297,12 +433,32 @@ fn layout(window: Window) {
         (
             REFRESH,
             area.right - margin - button,
-            footer + dp(46),
+            area.bottom - dp(38),
             button,
             dp(28),
         ),
     ] {
         unsafe { MoveWindow(GetDlgItem(window, id), x, y, w, h, 1) };
+    }
+    if select {
+        unsafe {
+            MoveWindow(
+                GetDlgItem(window, SESSION),
+                margin,
+                footer + dp(44),
+                width,
+                dp(68),
+                1,
+            );
+            MoveWindow(
+                GetDlgItem(window, START),
+                margin,
+                area.bottom - dp(38),
+                button,
+                dp(28),
+                1,
+            );
+        }
     }
 }
 
@@ -323,6 +479,14 @@ extern "system" fn dialog_proc(
                     DISABLE_CONTROL_RELAYOUT,
                 )
             };
+            if selecting(window) {
+                unsafe {
+                    if SetWindowSubclass(GetDlgItem(window, START), start_proc, 1, 0) == 0 {
+                        EndDialog(window, -2);
+                        return 1;
+                    }
+                }
+            }
             layout(window);
             refresh(window);
             1 // let Windows focus the first tab stop
@@ -336,12 +500,26 @@ extern "system" fn dialog_proc(
             // WM_GETMINMAXINFO
             let dp = scale(window);
             // This message supplies a writable MINMAXINFO for the duration of the call.
-            unsafe { (*(lparam as *mut MinMaxInfo)).min_track = [dp(440), dp(350)] };
+            unsafe {
+                (*(lparam as *mut MinMaxInfo)).min_track =
+                    [dp(440), dp(if selecting(window) { 420 } else { 350 })]
+            };
             1
         }
         0x0111 if wparam == REFRESH as usize => {
             // WM_COMMAND / BN_CLICKED
             refresh(window);
+            1
+        }
+        0x0111 if wparam == START as usize => {
+            let button = unsafe { GetDlgItem(window, START) };
+            if button != 0
+                && lparam == button
+                && unsafe { IsWindowEnabled(button) != 0 }
+                && refresh(window)
+            {
+                unsafe { EndDialog(window, APPROVED) };
+            }
             1
         }
         0x0010 => {
@@ -358,8 +536,10 @@ extern "system" fn dialog_proc(
     }
 }
 
-pub fn run() -> Result<(), String> {
-    let template = template();
+pub fn run(args: &[OsString]) -> Result<(), String> {
+    let target = parse_target(args)?;
+    let template = template(target.is_some());
+    TARGET.set(target.map(str::to_owned));
     let result = unsafe {
         SetProcessDpiAwarenessContext(-4); // Per Monitor v2; may already be set
         DialogBoxIndirectParamW(
@@ -370,11 +550,22 @@ pub fn run() -> Result<(), String> {
             0,
         )
     };
+    TARGET.set(None);
+    if result == -2 {
+        return Err("Could not initialize Start control".into());
+    }
     if result == -1 {
         return Err(format!(
             "Could not open VM Manager: {}",
             io::Error::last_os_error()
         ));
+    }
+    if let Some(signal) = approval_signal(target, result) {
+        let mut output = io::stdout().lock();
+        output
+            .write_all(signal.as_bytes())
+            .and_then(|_| output.flush())
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -545,8 +736,85 @@ mod tests {
     }
 
     #[test]
+    fn restricts_selection_and_emits_only_explicit_approval() {
+        assert_eq!(parse_target(&[]).unwrap(), None);
+        let flag = OsString::from("--select-start");
+        let name = "win11-lab-a0-";
+        let args = [flag.clone(), name.into()];
+        let target = parse_target(&args).unwrap();
+        assert_eq!(target, Some(name));
+        assert!(
+            parse_target(&[flag.clone(), format!("win11-lab-{}", "z".repeat(32)).into()]).is_ok()
+        );
+        for bad in [
+            "win11-lab-",
+            "win11-lab-A",
+            "win11-lab-a_b",
+            "win11-lab-a\n",
+            "../win11-lab-a",
+            "win11-lab-a/b",
+            "other",
+            "win11-lab-123456789012345678901234567890123",
+        ] {
+            assert!(parse_target(&[flag.clone(), bad.into()]).is_err());
+        }
+        assert!(parse_target(std::slice::from_ref(&flag)).is_err());
+        assert!(parse_target(&["--start".into(), name.into()]).is_err());
+        assert!(parse_target(&[flag, name.into(), "--yes".into()]).is_err());
+        for result in [-2, -1, 0, 1, 2] {
+            assert_eq!(approval_signal(target, result), None);
+        }
+        assert_eq!(approval_signal(None, APPROVED), None);
+        assert_eq!(
+            approval_signal(target, APPROVED).as_deref(),
+            Some("MORPH_START_V1 win11-lab-a0-\n")
+        );
+    }
+
+    #[test]
+    fn start_needs_exact_populated_lab_and_current_headroom() {
+        let name = "win11-lab-test";
+        let measured = |allocated, capacity, sparse| ManagedDisk::Measured {
+            allocated,
+            capacity,
+            sparse,
+        };
+        let mut data = ManagedInventory {
+            vms: vec![ManagedVm {
+                name: name.into(),
+                disk: measured(GIB, CAPACITY, true),
+            }],
+            volume_free_bytes: Some(23 * GIB),
+            ..Default::default()
+        };
+        let ram = Some(6144);
+        assert!(eligible(name, &data, ram));
+        assert!(!eligible("win11-lab-Test", &data, ram));
+        assert!(!eligible("win11-lab-other", &data, ram));
+        assert!(!eligible(name, &data, None));
+        assert!(!eligible(name, &data, Some(6143)));
+        for free in [None, Some(23 * GIB - 1)] {
+            data.volume_free_bytes = free;
+            assert!(!eligible(name, &data, ram));
+        }
+        data.volume_free_bytes = Some(64 * GIB);
+        for disk in [
+            ManagedDisk::Missing,
+            ManagedDisk::Unavailable,
+            measured(0, CAPACITY, true),
+            measured(GIB, CAPACITY - 1, true),
+            measured(GIB, CAPACITY, false),
+            measured(CAPACITY + 1, CAPACITY, true),
+        ] {
+            data.vms[0].disk = disk;
+            assert!(!eligible(name, &data, ram));
+        }
+    }
+
+    #[test]
     fn builds_aligned_dialog_template() {
-        let template = template();
+        let template = template(false);
+        assert_eq!(super::template(true).0[4], 7);
         assert_eq!(template.0.as_ptr().addr() % std::mem::size_of::<u32>(), 0);
         assert_eq!(template.0[4], 5);
     }

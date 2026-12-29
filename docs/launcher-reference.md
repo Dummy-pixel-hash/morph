@@ -7,7 +7,7 @@
 | Command after building | Side effects and limits |
 | --- | --- |
 | `morph.exe --help` | Prints CLI usage only. In experimental profiles the QEMU executable must be named `qemu-system-aarch64.exe` even where help uses a generic placeholder. |
-| `morph.exe manager` | Opens the [read-only manager](manager.md). Refresh with Alt+R. No boot or WHPX probe. |
+| `morph.exe manager` | Opens the [read-only manager](manager.md). Refresh with Alt+R. No boot or WHPX probe. The separate [desktop supervisor](desktop-session.md) can start a reviewed disk-only session after explicit approval. |
 | `morph.exe doctor` | **Hardware probe.** Creates a temporary [WHPX partition](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvpartitionpropertydatatypes), sets up the ARM64 interrupt controller, creates and deletes a virtual CPU and releases the partition. No guest RAM, disk or service. |
 | `morph.exe qemu-check C:\path\to\qemu-system-aarch64.exe` | Checks the PE machine type, then **executes** the supplied binary with `-accel help`. Use only an independently trusted package. This checks advertised WHPX support, not integrity or guest boot compatibility. |
 
@@ -18,7 +18,7 @@ These are source references for the desktop profile, not guaranteed rebuilds of 
 | Input | Recipe and expected layout |
 | --- | --- |
 | Launcher | Native Windows ARM64 Rust MSVC + Windows SDK. The normal release output is `target/release/morph.exe`. Local `target/guard-build` paths in older records and paths in dated checkpoints are not checkout contents. |
-| [QEMU recipe](../.github/workflows/qemu-lab.yml) | `20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746`, MSYS2 CLANGARM64, Windows SDK FXC and libslirp for `sp804-dual-network-d3d11`. Keep `output/qemu-system-aarch64.exe`, its packaged DLLs, other tools and `SHA256SUMS` together, separate from guest tools. |
+| [QEMU recipe](../.github/workflows/qemu-lab.yml) | `20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746`, MSYS2 CLANGARM64, Windows SDK FXC and libslirp for `sp804-dual-network-d3d11`. Keep `output/qemu-system-aarch64.exe`, its packaged DLLs, other tools and `SHA256SUMS` together, separate from guest tools. Check [new desktop candidates](desktop-engine.md) offline before selecting a package. |
 | [EDK2 recipe](../.github/workflows/firmware-lab.yml) | `3d244c3b364bd4e21261380662186d064659161c`, Ubuntu 24.04 AArch64 cross-GCC, `sp804-secure`. The padded pair in `output/` is `edk2-aarch64-code.fd` and `edk2-aarch64-vars.fd`. [Enrollment](../tools/enroll_lab_keys.py) checks exact code and pristine variable hashes before writing a new template. |
 | [Software TPM](../.github/workflows/libtpms-lab.yml) | libtpms `49284ed738df59ef25716a084d57e9d97c4a2702`, native CLANGARM64 worker `libtpms/morph-tpm-lab.exe`. Keep the trusted worker pin and matching dependencies. See the [TPM lab](tpm-lab.md). |
 

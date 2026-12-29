@@ -13,4 +13,16 @@ A directory can have **No raw disk**. **Disk size unavailable** means MORPH coul
 
 For `win11-lab-*` rows with a measured 64 GiB sparse disk, the manager also shows a storage target and any shortfall. A disk with zero host allocation has a **52 GiB** target (32 GiB for Setup plus the 20 GiB reserve). A disk with nonzero allocation has a **21–23 GiB** target (the same reserve, 1 GiB of headroom, and up to 2 GiB for remaining growth). Sizes can be rounded for display; storage shortfalls are calculated in bytes. The labels describe host allocation, not whether an OS is installed or bootable. Meeting the targets is not launch approval or a reservation; see the [system boot lab](system-boot-lab.md) for launch requirements.
 
-The manager does not take VM locks, report running state, read disk contents, or change VM state. It cannot start, stop, edit, or delete a VM. Use `morph storage-report` for storage totals and backups.
+The standalone manager does not take VM locks, report running state, read disk contents, or change VM state. It cannot start, stop, edit, or delete a VM on its own. Use `morph storage-report` for storage totals and backups.
+
+## Desktop session consent
+
+For a [desktop session](desktop-session.md), use the supervisor:
+
+```text
+py -3.14 -B tools/desktop_session.py --profile <file> --profile-pin <sha256> --manager <exe> --manager-pin <sha256>
+```
+
+The supervisor verifies the pinned profile and calls `morph manager --select-start <vm-name>` for one exact `win11-lab-[a-z0-9-]{1,32}` name. This internal mode alone never boots anything. It shows the target and a fixed offline session: 2 vCPUs, 4 GiB RAM, D3D11, local input, 60 minutes, no automatic restarts.
+
+**Start** is enabled only when the exact name has a populated 64 GiB sparse disk, its storage target is met and at least 6144 MiB of RAM is available. Refresh updates eligibility. Click **Start**, press `Alt+S`, or focus it and press `Space` to recheck and approve. Enter never approves. Only approval prints `MORPH_START_V1 <vm-name>` followed by one newline. Escape or closing the window cancels successfully with no stdout. The supervisor remains responsible for launch checks and starting the VM.

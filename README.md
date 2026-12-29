@@ -21,7 +21,7 @@ MORPH is an **experimental, source-only** toolkit for running ARM64 virtual mach
 | Win32 keyboard and mouse, fullscreen, hardware D3D11/DXGI host presentation | Sluggish interaction at 800×600. No guest Direct3D acceleration or physical GPU passthrough. |
 | Experimental USB CDC-NCM Ethernet with opt-in IPv4 NAT | Offline by default. DNS and web requests can be inconsistent. |
 
-The [VM manager](docs/manager.md) is read-only. [Two-way text sharing](docs/graphics/text-paste.md) has synthetic tests, not end-to-end guest verification. There is **no installer or downloadable VM**, and no established near-native performance benchmark.
+The [VM manager](docs/manager.md) is read-only by default. A separate [desktop supervisor](docs/desktop-session.md) offers a Start button for an already installed, pinned lab VM. [Two-way text sharing](docs/graphics/text-paste.md) has synthetic tests, not end-to-end guest verification. There is **no installer or downloadable VM**, and no established near-native performance benchmark.
 
 ## Offline demo
 

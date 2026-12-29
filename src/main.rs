@@ -654,7 +654,7 @@ fn run() -> Result<(), String> {
         }
         Some("qemu-check") if args.len() == 2 => qemu_check(Path::new(&args[1])),
         Some("storage-report") if args.len() == 1 => storage::usage::report(),
-        Some("manager") if args.len() == 1 => manager::run(),
+        Some("manager") => manager::run(&args[1..]),
         Some("disk-info") if args.len() == 2 => {
             storage::dynamic::inspect(args[1].to_str().ok_or("Invalid VM name")?)
         }
