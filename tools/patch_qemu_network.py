@@ -290,7 +290,10 @@ def windows_poll(source):
     start = source.index('static int pollfds_fill(GArray *pollfds')
     end = source.index('static int os_host_main_loop_wait', start)
     helper = Path(__file__).with_name('morph_win_poll.inc').read_text(encoding='utf-8')
-    source = source[:start] + helper + '\n' + source[end:]
+    # QEMU's getpeername macro takes CRT descriptors; libslirp 4.9 passes
+    # full-width native SOCKETs, just like select() here.
+    source = (source[:start] + '#pragma push_macro("getpeername")\n#undef getpeername\n'
+              + helper + '#pragma pop_macro("getpeername")\n\n' + source[end:])
     start = source.index('    static struct timeval tv0;', start)
     source = source[:start] + source[source.index('\n    g_main_context_acquire(context);', start):]
     start = source.index('    FD_ZERO(&rfds);', start)
