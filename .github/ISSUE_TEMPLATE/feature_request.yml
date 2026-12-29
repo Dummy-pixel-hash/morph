@@ -1,0 +1,26 @@
+name: Feature request
+description: Describe a Windows-on-ARM use case and a way to check success.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Review the [roadmap](https://github.com/Dummy-pixel-hash/morph/blob/main/ROADMAP.md) and existing requests first. Do not include private data, guest artifacts or security findings.
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Include the relevant platform, current limitation and any workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Proposed behavior and alternatives
+      description: What would a minimal useful change look like? How could someone verify it?
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Tradeoffs
+      description: Consider new dependencies, guest access to host resources, persistent data and recovery.

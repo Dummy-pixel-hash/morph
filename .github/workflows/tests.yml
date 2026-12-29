@@ -1,0 +1,22 @@
+name: Offline unit tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust launcher tests
+        run: cargo test --locked --offline
+      - name: Python fixtures and controller tests
+        run: python -B -m unittest discover -s tools -v
