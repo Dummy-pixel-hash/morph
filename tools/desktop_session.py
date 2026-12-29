@@ -10,6 +10,7 @@ import sys
 from types import SimpleNamespace
 import uuid
 
+import desktop_options as options
 import engine_upgrade as engine
 import lab_prerequisites as inputs
 import system_boot_lab as lab
@@ -34,8 +35,16 @@ def load_profile(path, expected):
         raw = stream.read(16385)
     require(0 < len(raw) <= 16384 and digest(raw) == pin(expected), 'Desktop profile pin mismatch')
     obj = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
-    require(isinstance(obj, dict) and set(obj) == FIELDS and obj['schema'] == 'MORPH-DESKTOP-1',
-            'Unexpected desktop profile schema')
+    require(isinstance(obj, dict), 'Expected desktop profile object')
+    if obj.get('schema') == 'MORPH-DESKTOP-2':
+        require(set(obj) == FIELDS | {'network_capability', 'clipboard_helper_pin'},
+                'Unexpected desktop profile schema')
+        require(obj['network_capability'] in ('ncm', 'off'), 'Invalid network capability')
+        if obj['clipboard_helper_pin'] != 'off':
+            pin(obj['clipboard_helper_pin'])
+    else:
+        require(set(obj) == FIELDS and obj.get('schema') == 'MORPH-DESKTOP-1',
+                'Unexpected desktop profile schema')
     require(all(isinstance(value, str) and value and not any(ord(ch) < 32 for ch in value)
                 for value in obj.values()), 'Expected nonempty text fields')
     require(re.fullmatch(r'win11-lab-[a-z0-9-]{1,32}', obj['vm']), 'Invalid system VM name')
@@ -71,34 +80,60 @@ def review(profile):
     inputs.worker_package(profile.worker, profile.worker_pin)
     verify_image(inputs.local(profile.firmware), CODE)
     verify_image(inputs.local(profile.vars), ENROLLED)
-    system_graphics.check_build(profile.qemu, True, True)
+    optional = profile.schema == 'MORPH-DESKTOP-2'
+    clipboard = optional and profile.clipboard_helper_pin != 'off'
+    system_graphics.check_build(profile.qemu, True, True, clipboard=clipboard)
+    if optional:
+        # A marker is only a compatibility check on an already pinned launcher.
+        require(b'menu=on,splash-time=10000' in profile.morph.read_bytes(),
+                'Launcher lacks the firmware menu')
+        if profile.network_capability == 'ncm':
+            lab.system_network.check_network_bundle(profile.qemu, profile.manifest, 'ncm')
+        if clipboard:
+            helper = inputs.local(profile.qemu.parent.parent/'guest-tools'/'MORPHCLP.EXE')
+            program = engine.read_small(helper, 512 * 1024)
+            lab.clipboard_tools.make_image(program, profile.clipboard_helper_pin)
     return vm
 
 
-def approved(manager, manager_pin, name):
+def approved(manager, manager_pin, profile, preferences):
     # Never parse display text, shell commands, or a selected index into a VM name.
     require(manager.is_absolute() and manager.name == 'morph.exe', 'Expected the native manager')
+    name = profile.vm
+    command = [manager, 'manager', '--select-start', name]
+    if preferences is not None:
+        hints = options.saved(profile, preferences)
+        command = [manager, 'manager', '--select-options', name, options.capabilities(profile), *hints.fields()]
     with engine.locked_file(inputs.local(manager)):
         inputs.launcher(manager, manager_pin)
-        result = subprocess.run([manager, 'manager', '--select-start', name], stdin=subprocess.DEVNULL,
+        result = subprocess.run(command, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=manager.parent,
                                 creationflags=subprocess.CREATE_NO_WINDOW, timeout=900)
     require(result.returncode == 0, 'Manager failed')
     if not result.stdout:
-        return False
+        return None
+    if preferences is not None:
+        return options.response(profile, result.stdout)
     token = f'MORPH_START_V1 {name}'.encode('ascii')
     require(result.stdout in (token + b'\n', token + b'\r\n'), 'Unexpected manager response')
-    return True
+    return options.Selection()
 
 
-def session_args(profile, vm, directory):
-    # One bounded session; neither a profile nor the manager can override policy.
+def session_args(profile, vm, directory, choice=options.Selection()):
+    # Only capabilities approved for this exact session reach the controller.
+    if profile.schema == 'MORPH-DESKTOP-2':
+        choice = options.validate(profile, *choice.fields(), str(int(choice.remember)))
+    else:
+        require(choice == options.Selection(), 'Offline profile cannot request desktop options')
     return SimpleNamespace(morph=profile.morph, morph_pin=profile.morph_pin, qemu=profile.qemu,
                            manifest=profile.manifest, worker=profile.worker, worker_pin=profile.worker_pin,
                            firmware=profile.firmware, vars=profile.vars, handoff=profile.handoff,
                            vm=vm, engine_receipt=profile.engine_receipt, capture_dir=directory,
-                           iso=None, optical_ref=None, optical_pin=None, network='off', adapter=None,
-                           shared_clipboard=False, clipboard_helper_pin=None, firmware_menu=False,
+                           iso=None, optical_ref=None, optical_pin=None,
+                           network='nat' if choice.internet else 'off', adapter='ncm' if choice.internet else None,
+                           shared_clipboard=choice.clipboard,
+                           clipboard_helper_pin=profile.clipboard_helper_pin if choice.clipboard else None,
+                           firmware_menu=choice.mode != 'default',
                            native_view=True, native_d3d11=True, native_input=True, interactive=False,
                            graphics_stats=True, profile=False, maximum_seconds=3600, max_restarts=0)
 
@@ -111,7 +146,9 @@ def run(args):
         return 'Profile, artifacts and Setup binding match. No VM started. Resources not checked.'
     require(args.manager is not None and args.manager_pin, 'A pinned manager is required')
     lab.preflight()
-    if not approved(args.manager, args.manager_pin, profile.vm):
+    preferences = options.preference_path(args) if profile.schema == 'MORPH-DESKTOP-2' else None
+    choice = approved(args.manager, args.manager_pin, profile, preferences)
+    if choice is None:
         return 'Cancelled. No VM started.'
     # Don't keep the manager alive during preflight. A formerly valid profile
     # must not start after an operator switches bindings or changes the file.
@@ -119,22 +156,26 @@ def run(args):
     require(load_profile(args.profile, args.profile_pin) == profile, 'Desktop profile changed')
     with engine.locked_file(inputs.local(profile.morph)), engine.locked_file(inputs.local(profile.handoff)):
         require(review(profile) == vm, 'Target changed while the manager was open')
-        return start(profile, vm)
+        return start(profile, vm, choice, preferences)
 
 
-def start(profile, vm):
+def start(profile, vm, choice, preferences):
     target = inputs.local(ROOT/'target', directory=True)
     parent = target/'desktop-sessions'
     directory = parent/('desktop-' + uuid.uuid4().hex)
-    attempt = session_args(profile, vm, directory)
+    attempt = session_args(profile, vm, directory, choice)
     allocated = lab.disk_allocation(attempt)
     require(0 < allocated <= lab.CAPACITY and lab.check_resources(vm, allocated, interactive=True),
             'Desktop resources unavailable')
     parent.mkdir(mode=0o700, exist_ok=True)
     inputs.local(parent, directory=True)
+    if preferences is not None:
+        options.store(profile, preferences, choice)
     # The existing controller owns all exit handling, VM lock, encrypted TPM,
     # storage checks and job limits. The manager never constructs QEMU options.
     with directory.with_suffix('.log').open('x', encoding='utf-8') as log, redirect_stdout(log):
+        if attempt.firmware_menu:
+            print(f'Firmware setup requested: select {choice.mode} manually. No mode was forced.', flush=True)
         record = lab.run(attempt)
     if record.get('guest_shutdown') is True:
         return 'Windows shut down.'

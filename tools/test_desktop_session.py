@@ -65,6 +65,108 @@ class DesktopSessionTests(unittest.TestCase):
         self.gui.assert_not_called()
         self.run_vm.assert_not_called()
 
+    def options_profile(self, **overrides):
+        self.config.update(schema='MORPH-DESKTOP-2', network_capability='ncm', clipboard_helper_pin='1'*64)
+        self.config.update(overrides)
+        self.save()
+        return self.load()
+
+    def test_options_profile_is_not_a_saved_launch_command(self):
+        for bad in (dict(network_capability='nat'), dict(clipboard_helper_pin='on'),
+                    dict(network='nat'), dict(resolution='1920x1080'), dict(shared_clipboard=True)):
+            original = self.config.copy()
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.options_profile(**bad)
+            self.config = original
+        self.save()
+        offline = self.load()
+        with self.assertRaises(ValueError):
+            desktop.session_args(offline, self.vm, self.root, desktop.options.Selection(internet=True))
+        self.options_profile()
+        for field in ('network_capability', 'clipboard_helper_pin'):
+            incomplete = self.config.copy()
+            del incomplete[field]
+            self.save(json.dumps(incomplete).encode())
+            with self.assertRaises(ValueError):
+                self.load()
+
+    def test_separate_session_choices_and_firmware_request(self):
+        profile = self.options_profile()
+        for mode in desktop.options.MODES:
+            for net, clip in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                token = f'MORPH_START_V2 {self.name} {mode} {net} {clip} 0\r\n'.encode()
+                choice = desktop.options.response(profile, token)
+                a = desktop.session_args(profile, self.vm, self.root, choice)
+                self.assertEqual((a.network, a.adapter), ('nat', 'ncm') if net else ('off', None))
+                self.assertIs(a.shared_clipboard, bool(clip))
+                self.assertEqual(a.clipboard_helper_pin, '1'*64 if clip else None)
+                cmd = desktop.lab.binary_recipe(a, (11, 12), [])
+                self.assertEqual(cmd.count('--experimental-firmware-menu'), int(mode != 'default'))
+                self.assertEqual((a.iso, a.maximum_seconds, a.max_restarts), (None, 3600, 0))
+                self.assertNotIn('--diagnostic-tcg', cmd)
+
+    def test_reject_wrong_version_target_or_capabilities(self):
+        profile = self.options_profile(network_capability='off', clipboard_helper_pin='off')
+        token = f'MORPH_START_V2 {self.name} default 0 0 0\n'.encode()
+        self.assertEqual(desktop.options.response(profile, token), desktop.options.Selection())
+        for bad in (token*2, token[:-1], token.replace(b'check', b'other'), token.replace(b'V2', b'V1'),
+                    token.replace(b'default', b'1920x1080'), token.replace(b'default', b'--network'),
+                    token.replace(b'0 0 0', b'1 0 0'), token.replace(b'0 0 0', b'0 1 0'),
+                    token.replace(b'0 0 0', b'0 0 2'), token+b'\x00'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                desktop.options.response(profile, bad)
+
+    def test_prefs_are_per_profile_bounded_and_never_authorize_sharing(self):
+        profile = self.options_profile()
+        path = desktop.options.preference_path(self.args)
+        self.assertFalse(path.exists())
+        consent = desktop.options.Selection('1024x768', True, True, True)
+        desktop.options.store(profile, path, consent)
+        self.assertEqual(path.read_bytes(), b'MORPH_PREFS_V1 1024x768 1 1\n')
+        self.assertEqual(desktop.options.saved(profile, path).fields(), consent.fields())
+        self.assertFalse(desktop.session_args(profile, self.vm, self.root).shared_clipboard)
+        self.options_profile(network_capability='off')
+        self.assertNotEqual(path, desktop.options.preference_path(self.args))
+        desktop.options.store(profile, path, desktop.options.Selection('800x600', True))
+        self.assertEqual(desktop.options.saved(profile, path), desktop.options.Selection())
+        for bad in (b'MORPH_PREFS_V1 1920x1080 1 1\n', b'MORPH_PREFS_V1 default 1 1\nextra', b'x'*1024):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                desktop.options.store(profile, path, consent)
+            self.assertEqual(path.read_bytes(), bad)
+        alias = self.root/'other'
+        alias.hardlink_to(path)
+        with self.assertRaises(desktop.inputs.Blocked):
+            desktop.options.saved(profile, path)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows UI gate')
+    def test_v2_hints_cancel_and_independent_new_consent(self):
+        self.simulate()
+        self.options_profile()
+        path = desktop.options.preference_path(self.args)
+        self.gui.return_value.stdout = f'MORPH_START_V2 {self.name} 1024x768 1 1 1\n'.encode()
+        self.resources.return_value = False
+        with self.assertRaisesRegex(ValueError, 'unavailable'):
+            desktop.run(self.args)
+        self.assertFalse(path.exists())
+        self.run_vm.assert_not_called()
+        self.resources.return_value = True
+        desktop.run(self.args)
+        self.assertEqual(self.gui.call_args.args[0][2:], ['--select-options', self.name, '11', 'default', '0', '0'])
+        attempt = self.run_vm.call_args.args[0]
+        self.assertTrue(attempt.shared_clipboard and attempt.firmware_menu and attempt.network == 'nat')
+        self.gui.return_value.stdout = b''
+        self.assertIn('Cancelled', desktop.run(self.args))
+        self.assertEqual(self.gui.call_args.args[0][2:], ['--select-options', self.name, '11', '1024x768', '1', '1'])
+        self.assertEqual(path.read_bytes(), b'MORPH_PREFS_V1 1024x768 1 1\n')
+        self.run_vm.assert_called_once()
+        self.gui.return_value.stdout = f'MORPH_START_V2 {self.name} default 0 0 0\n'.encode()
+        desktop.run(self.args)
+        attempt = self.run_vm.call_args.args[0]
+        self.assertFalse(attempt.shared_clipboard or attempt.clipboard_helper_pin or attempt.firmware_menu)
+        self.assertEqual((attempt.network, attempt.adapter), ('off', None))
+        self.assertEqual(path.read_bytes(), b'MORPH_PREFS_V1 default 0 0\n')
+
     def test_policy_and_binary_recipe(self):
         a = desktop.session_args(self.load(), self.vm, self.root/'new')
         self.assertIsNone(a.iso)

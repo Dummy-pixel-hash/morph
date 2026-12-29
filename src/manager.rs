@@ -1,4 +1,6 @@
 //! Native inventory and optional start consent. Never boots or opens guest data streams.
+mod options;
+
 use crate::resources::available_memory_mib;
 use crate::storage::{
     SYSTEM_RESERVE_BYTES, is_system_lab,
@@ -24,18 +26,21 @@ const APPROVED: isize = 104;
 // Matches VIEWER_START_MIB in tools/system_boot_lab.py, not the headless gate.
 const DESKTOP_LAB_RAM_MIB: u64 = 6144;
 
+fn valid_target(name: &str) -> bool {
+    is_system_lab(Path::new(name))
+        && name.strip_prefix("win11-lab-").is_some_and(|suffix| {
+            (1..=32).contains(&suffix.len())
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
 fn parse_target(args: &[OsString]) -> Result<Option<&str>, String> {
     match args {
         [] => return Ok(None),
         [flag, name] if flag == "--select-start" => {
-            if let Some(name) = name.to_str()
-                && is_system_lab(Path::new(name))
-                && let Some(suffix) = name.strip_prefix("win11-lab-")
-                && (1..=32).contains(&suffix.len())
-                && suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
+            if let Some(name) = name.to_str().filter(|name| valid_target(name)) {
                 return Ok(Some(name));
             }
         }
@@ -288,39 +293,72 @@ const STATIC: u16 = 0x82;
 // each item start on a DWORD boundary. The dialog manager gives all controls
 // the same font, keyboard navigation, and native accessibility support.
 #[repr(align(4))]
-struct Template([u16; 256]);
+struct Template<const N: usize>([u16; N]);
 
-fn template(select: bool) -> Template {
+type Control<'a> = (i32, u16, &'a str, u32, u32, [u16; 4]);
+
+fn dialog_template<const N: usize>(
+    caption: &str,
+    style: u32,
+    width: u16,
+    height: u16,
+    controls: &[Control<'_>],
+) -> Template<N> {
+    let words = |value: u32| [value as u16, (value >> 16) as u16];
+    let mut data = Vec::from(words(style));
+    data.extend([0, 0, controls.len() as u16, 0, 0, width, height, 0, 0]);
+    data.extend(caption.encode_utf16().chain(Some(0)));
+    data.push(9); // Segoe UI, points
+    data.extend("Segoe UI\0".encode_utf16());
+    for &(id, class, label, style, extended, rect) in controls {
+        if data.len() % 2 != 0 {
+            data.push(0);
+        }
+        data.extend(words(WS_CHILD | WS_VISIBLE | style));
+        data.extend(words(extended));
+        data.extend(rect);
+        data.extend([id as u16, 0xFFFF, class]);
+        data.extend(label.encode_utf16());
+        data.extend([0, 0]); // title terminator, no creation data
+    }
+    let mut template = Template([0; N]);
+    template.0[..data.len()].copy_from_slice(&data);
+    template
+}
+
+fn template(select: bool) -> Template<256> {
     let mut controls = vec![
-        (HEADROOM, STATIC, "", 0, 0),
-        (LABEL, STATIC, "&Managed virtual machines", 0, 0),
+        (HEADROOM, STATIC, "", 0, 0, [0; 4]),
+        (LABEL, STATIC, "&Managed virtual machines", 0, 0, [0; 4]),
         (
             INVENTORY,
             EDIT,
             "",
             WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
             WS_EX_CLIENTEDGE,
+            [0; 4],
         ),
-        (STATUS, STATIC, "", 0, 0),
+        (STATUS, STATIC, "", 0, 0, [0; 4]),
         (
             REFRESH,
             BUTTON,
             "&Refresh",
             WS_TABSTOP | BS_DEFPUSHBUTTON,
             0,
+            [0; 4],
         ),
     ];
     if select {
-        controls.push((SESSION, STATIC, "", 0, 0));
+        controls.push((SESSION, STATIC, "", 0, 0, [0; 4]));
         controls.push((
             START,
             BUTTON,
             "&Start",
             WS_TABSTOP | 0x08000000, /* WS_DISABLED */
             0,
+            [0; 4],
         ));
     }
-    let words = |value: u32| [value as u16, (value >> 16) as u16];
     let style = WS_POPUP
         | WS_CAPTION
         | WS_SYSMENU
@@ -329,34 +367,13 @@ fn template(select: bool) -> Template {
         | WS_MAXIMIZEBOX
         | DS_CENTER
         | DS_SETFONT;
-    let mut data = Vec::from(words(style));
-    data.extend([
-        0,
-        0,
-        controls.len() as u16,
-        0,
-        0,
+    dialog_template(
+        "MORPH VM Manager",
+        style,
         322,
         if select { 260 } else { 205 },
-        0,
-        0,
-    ]);
-    data.extend("MORPH VM Manager\0".encode_utf16());
-    data.push(9); // Segoe UI, points
-    data.extend("Segoe UI\0".encode_utf16());
-    for (id, class, label, style, extended) in controls {
-        if data.len() % 2 != 0 {
-            data.push(0);
-        }
-        data.extend(words(WS_CHILD | WS_VISIBLE | style));
-        data.extend(words(extended));
-        data.extend([0, 0, 0, 0, id as u16, 0xFFFF, class]);
-        data.extend(label.encode_utf16());
-        data.extend([0, 0]); // title terminator, no creation data
-    }
-    let mut template = Template([0; 256]);
-    template.0[..data.len()].copy_from_slice(&data);
-    template
+        &controls,
+    )
 }
 
 fn selecting(window: Window) -> bool {
@@ -537,6 +554,9 @@ extern "system" fn dialog_proc(
 }
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
+    if args.first().is_some_and(|arg| arg == "--select-options") {
+        return options::run(args);
+    }
     let target = parse_target(args)?;
     let template = template(target.is_some());
     TARGET.set(target.map(str::to_owned));
@@ -560,7 +580,11 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             io::Error::last_os_error()
         ));
     }
-    if let Some(signal) = approval_signal(target, result) {
+    emit_signal(approval_signal(target, result))
+}
+
+fn emit_signal(signal: Option<String>) -> Result<(), String> {
+    if let Some(signal) = signal {
         let mut output = io::stdout().lock();
         output
             .write_all(signal.as_bytes())

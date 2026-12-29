@@ -6,9 +6,18 @@
 
 Open the supervisor with the reviewed arguments below, or save that command in a private shortcut. Check the VM name, then choose **Start**. If the button is disabled, check RAM and disk headroom, close unused applications and choose **Refresh**. Escape or closing the manager cancels. The dialog times out after 15 minutes. A successful click closes the manager before the Python controller performs final checks.
 
-This profile has **no network or clipboard**, two ARM64 vCPUs, 4 GiB guest RAM, D3D11 presentation, focused input and a 60-minute limit. Use **Start → Power → Shut down** inside Windows before the deadline. A guest restart ends this session; start again manually. Closing the viewer twice is a forced stop, not a Windows shutdown. Keep the supervisor running until Windows exits.
+Both profiles start with **networking and clipboard sharing off**, two ARM64 vCPUs, 4 GiB guest RAM, D3D11 presentation, focused input and a 60-minute limit. The original V1 profile stays offline. V2 offers [Start options](#start-options). Use **Start → Power → Shut down** inside Windows before the deadline. A guest restart ends this session; start again manually. Closing the viewer twice is a forced stop, not a Windows shutdown. Keep the supervisor running until Windows exits.
 
 A supervised disk-only trial on December 29 reached the first D3D11 frame and armed local input. The storage watchdog then stopped the VM when free space fell below the 20 GiB host reserve. This was not a clean Windows shutdown or a verified desktop login. The check before launch does not reserve space: leave headroom for other host activity. No clipboard or network options are inherited from other desktop sessions.
+
+## Start options
+
+Only the V2 manager presents these controls. They apply to the named VM on the next supervised Start, not to an already running guest.
+
+- **Preferred firmware resolution**: leave **Firmware default** to keep the current guest setting. Choosing 640×480, 800×600 or 1024×768 requests a ten-second firmware menu on this start. It does **not** write a resolution into the installed firmware. Focus the viewer, press **Esc** or **F2** at startup and follow the [firmware instructions](graphics/widescreen.md#pick-a-firmware-mode-on-a-later-authorized-boot). After saving a mode in firmware, return the manager to **Firmware default** to skip the menu. Fullscreen (`Ctrl+Alt+Enter`) only scales the image. 1080p requires separate firmware qualification.
+- **Allow Internet**: attaches one [CDC-NCM adapter with outbound IPv4 NAT](network-lab.md). Reachable LAN and VPN services may also be accessible. No port forwarding. Unchecked means no virtual NIC.
+- **Allow two-way clipboard**: offers the USB text device and a pinned read-only helper. In Windows, open **This PC → MORPH TOOLS → SHARE.EXE**. Approve in the guest and on the host. On older viewers, right-click the viewer title bar and choose **Share text both ways…**. Wait for **Text sharing ON** before copying new text. [Limits and troubleshooting](graphics/text-paste.md). This is independent of networking.
+- **Remember these options**: saves the resolution selection and hints about previously checked sharing options in a private `morph-<profile-pin>.prefs` beside the profile, after approval and resource checks. Both sharing boxes still start unchecked. Starting with **Remember** unchecked clears previous hints. Cancel changes nothing. A new profile digest starts fresh. This file is not an authorization token or a source of launch arguments.
 
 ## One-time local setup
 
@@ -33,6 +42,8 @@ Create a private UTF-8 JSON file outside the repository. Replace every example v
   "engine_receipt": "ACTIVE_APPROVED_UPGRADE_RECEIPT_SHA256"
 }
 ```
+
+For an options-capable profile, make a **separate** copy with `"schema": "MORPH-DESKTOP-2"` and two additional required fields: `"network_capability": "ncm"` or `"off"`, and `"clipboard_helper_pin"` set to the independently reviewed SHA-256 of the sibling `guest-tools/MORPHCLP.EXE` or `"off"`. These are capabilities, not defaults. V2 requires a launcher with the firmware-menu option. Enabled capabilities are validated during profile review; a missing package or incorrect pin fails the review rather than falling back. Use the matching V2 manager pin and a separate private shortcut. Never edit the pinned V1 file in place.
 
 Use the original ISO Setup result, **not** a disk-only result. `vars` is the enrolled template, never the VM's writable flash. Obtain the [component pins](lab-prerequisites.md) and receipt from trusted build and transition records. Review the profile's exact bytes and store its digest and the manager executable digest independently. Do not calculate fresh expected values on every start. Keep the profile, command and logs private.
 
