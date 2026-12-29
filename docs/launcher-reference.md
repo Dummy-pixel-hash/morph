@@ -13,7 +13,7 @@
 
 ## What a clone does not contain
 
-These are source references for the desktop profile, not guaranteed rebuilds of the historical binaries. Defaults in the manual workflows select other variants. Build dependencies and toolchain versions also matter.
+These are source references for the desktop profile, not guaranteed rebuilds of the historical binaries. Defaults in the manual workflows select other variants. Build dependencies and toolchain versions also matter. Use the [offline prerequisites checklist](lab-prerequisites.md) before running any lab commands.
 
 | Input | Recipe and expected layout |
 | --- | --- |
