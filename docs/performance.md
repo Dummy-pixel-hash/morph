@@ -15,6 +15,8 @@ The [desktop proof of concept](proof-of-concept.md) reached Windows 11 and loade
 
 Physical device assignment is later research, not a prerequisite for display or networking.
 
+Use the [offline comparison tool](desktop-comparison.md) to check two finalized sessions for configuration differences, pauses, missing evidence and resource stops before interpreting their measurements.
+
 ## A4: live launcher log reads
 
 The controller scans newly appended launcher stderr for storage, TPM transport, display and network markers. It reads in blocks of at most 16 KiB and keeps marker state rather than the transcript. An unchanged log costs zero bytes on this scan; for example, 100 unchanged polls of an 8 MiB log avoid 800 MiB of reads into Python, not necessarily 800 MiB of physical disk I/O. The launcher owns the append-only log. Admission and final reporting still read the full log. A TPM transport failure found at shutdown vetoes a restart even if the process exited between polls.
