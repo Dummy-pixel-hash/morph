@@ -1,0 +1,45 @@
+name: Bug report
+description: Report an unexpected result in a build, test or authorized lab run.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Public report. For vulnerabilities, stop and read [SECURITY.md](https://github.com/Dummy-pixel-hash/morph/blob/main/SECURITY.md). No images, raw logs, paths, account details, guest state, clipboard data or secrets.
+  - type: input
+    id: revision
+    attributes:
+      label: MORPH commit or tag
+    validations:
+      required: true
+  - type: dropdown
+    id: context
+    attributes:
+      label: Execution path
+      options:
+        - Build or offline test
+        - Launcher or manager without a guest
+        - WHPX hardware run
+        - Explicit software emulation
+        - Other or unknown
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Host OS, build, CPU architecture and relevant tool versions
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal steps and frequency
+      description: Replace private paths and values with placeholders. Do not rerun risky steps for this report.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Include only the smallest sanitized error or counter needed to explain the difference.
+    validations:
+      required: true

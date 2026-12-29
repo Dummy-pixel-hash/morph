@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="780" viewBox="0 0 1200 780" role="img" aria-labelledby="title">
+<title id="title">MORPH identity: header, monochrome, app icon, colors and size tests</title>
+<rect x="0" y="0" width="1200" height="780" rx="0" fill="#F5F5ED"/>
+<rect x="0" y="285" width="1200" height="280" rx="0" fill="#111D22"/>
+<text x="56" y="54" font-family="Consolas, monospace" font-size="18" font-weight="400" fill="#111D22">MORPH    /    VISUAL IDENTITY</text>
+<text x="956" y="54" font-family="Consolas, monospace" font-size="18" font-weight="400" fill="#C6380B">SPLIT REGISTER</text>
+<rect x="56" y="78" width="1088" height="1" rx="0" fill="#BAC2BC"/>
+<g transform="translate(49 115) scale(1.43)">
+<path fill="#C6380B" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#111D22" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+<g transform="translate(116 22) scale(1)">
+<g fill="#111D22" fill-rule="evenodd">
+<path d="M0 52V0H11L28 25 45 0H56V52H45V18L28 43 11 18V52Z"/>
+<path d="M87 -1H97Q117 -1 117 19V33Q117 53 97 53H87Q67 53 67 33V19Q67 -1 87 -1ZM88 9Q78 9 78 20V32Q78 43 88 43H96Q106 43 106 32V20Q106 9 96 9Z"/>
+<path d="M128 52V0H156Q174 0 174 17Q174 29 163 33L177 52H163L151 35H139V52ZM139 10V25H155Q163 25 163 17.5Q163 10 155 10Z"/>
+<path d="M186 52V0H213Q232 0 232 18Q232 36 213 36H197V52ZM197 10V26H212Q221 26 221 18Q221 10 212 10Z"/>
+<path d="M242 52V0H253V21H278V0H289V52H278V31H253V52Z"/>
+</g>
+</g>
+</g>
+<g transform="translate(776 147) scale(0.73)">
+<path fill="#111D22" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#111D22" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+<g transform="translate(116 22) scale(1)">
+<g fill="#111D22" fill-rule="evenodd">
+<path d="M0 52V0H11L28 25 45 0H56V52H45V18L28 43 11 18V52Z"/>
+<path d="M87 -1H97Q117 -1 117 19V33Q117 53 97 53H87Q67 53 67 33V19Q67 -1 87 -1ZM88 9Q78 9 78 20V32Q78 43 88 43H96Q106 43 106 32V20Q106 9 96 9Z"/>
+<path d="M128 52V0H156Q174 0 174 17Q174 29 163 33L177 52H163L151 35H139V52ZM139 10V25H155Q163 25 163 17.5Q163 10 155 10Z"/>
+<path d="M186 52V0H213Q232 0 232 18Q232 36 213 36H197V52ZM197 10V26H212Q221 26 221 18Q221 10 212 10Z"/>
+<path d="M242 52V0H253V21H278V0H289V52H278V31H253V52Z"/>
+</g>
+</g>
+</g>
+<g transform="translate(49 354) scale(1.43)">
+<path fill="#FF6336" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#F5F5ED" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+<g transform="translate(116 22) scale(1)">
+<g fill="#F5F5ED" fill-rule="evenodd">
+<path d="M0 52V0H11L28 25 45 0H56V52H45V18L28 43 11 18V52Z"/>
+<path d="M87 -1H97Q117 -1 117 19V33Q117 53 97 53H87Q67 53 67 33V19Q67 -1 87 -1ZM88 9Q78 9 78 20V32Q78 43 88 43H96Q106 43 106 32V20Q106 9 96 9Z"/>
+<path d="M128 52V0H156Q174 0 174 17Q174 29 163 33L177 52H163L151 35H139V52ZM139 10V25H155Q163 25 163 17.5Q163 10 155 10Z"/>
+<path d="M186 52V0H213Q232 0 232 18Q232 36 213 36H197V52ZM197 10V26H212Q221 26 221 18Q221 10 212 10Z"/>
+<path d="M242 52V0H253V21H278V0H289V52H278V31H253V52Z"/>
+</g>
+</g>
+</g>
+<rect x="760" y="318" width="213" height="213" rx="16" fill="#263439"/>
+<g transform="translate(782 340) scale(0.33)">
+<rect x="0" y="0" width="512" height="512" rx="108" fill="#111D22"/>
+<g transform="translate(40 40) scale(4.5)">
+<path fill="#FF6336" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#F5F5ED" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+</g>
+<g transform="translate(1000 365) scale(1.25)">
+<path fill="#F5F5ED" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#F5F5ED" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+<rect x="56" y="628" width="168" height="62" rx="0" fill="#111D22"/>
+<rect x="57" y="629" width="166" height="60" rx="0" fill="#111D22"/>
+<text x="56" y="727" font-family="Consolas, monospace" font-size="19" font-weight="400" fill="#111D22">#111D22</text>
+<rect x="246" y="628" width="168" height="62" rx="0" fill="#111D22"/>
+<rect x="247" y="629" width="166" height="60" rx="0" fill="#F5F5ED"/>
+<text x="246" y="727" font-family="Consolas, monospace" font-size="19" font-weight="400" fill="#111D22">#F5F5ED</text>
+<rect x="436" y="628" width="168" height="62" rx="0" fill="#111D22"/>
+<rect x="437" y="629" width="166" height="60" rx="0" fill="#C6380B"/>
+<text x="436" y="727" font-family="Consolas, monospace" font-size="19" font-weight="400" fill="#111D22">#C6380B</text>
+<rect x="626" y="628" width="168" height="62" rx="0" fill="#111D22"/>
+<rect x="627" y="629" width="166" height="60" rx="0" fill="#FF6336"/>
+<text x="626" y="727" font-family="Consolas, monospace" font-size="19" font-weight="400" fill="#111D22">#FF6336</text>
+<text x="858" y="645" font-family="Consolas, monospace" font-size="18" font-weight="400" fill="#111D22">SYMBOL   /   64  32  16</text>
+<g transform="translate(856 667) scale(0.666667)">
+<path fill="#C6380B" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#111D22" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+<g transform="translate(971 699) scale(0.333333)">
+<path fill="#C6380B" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#111D22" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+<g transform="translate(1054 715) scale(0.166667)">
+<path fill="#C6380B" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#111D22" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+</svg>

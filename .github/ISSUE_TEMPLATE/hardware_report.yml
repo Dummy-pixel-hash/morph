@@ -1,0 +1,51 @@
+name: ARM64 hardware report
+description: Compare timer controls or share a sanitized WHPX observation, including negative results.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use only authorized results. The [timer comparison](https://github.com/Dummy-pixel-hash/morph/blob/main/docs/whp-timer-reproducer.md#reproduce) uses 072c728, not current main. No private paths, machine IDs, images, raw logs, state or keys. For vulnerabilities see [SECURITY.md](https://github.com/Dummy-pixel-hash/morph/blob/main/SECURITY.md).
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU model (no serial number)
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows edition and build
+    validations:
+      required: true
+  - type: input
+    id: whp
+    attributes:
+      label: WinHvPlatform.dll version
+      description: Enter unknown if unavailable.
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Exact MORPH commit tested
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Commands and sanitized observations
+      description: |
+        For each timer mode give only PASS and MMIO run latency lines or a sanitized error. PASS means completion, not normal latency. Mark untested modes explicitly.
+      placeholder: |
+        --batched:
+        --host-pended-ppi:
+        --one-then-poll:
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: interpretation
+    attributes:
+      label: Expected vs observed, repeats and differences from the reference
+    validations:
+      required: true

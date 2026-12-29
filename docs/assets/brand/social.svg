@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="title">
+<title id="title">MORPH — experimental ARM64 virtualization on Windows</title>
+<rect x="0" y="0" width="1200" height="630" rx="0" fill="#111D22"/>
+<g transform="translate(76 73) scale(1.06)">
+<g fill="#F5F5ED" fill-rule="evenodd">
+<path d="M0 52V0H11L28 25 45 0H56V52H45V18L28 43 11 18V52Z"/>
+<path d="M87 -1H97Q117 -1 117 19V33Q117 53 97 53H87Q67 53 67 33V19Q67 -1 87 -1ZM88 9Q78 9 78 20V32Q78 43 88 43H96Q106 43 106 32V20Q106 9 96 9Z"/>
+<path d="M128 52V0H156Q174 0 174 17Q174 29 163 33L177 52H163L151 35H139V52ZM139 10V25H155Q163 25 163 17.5Q163 10 155 10Z"/>
+<path d="M186 52V0H213Q232 0 232 18Q232 36 213 36H197V52ZM197 10V26H212Q221 26 221 18Q221 10 212 10Z"/>
+<path d="M242 52V0H253V21H278V0H289V52H278V31H253V52Z"/>
+</g>
+</g>
+<g transform="translate(750 39) scale(4.6)">
+<path d="M6 84V12H24L44 32 27 49V72L15 84ZM33 51 72 12H90V72L78 84H69V45L48 66Z" fill="none" stroke="#58676A" stroke-width="0.38"/></g>
+<g transform="translate(732 57) scale(4.6)">
+<path d="M6 84V12H24L44 32 27 49V72L15 84ZM33 51 72 12H90V72L78 84H69V45L48 66Z" fill="none" stroke="#58676A" stroke-width="0.38"/></g>
+<g transform="translate(714 75) scale(4.6)">
+<path d="M6 84V12H24L44 32 27 49V72L15 84ZM33 51 72 12H90V72L78 84H69V45L48 66Z" fill="none" stroke="#58676A" stroke-width="0.38"/></g>
+<g transform="translate(696 93) scale(4.6)">
+<path fill="#FF6336" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#F5F5ED" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+<text x="72" y="278" font-family="Segoe UI, Arial, sans-serif" font-size="61" font-weight="600" fill="#F5F5ED">ARM64 virtualization</text>
+<text x="72" y="354" font-family="Segoe UI, Arial, sans-serif" font-size="61" font-weight="600" fill="#F5F5ED">on Windows</text>
+<text x="76" y="427" font-family="Segoe UI, Arial, sans-serif" font-size="31" font-weight="400" fill="#AEBDBF">A Windows 11 guest on Snapdragon X</text>
+<rect x="76" y="520" width="1048" height="1" rx="0" fill="#58676A"/>
+<text x="76" y="576" font-family="Consolas, monospace" font-size="22" font-weight="400" fill="#FF6336">EXPERIMENTAL  /  SOURCE ONLY</text>
+<text x="906" y="576" font-family="Consolas, monospace" font-size="22" font-weight="400" fill="#F5F5ED">WHPX  +  QEMU  +  RUST</text>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+<title id="title">MORPH application icon concept</title>
+<rect x="0" y="0" width="512" height="512" rx="108" fill="#111D22"/>
+<g transform="translate(40 40) scale(4.5)">
+<path fill="#FF6336" d="M6 84V12H24L44 32 27 49V72L15 84Z"/>
+<path fill="#F5F5ED" d="M33 51 72 12H90V72L78 84H69V45L48 66Z"/>
+</g>
+</svg>
