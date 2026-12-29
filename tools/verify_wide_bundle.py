@@ -163,10 +163,8 @@ def check_evidence(data, expected):
         raise ValueError('wide-gop/evidence.json: differs from recalculated driver evidence')
 
 
-def verify_bundle(directory, manifest_sha256):
-    if not re.fullmatch('[0-9a-fA-F]{64}', manifest_sha256):
-        raise ValueError('expected an independent SHA256SUMS SHA-256 (64 hex digits)')
-    manifest_sha256 = manifest_sha256.lower()
+def check_staging(directory):
+    """Validate the exact upload layout; this does not authenticate any file."""
     directory = Path(directory)
     if '..' in directory.parts or (directory.anchor and not directory.is_absolute()):
         raise ValueError('use a direct bundle directory without parent traversal')
@@ -179,7 +177,15 @@ def verify_bundle(directory, manifest_sha256):
     check_inventory(directory, ROOT_FILES, ('wide-gop',))
     gop = directory / 'wide-gop'
     check_inventory(gop, GOP_FILES)
+    return directory
 
+
+def verify_bundle(directory, manifest_sha256):
+    if not re.fullmatch('[0-9a-fA-F]{64}', manifest_sha256):
+        raise ValueError('expected an independent SHA256SUMS SHA-256 (64 hex digits)')
+    manifest_sha256 = manifest_sha256.lower()
+    directory = check_staging(directory)
+    gop = directory / 'wide-gop'
     manifest = read_manifest(directory / 'SHA256SUMS', manifest_sha256)
     if read_member(directory / 'source-commit.txt', 128) != (EDK2_COMMIT + '\n').encode('ascii'):
         raise ValueError('source-commit.txt: unexpected EDK2 revision')

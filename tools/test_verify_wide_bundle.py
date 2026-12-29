@@ -214,6 +214,15 @@ class WideBundleTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'not a link or placeholder'):
                     self.check()
 
+    def test_workflow_staging_checks_layout_not_trust(self):
+        (self.root / 'SHA256SUMS').write_bytes(b'not authenticated')
+        self.assertEqual(bundle.check_staging(self.root), self.root)
+        with self.assertRaises(ValueError):
+            self.check()
+        (self.gop / 'stale.ffs').write_bytes(b'unexpected')
+        with self.assertRaisesRegex(ValueError, 'unexpected bundle entry'):
+            bundle.check_staging(self.root)
+
     def test_rejects_hard_linked_members(self):
         alias = self.parent / 'alias.fd'
         alias.hardlink_to(self.root / 'QEMU_EFI.fd')
