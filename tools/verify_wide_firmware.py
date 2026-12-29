@@ -100,11 +100,11 @@ def verify(source, ffs):
     }
 
 
-def read_artifact(path, limit):
+def read_artifact(path, limit, label='driver artifact'):
     with path.open('rb') as source:
         data = source.read(limit + 1)
     if len(data) > limit:
-        raise ValueError('Unexpectedly large driver artifact')
+        raise ValueError(f'Unexpectedly large {label}')
     return data
 
 

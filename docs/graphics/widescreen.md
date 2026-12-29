@@ -31,6 +31,19 @@ python -B tools/verify_wide_firmware.py wide-gop/QemuRamfb.c wide-gop/QemuRamfbD
 python -B -m unittest discover -s tools -p test_verify_wide_firmware.py -v
 ```
 
-This checks the uncompressed driver FFS build intermediate. ArmVirt wraps its main firmware volume in a compressed section; the verifier does not unpack `QEMU_EFI.fd` or prove that a given `.fd` contains this FFS. Offline verification also cannot establish that a supplied source and FFS came from the same build; the workflow takes both from its fresh pinned checkout and build. The report is evidence of compiled GOP entries, not of an active mode, Windows resolution, or Secure Boot/TPM qualification. Existing firmware and enrollment hash checks are unchanged.
+The workflow report checks only the uncompressed driver FFS build intermediate. Offline verification cannot establish that a supplied source and FFS came from the same build; the workflow takes both from its fresh pinned checkout and build.
+
+### Experimental offline check of the raw firmware
+
+Given an existing diagnostic bundle, run this separately from the workflow:
+
+```sh
+python -B tools/verify_wide_firmware_fd.py wide-gop/QemuRamfb.c wide-gop/QemuRamfbDxe.ffs QEMU_EFI.fd
+python -B -m unittest discover -s tools -p test_verify_wide_firmware_fd.py -v
+```
+
+The [pinned `ArmVirtQemu.fdf`](https://github.com/tianocore/edk2/blob/3d244c3b364bd4e21261380662186d064659161c/ArmVirtPkg/ArmVirtQemu.fdf) places `FVMAIN_COMPACT` at `0x1000` in the 2 or 3 MiB raw FD and defines a specific FFS file with a processing-required LZMA section wrapping `FVMAIN`. The checker follows that path and compares the embedded QemuRamfbDxe FFS byte-for-byte with the verified intermediate, except for the state byte encoded by FV erase polarity. It checks the container headers, bounds LZMA decode to 16 MiB of output and 32 MiB of decoder memory, and reports the FD hash and the embedded FFS hash and offset within decoded `FVMAIN`.
+
+Only synthetic fixtures have been exercised. The offline source reference does not include the inner FV FDF include or BaseTools, so the generated layout and exact FFS preservation are not confirmed for a real wide build. Unsupported layouts (including FV extension headers, other compression formats, and the packaged 64 MiB pflash image) fail without a match report. This check is **not** an upload gate or a qualification of the wide artifact. Neither report proves an active mode, Windows resolution, Secure Boot, or TPM operation. Existing firmware and enrollment hash checks are unchanged.
 
 **Still unverified:** Run a separately authorized wide build and review both the compiled GOP evidence and flash artifacts. Then qualify on a disposable matching SP804/TPM fixture with fresh variable storage: check Secure Boot and TPM, observe early 800×600 and firmware-console 1280×800, and measure the actual guest framebuffer after Windows boot and reboot in the native viewer. Host-window scaling or the fixed-size screenshot viewer is not evidence of guest resolution. Do not change an existing VM's firmware or NVRAM in place.
