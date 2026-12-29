@@ -1,12 +1,19 @@
 //! Read-only native Windows dialog. Inventory never opens guest data streams.
-use crate::storage::usage::{ManagedDisk, ManagedInventory, managed_inventory};
-use std::{io, ptr};
+use crate::resources::available_memory_mib;
+use crate::storage::{
+    SYSTEM_RESERVE_BYTES, is_system_lab,
+    usage::{ManagedDisk, ManagedInventory, managed_inventory},
+};
+use std::{io, path::Path, ptr};
 
 const LABEL: i32 = 100;
 const INVENTORY: i32 = 101;
 const STATUS: i32 = 102;
+const HEADROOM: i32 = 103;
 const REFRESH: i32 = 1; // IDOK: the dialog's default button
 const CANCEL: i32 = 2;
+// Matches VIEWER_START_MIB in tools/system_boot_lab.py, not the headless gate.
+const DESKTOP_LAB_RAM_MIB: u64 = 6144;
 
 fn size_label(bytes: u64) -> String {
     for (unit, factor) in [
@@ -20,6 +27,55 @@ fn size_label(bytes: u64) -> String {
         }
     }
     format!("{bytes} B")
+}
+
+fn storage_shortfall(free: Option<u64>, required: u64) -> String {
+    match free {
+        Some(free) if free < required => format!(" — {} short", size_label(required - free)),
+        _ => String::new(),
+    }
+}
+
+fn headroom_text(ram: Option<u64>, free: Option<u64>) -> String {
+    let available_ram = ram.map_or_else(|| "unavailable".into(), |mib| format!("{mib} MiB"));
+    let ram_shortfall = match ram {
+        Some(mib) if mib < DESKTOP_LAB_RAM_MIB => {
+            format!(" — {} MiB short", DESKTOP_LAB_RAM_MIB - mib)
+        }
+        _ => String::new(),
+    };
+    let volume_free = free.map_or_else(|| "unavailable".into(), size_label);
+    let reserve = size_label(SYSTEM_RESERVE_BYTES);
+    let reserve_shortfall = storage_shortfall(free, SYSTEM_RESERVE_BYTES);
+    format!(
+        "Host headroom (not a launch check)\r\n\
+         Available host RAM: {available_ram}\r\n\
+         Desktop lab + viewer: {DESKTOP_LAB_RAM_MIB} MiB target{ram_shortfall}\r\n\
+         Managed volume free: {volume_free}\r\n\
+         System reserve: {reserve}{reserve_shortfall}"
+    )
+}
+
+fn lab_storage_text(disk: &ManagedDisk, free: Option<u64>) -> String {
+    let (ManagedDisk::Measured { allocated, .. }, Some(required)) =
+        (disk, disk.system_required_free_bytes())
+    else {
+        return "Lab storage target unavailable.".into();
+    };
+    let kind = if *allocated == 0 {
+        "Empty disk"
+    } else {
+        "Populated disk"
+    };
+    let shortfall = if free.is_some() {
+        storage_shortfall(free, required)
+    } else {
+        " — free space unavailable".into()
+    };
+    format!(
+        "{kind}: {} target incl. reserve{shortfall}",
+        size_label(required)
+    )
 }
 
 fn inventory_text(result: Result<ManagedInventory, String>) -> (String, String) {
@@ -36,6 +92,7 @@ fn inventory_text(result: Result<ManagedInventory, String>) -> (String, String) 
                 ManagedDisk::Measured {
                     allocated,
                     capacity,
+                    ..
                 } => {
                     format!(
                         "{} allocated / {} capacity",
@@ -49,7 +106,12 @@ fn inventory_text(result: Result<ManagedInventory, String>) -> (String, String) 
                     "Disk size unavailable".into()
                 }
             };
-            format!("{}  —  {disk}", vm.name)
+            let mut row = format!("{}  —  {disk}", vm.name);
+            if is_system_lab(Path::new(&vm.name)) {
+                row.push_str("\r\n    ");
+                row.push_str(&lab_storage_text(&vm.disk, inventory.volume_free_bytes));
+            }
+            row
         })
         .collect::<Vec<_>>()
         .join("\r\n");
@@ -144,6 +206,7 @@ struct Template([u16; 256]);
 
 fn template() -> Template {
     let controls = [
+        (HEADROOM, STATIC, "", 0, 0),
         (LABEL, STATIC, "&Managed virtual machines", 0, 0),
         (
             INVENTORY,
@@ -191,8 +254,14 @@ fn template() -> Template {
 }
 
 fn refresh(window: Window) {
-    let (rows, status) = inventory_text(managed_inventory());
-    for (id, text) in [(INVENTORY, rows), (STATUS, status)] {
+    let inventory = managed_inventory();
+    let free = inventory
+        .as_ref()
+        .ok()
+        .and_then(|data| data.volume_free_bytes);
+    let headroom = headroom_text(available_memory_mib().ok(), free);
+    let (rows, status) = inventory_text(inventory);
+    for (id, text) in [(HEADROOM, headroom), (INVENTORY, rows), (STATUS, status)] {
         let text: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
         unsafe { SetDlgItemTextW(window, id, text.as_ptr()) };
     }
@@ -211,11 +280,19 @@ fn layout(window: Window) {
     let dp = scale(window);
     let margin = dp(12);
     let width = (area.right - 2 * margin).max(0);
+    let list_top = dp(137);
     let footer = area.bottom - dp(84);
     let button = dp(92);
     for (id, x, y, w, h) in [
-        (LABEL, margin, margin, width, dp(22)),
-        (INVENTORY, margin, dp(36), width, (footer - dp(36)).max(0)),
+        (HEADROOM, margin, margin, width, dp(94)),
+        (LABEL, margin, dp(113), width, dp(22)),
+        (
+            INVENTORY,
+            margin,
+            list_top,
+            width,
+            (footer - list_top).max(0),
+        ),
         (STATUS, margin, footer + dp(7), width, dp(36)),
         (
             REFRESH,
@@ -259,7 +336,7 @@ extern "system" fn dialog_proc(
             // WM_GETMINMAXINFO
             let dp = scale(window);
             // This message supplies a writable MINMAXINFO for the duration of the call.
-            unsafe { (*(lparam as *mut MinMaxInfo)).min_track = [dp(420), dp(240)] };
+            unsafe { (*(lparam as *mut MinMaxInfo)).min_track = [dp(440), dp(350)] };
             1
         }
         0x0111 if wparam == REFRESH as usize => {
@@ -305,7 +382,90 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::usage::ManagedVm;
+    use crate::storage::{dynamic::CAPACITY, usage::ManagedVm};
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn formats_host_headroom_and_exact_boundaries() {
+        let low = headroom_text(Some(6143), Some(20 * GIB - 1));
+        assert_eq!(
+            low,
+            "Host headroom (not a launch check)\r\n\
+             Available host RAM: 6143 MiB\r\n\
+             Desktop lab + viewer: 6144 MiB target — 1 MiB short\r\n\
+             Managed volume free: 20.00 GiB\r\n\
+             System reserve: 20.00 GiB — 1 B short"
+        );
+        let exact = headroom_text(Some(6144), Some(20 * GIB));
+        assert!(!exact.contains("short"));
+        assert!(!headroom_text(Some(6145), Some(20 * GIB + 1)).contains("short"));
+    }
+
+    #[test]
+    fn missing_host_metrics_do_not_hide_known_deficits() {
+        let missing_ram = headroom_text(None, Some(18 * GIB));
+        assert!(missing_ram.contains("Available host RAM: unavailable"));
+        assert!(missing_ram.contains("System reserve: 20.00 GiB — 2.00 GiB short"));
+        let missing_free = headroom_text(Some(4096), None);
+        assert!(missing_free.contains("2048 MiB short"));
+        assert!(missing_free.contains("Managed volume free: unavailable"));
+        assert!(!headroom_text(None, None).contains("short"));
+    }
+
+    #[test]
+    fn lab_storage_uses_allocation_and_includes_reserve() {
+        for (label, allocated, required) in [
+            ("Empty disk", 0, 52),
+            ("Populated disk", 3, 23),
+            ("Populated disk", 63, 22),
+            ("Populated disk", 64, 21),
+        ] {
+            let disk = ManagedDisk::Measured {
+                allocated: allocated * GIB,
+                capacity: CAPACITY,
+                sparse: true,
+            };
+            let target = format!("{label}: {required}.00 GiB target incl. reserve");
+            assert_eq!(lab_storage_text(&disk, Some(required * GIB)), target);
+            assert_eq!(
+                lab_storage_text(&disk, Some(required * GIB - 1)),
+                format!("{target} — 1 B short")
+            );
+            assert_eq!(
+                lab_storage_text(&disk, None),
+                format!("{target} — free space unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_disk_shapes_do_not_get_lab_storage_targets() {
+        for disk in [
+            ManagedDisk::Missing,
+            ManagedDisk::Unavailable,
+            ManagedDisk::Measured {
+                allocated: CAPACITY,
+                capacity: CAPACITY,
+                sparse: false,
+            },
+            ManagedDisk::Measured {
+                allocated: CAPACITY + 1,
+                capacity: CAPACITY,
+                sparse: true,
+            },
+            ManagedDisk::Measured {
+                allocated: 0,
+                capacity: CAPACITY - 1,
+                sparse: true,
+            },
+        ] {
+            assert_eq!(
+                lab_storage_text(&disk, Some(52 * GIB)),
+                "Lab storage target unavailable."
+            );
+        }
+    }
 
     #[test]
     fn formats_measured_missing_and_unavailable_disks() {
@@ -315,7 +475,8 @@ mod tests {
                     name: "alpha".into(),
                     disk: ManagedDisk::Measured {
                         allocated: 4096,
-                        capacity: 64 << 30,
+                        capacity: CAPACITY,
+                        sparse: true,
                     },
                 },
                 ManagedVm {
@@ -328,6 +489,7 @@ mod tests {
                 },
             ],
             skipped: 2,
+            ..Default::default()
         }));
         assert_eq!(
             rows,
@@ -355,9 +517,37 @@ mod tests {
     }
 
     #[test]
+    fn adds_storage_hint_to_lab_rows_only() {
+        let (rows, _) = inventory_text(Ok(ManagedInventory {
+            vms: vec![
+                ManagedVm {
+                    name: "WIN11-LAB-empty".into(),
+                    disk: ManagedDisk::Measured {
+                        allocated: 0,
+                        capacity: CAPACITY,
+                        sparse: true,
+                    },
+                },
+                ManagedVm {
+                    name: "other".into(),
+                    disk: ManagedDisk::Missing,
+                },
+                ManagedVm {
+                    name: "win11-lab-missing".into(),
+                    disk: ManagedDisk::Missing,
+                },
+            ],
+            volume_free_bytes: Some(51 * GIB),
+            ..Default::default()
+        }));
+        assert!(rows.contains("Empty disk: 52.00 GiB target incl. reserve — 1.00 GiB short"));
+        assert!(rows.contains("other  —  No raw disk\r\nwin11-lab-missing  —  No raw disk\r\n    Lab storage target unavailable."));
+    }
+
+    #[test]
     fn builds_aligned_dialog_template() {
         let template = template();
         assert_eq!(template.0.as_ptr().addr() % std::mem::size_of::<u32>(), 0);
-        assert_eq!(template.0[4], 4);
+        assert_eq!(template.0[4], 5);
     }
 }

@@ -13,7 +13,28 @@ const SHARE_READ_WRITE: u32 = 3;
 pub enum ManagedDisk {
     Missing,
     Unavailable,
-    Measured { allocated: u64, capacity: u64 },
+    Measured {
+        allocated: u64,
+        capacity: u64,
+        sparse: bool,
+    },
+}
+
+impl ManagedDisk {
+    /// Storage target for a system lab, based only on the measured disk shape.
+    /// Does not validate the disk identity, contents or launch profile.
+    pub fn system_required_free_bytes(&self) -> Option<u64> {
+        match *self {
+            Self::Measured {
+                allocated,
+                capacity: dynamic::CAPACITY,
+                sparse: true,
+            } if allocated <= dynamic::CAPACITY => {
+                Some(SYSTEM_RESERVE_BYTES + dynamic::admission(allocated, true))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub struct ManagedVm {
@@ -25,6 +46,7 @@ pub struct ManagedVm {
 pub struct ManagedInventory {
     pub vms: Vec<ManagedVm>,
     pub skipped: usize,
+    pub volume_free_bytes: Option<u64>,
 }
 
 pub fn managed_inventory() -> Result<ManagedInventory, String> {
@@ -39,19 +61,29 @@ fn managed_inventory_at(base: &Path) -> Result<ManagedInventory, String> {
         return Err("Invalid managed storage path".into());
     }
     let vms = base.join("vms");
-    let mut inventory = ManagedInventory::default();
     let ancestors: Vec<_> = vms.ancestors().collect();
     // Open from the drive root down. Keep plain directory handles open without
     // delete sharing while using their child paths, so renames can't swap them.
     let mut parents = Vec::new();
+    let mut deepest = None;
     for path in ancestors.into_iter().rev() {
         match plain_directory(path) {
-            Ok(dir) => parents.push(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && (path == base || path == vms) => {
-                return Ok(inventory);
+            Ok(dir) => {
+                parents.push(dir);
+                deepest = Some(path);
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && (path == base || path == vms) => break,
             Err(e) => return Err(format!("Cannot open managed VM storage: {e}")),
         }
+    }
+    // Query only a verified directory, while its ancestor handles are held.
+    // If storage hasn't been created yet, its existing parent is on the same volume.
+    let mut inventory = ManagedInventory {
+        volume_free_bytes: deepest.and_then(|path| available_bytes(path).ok()),
+        ..Default::default()
+    };
+    if deepest != Some(vms.as_path()) {
+        return Ok(inventory);
     }
     for entry in fs::read_dir(vms).map_err(|e| format!("Cannot list managed VMs: {e}"))? {
         let Ok(entry) = entry else {
@@ -128,6 +160,7 @@ fn managed_disk(path: &Path) -> ManagedDisk {
     ManagedDisk::Measured {
         allocated,
         capacity,
+        sparse: info.attributes & (SPARSE | COMPRESSED | ENCRYPTED) == SPARSE,
     }
 }
 
