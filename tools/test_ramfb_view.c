@@ -530,6 +530,20 @@ static void test_input(MorphView *view)
     send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     change_running(true);
     assert(!input->kbd->held[0x2a] && !input->kbd->held[0x1e]);
+    /* Stall the consumer: at capacity a trailing move can make room for a
+     * button release. Another move must not wipe out the queued click. */
+    at = key_events;
+    unsigned pointer_syncs = syncs;
+    send_test(WM_LBUTTONDOWN, 0, origin);
+    for (unsigned i = 0; i < G_N_ELEMENTS(input->events) - 2; i++) {
+        send_test(i % 2 ? WM_KEYUP : WM_KEYDOWN, 'B', 0x30 << 16);
+    }
+    send_test(WM_MOUSEMOVE, MK_LBUTTON, origin);
+    send_test(WM_LBUTTONUP, 0, origin);
+    send_test(WM_MOUSEMOVE, 0, origin);
+    drain();
+    assert(key_events == at + G_N_ELEMENTS(input->events) - 2);
+    assert(syncs == pointer_syncs + 2 && !buttons && !input->kbd->held[0x30]);
     for (unsigned i = 0; i <= G_N_ELEMENTS(input->events); i++) {
         send_test(WM_KEYDOWN, 'A', 0x1e << 16);
     }

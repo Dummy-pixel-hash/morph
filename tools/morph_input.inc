@@ -128,13 +128,18 @@ static bool morph_enqueue(MorphInput *input, MorphInputEvent event)
         if (event.kind==MORPH_KEY) {
             event.generation=(uint64_t)InterlockedCompareExchange64(&input->displayed_generation,0,0);
         }
-        if (event.kind == MORPH_MOVE && input->count &&
+        /* Only coalesce/evict the tail: don't scan or reorder transitions. */
+        bool full = input->count == G_N_ELEMENTS(input->events);
+        if ((event.kind == MORPH_MOVE || full) && input->count &&
             input->events[input->count - 1].kind == MORPH_MOVE) {
             input->count--;
         }
         if (input->count < G_N_ELEMENTS(input->events)) {
             event.enqueued = morph_tick(input->stats);
             input->events[input->count++] = event;
+            accepted = true;
+        } else if (event.kind == MORPH_MOVE) {
+            /* Dropping motion must not reset queued transitions or capture. */
             accepted = true;
         } else {
             /* Never lose a key/button release behind a full queue. */
