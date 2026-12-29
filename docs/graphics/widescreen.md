@@ -46,4 +46,19 @@ The [pinned `ArmVirtQemu.fdf`](https://github.com/tianocore/edk2/blob/3d244c3b36
 
 Only synthetic fixtures have been exercised. The offline source reference does not include the inner FV FDF include or BaseTools, so the generated layout and exact FFS preservation are not confirmed for a real wide build. Unsupported layouts (including FV extension headers, other compression formats, and the packaged 64 MiB pflash image) fail without a match report. This check is **not** an upload gate or a qualification of the wide artifact. Neither report proves an active mode, Windows resolution, Secure Boot, or TPM operation. Existing firmware and enrollment hash checks are unchanged.
 
-**Still unverified:** Run a separately authorized wide build and review both the compiled GOP evidence and flash artifacts. Then qualify on a disposable matching SP804/TPM fixture with fresh variable storage: check Secure Boot and TPM, observe early 800×600 and firmware-console 1280×800, and measure the actual guest framebuffer after Windows boot and reboot in the native viewer. Host-window scaling or the fixed-size screenshot viewer is not evidence of guest resolution. Do not change an existing VM's firmware or NVRAM in place.
+### Check the reviewed flash pair offline
+
+Use the complete extracted `edk2-sp804-secure-wide` artifact from `firmware-lab.yml` in a separate, local directory, not a VM directory. Preserve the workflow's names, layout, and file bytes; keep the directory unchanged during the check. Supply the SHA-256 of the exact `SHA256SUMS` bytes recorded independently during manual review. Computing the expected digest from the candidate bundle at check time does not establish that it is the reviewed bundle.
+
+From the repository root, replace `REVIEWED_MANIFEST_SHA256` with that 64-digit hex digest:
+
+```sh
+python -B tools/verify_wide_bundle.py /path/to/edk2-sp804-secure-wide --manifest-sha256 REVIEWED_MANIFEST_SHA256
+python -B -m unittest discover -s tools -p test_verify_wide_bundle.py -v
+```
+
+The verifier requires the workflow's exact file inventory and rejects links, missing or extra entries, and unsupported layouts. It checks `source-commit.txt` against the pinned EDK2 revision and verifies all four manifest entries: the 2 or 3 MiB `QEMU_EFI.fd`, the 768 KiB `QEMU_VARS.fd` with the expected volume header, and their separate 64 MiB `edk2-aarch64-code.fd` and `edk2-aarch64-vars.fd` images. Each padded image must be the exact bytes of its matching raw file followed only by zeros; the padded files are checked in chunks, not loaded into RAM. It also recomputes the wide GOP evidence from the patched source and standalone driver, then checks that the raw code FD contains that same driver, allowing only the firmware-volume erase-polarity state-byte encoding. Success prints a JSON report with the checked hashes and sizes; failure exits nonzero without a match report.
+
+The manifest pins **only the four flash files**. The revision is checked as text and the GOP files are cross-checked, not separately authenticated as workflow outputs. The license, patch and notice are checked for presence and file type only. This is a read-only consistency check, **not trust enrollment, proof of build provenance, or live deployment**. It does not select firmware, boot a guest, or change any firmware or enrollment pins.
+
+**Still unverified:** The bundle checker has only been exercised on synthetic fixtures. A separately authorized wide build and manual review must first establish the exact candidate and its manifest digest. A successful offline check is a prerequisite, not a qualification result. Any later qualification belongs on a disposable matching SP804/TPM fixture with fresh variable storage: check Secure Boot and TPM, observe early 800×600 and firmware-console 1280×800, and measure the actual guest framebuffer after Windows boot and reboot in the native viewer. Host-window scaling or the fixed-size screenshot viewer is not evidence of guest resolution. Do not change an existing VM's firmware or NVRAM in place.
