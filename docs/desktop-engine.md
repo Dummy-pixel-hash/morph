@@ -19,13 +19,15 @@ python -B tools/verify_desktop_engine.py --qemu-dir $profileEngine --manifest $p
 python -B tools/verify_desktop_engine.py --qemu-dir $engine --manifest $enginePin --require-sharing --helper-dir $guestTools --helper-manifest $guestPin
 ```
 
+By default the verifier expects a **complete workflow artifact**. For a separately built local engine configured with `--disable-tools`, add `--runtime-only`. That layout requires `qemu-system-aarch64.exe` and `libslirp-0.dll`, rejects *every* other EXE, and retains the independent manifest pin, DLL inventory, hash, architecture and capability checks. It never auto-detects a missing tool or accepts a partial copy of the workflow artifact under its original pin. Do not fill in missing tools from another build.
+
 The default `sp804-dual-network-d3d11` expects **no WHPX profiler**. The
 instrumented variant requires the CPU tag and both current per-region long-run
 and long-handler fields from `patch_whpx_profile.py`. Both need NCM DNS
 resolver and USB timing markers. Neither check enables profiling.
 
 - The checker compares the flat EXE/DLL inventory with the pinned manifest,
-  verifies every member's SHA-256 and native ARM64 PE32+ headers, and requires
+  verifies every member's SHA-256 and native ARM64 PE32+ headers, and by default requires
   `qemu-system-aarch64.exe`, `qemu-img.exe`, `qemu-io.exe` and `libslirp-0.dll`.
   Nonbinary sidecars such as shader metadata, source patches and notices are
   **not** covered by the workflow manifest or trusted as feature evidence.

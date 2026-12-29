@@ -62,6 +62,22 @@ class DesktopEngine(unittest.TestCase):
             code = engine.main(['--qemu-dir', str(self.qemu), '--manifest', pin, *args])
         return code, out.getvalue(), err.getvalue()
 
+    def test_runtime_layout_is_explicit_and_never_mixes_in_old_tools(self):
+        full = self.package(engine.HOST_SHARING)
+        with self.assertRaisesRegex(engine.Blocked, 'unexpected manifest member'):
+            engine.verify_candidate(self.qemu, full, runtime_only=True)
+        for name in engine.CORE - engine.RUNTIME:
+            (self.qemu / name).unlink()
+        runtime = self.bundle(self.qemu, {name: (self.qemu / name).read_bytes() for name in engine.RUNTIME})
+        with self.assertRaisesRegex(engine.Blocked, 'required manifest members missing'):
+            engine.verify_candidate(self.qemu, runtime)
+        code, out, err = self.command(runtime, '--runtime-only', '--require-sharing')
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('local runtime', out)
+        (self.qemu / 'qemu-img.exe').write_bytes(pe())
+        with self.assertRaisesRegex(engine.Blocked, 'inventory differs'):
+            engine.verify_candidate(self.qemu, runtime, runtime_only=True)
+
     def test_base_with_dns_timing_but_without_whpx_and_optional_files(self):
         pin = self.package(replace={'Runtime-Extra.DLL': pe(dll=True)})
         (self.qemu / 'NOTICE.txt').write_text('not an executable')

@@ -2,6 +2,7 @@
 import argparse
 import ctypes
 import hashlib
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -14,7 +15,8 @@ BASE = 'sp804-dual-network-d3d11'
 PROFILE = 'sp804-dual-network-profile-d3d11'
 QEMU = 'qemu-system-aarch64.exe'
 HELPER = 'morphclp.exe'
-CORE = frozenset((QEMU, 'qemu-img.exe', 'qemu-io.exe', 'libslirp-0.dll'))
+RUNTIME = frozenset((QEMU, 'libslirp-0.dll'))
+CORE = RUNTIME | {'qemu-img.exe', 'qemu-io.exe'}
 MANIFEST_LIMIT = 128 << 10  # Matches the launcher.
 ENTRY_LIMIT = 1024         # Includes unpinned sidecars; no recursive traversal.
 FILE_LIMIT = 1 << 30
@@ -63,13 +65,19 @@ class Parser(argparse.ArgumentParser):
         super().error('invalid or incomplete arguments; see --help')
 
 
+def reserved(name):
+    # Apply Windows rules even when validating a package on another OS.
+    if hasattr(ntpath, 'isreserved'):
+        return ntpath.isreserved(name)
+    return PureWindowsPath(name).is_reserved()
+
+
 def local_directory(path):
     path = Path(path)
     if '..' in path.parts or (path.drive and not path.is_absolute()):
         raise Blocked('use a direct local directory without parent traversal')
     path = path.absolute()
     if os.name == 'nt':
-        reserved = getattr(os.path, 'isreserved', lambda part: PureWindowsPath(part).is_reserved())
         if (not re.fullmatch(r'[A-Za-z]:', path.drive) or ':' in str(path)[2:]
                 or any(reserved(part) or part.endswith((' ', '.')) for part in path.parts[1:])
                 or ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor)) != 3):
@@ -113,15 +121,15 @@ def manifest_entries(folder, pin):
             digest, name = match.groups()
             key = name.lower()
             if (key.endswith(('.exe', '.dll')) and key not in entries
-                    and not PureWindowsPath(name).is_reserved()):
+                    and not reserved(name)):
                 entries[key] = (name, digest, number)
                 continue
         raise Blocked(f'SHA256SUMS line {number}: invalid or duplicate EXE/DLL entry')
     return entries
 
 
-def inventory(folder, entries, helper):
-    expected = {HELPER} if helper else CORE
+def inventory(folder, entries, helper, runtime_only=False):
+    expected = {HELPER} if helper else (RUNTIME if runtime_only else CORE)
     if missing := expected - entries.keys():
         raise Blocked('required manifest members missing: ' + ', '.join(sorted(missing)))
     if any(key not in expected and (helper or key.endswith('.exe')) for key in entries):
@@ -189,12 +197,12 @@ def check_member(path, size, digest, label, markers, helper):
     return set(markers) - todo
 
 
-def verify_bundle(directory, pin, helper=False):
+def verify_bundle(directory, pin, helper=False, *, runtime_only=False):
     if not isinstance(pin, str) or DIGEST.fullmatch(pin) is None:
         raise Blocked('supply an independently recorded lowercase SHA-256 manifest pin')
     folder = local_directory(directory)
     entries = manifest_entries(folder, pin)
-    inventory(folder, entries, helper)
+    inventory(folder, entries, helper, runtime_only)
     known = CORE | {HELPER}
     limit = HELPER_LIMIT if helper else FILE_LIMIT
     members = []
@@ -219,12 +227,12 @@ def verify_bundle(directory, pin, helper=False):
 
 
 def verify_candidate(directory, pin, variant=BASE, require_sharing=False,
-                     helper_directory=None, helper_pin=None):
+                     helper_directory=None, helper_pin=None, *, runtime_only=False):
     if variant not in (BASE, PROFILE):
         raise Blocked('select a supported desktop-engine variant')
     if (helper_directory is None) != (helper_pin is None):
         raise Blocked('supply both --helper-dir and --helper-manifest to check the optional helper')
-    found = verify_bundle(directory, pin)
+    found = verify_bundle(directory, pin, runtime_only=runtime_only)
     missing = [feature for feature, markers in DESKTOP.items() if not found.issuperset(markers)]
     if missing:
         raise Blocked('QEMU missing linked evidence for: ' + '; '.join(missing)
@@ -246,13 +254,15 @@ def main(argv=None):
     parser.add_argument('--qemu-dir', type=Path, required=True, help='extracted local QEMU artifact directory')
     parser.add_argument('--manifest', required=True, help='independently recorded SHA256SUMS digest')
     parser.add_argument('--variant', choices=(BASE, PROFILE), default=BASE, help='expected recipe (default: %(default)s)')
+    parser.add_argument('--runtime-only', action='store_true',
+                        help='local runtime layout: require the emulator and DLLs, reject all other EXEs')
     parser.add_argument('--require-sharing', action='store_true', help='require host clipboard compatibility markers')
     parser.add_argument('--helper-dir', type=Path, help='separately extracted guest-tools artifact directory')
     parser.add_argument('--helper-manifest', help='independently recorded guest-tools SHA256SUMS digest')
     args = parser.parse_args(argv)
     try:
         sharing = verify_candidate(args.qemu_dir, args.manifest, args.variant, args.require_sharing,
-                                   args.helper_dir, args.helper_manifest)
+                                   args.helper_dir, args.helper_manifest, runtime_only=args.runtime_only)
     except Blocked as error:
         print(f'BLOCKED: {error}', file=sys.stderr)
         return 1
@@ -265,7 +275,8 @@ def main(argv=None):
     profiler = 'present' if args.variant == PROFILE else 'absent as expected'
     host = 'present' if sharing else 'not established (optional)'
     helper = 'pinned with current markers' if args.helper_dir else 'not checked (optional)'
-    print(f'PASS: {args.variant} pin, complete EXE/DLL inventory, hashes, ARM64 headers and desktop markers')
+    layout = 'local runtime' if args.runtime_only else 'workflow bundle'
+    print(f'PASS: {args.variant} {layout} pin, complete EXE/DLL inventory, hashes, ARM64 headers and desktop markers')
     print(f'NCM DNS timing markers present; WHPX profiler markers {profiler}.')
     print(f'Host sharing markers {host}; guest helper {helper}.')
     print('Static checks only; no functionality, boot, runtime compatibility or upgrade validation.')
