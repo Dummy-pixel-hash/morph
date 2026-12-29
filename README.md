@@ -1,98 +1,84 @@
-# MORPH
+<a id="morph"></a>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/header-dark.svg">
+  <img src="docs/assets/brand/header.svg" alt="MORPH" width="340">
+</picture>
 
-MORPH is an experimental open-source virtualization toolkit for Windows on ARM. It pairs a Rust launcher with patched ARM64 QEMU and Windows Hypervisor Platform (WHPX) to run ARM64 guests on Snapdragon laptops.
+# ARM64 desktop virtualization on Windows
 
-**Desktop proof of concept:** Windows 11 Home ARM64 booted from virtual NVMe without the installer ISO. The operator reached the desktop and loaded the Google homepage over HTTPS in Microsoft Edge using MORPH's virtual CDC-NCM Ethernet adapter and opt-in NAT. The session used two virtual CPUs, 4 GiB of guest RAM and a native D3D11 host window. Network requests and desktop interactions still felt slow.
+MORPH is an **experimental, source-only** toolkit for running ARM64 guests on Windows on Snapdragon PCs. The goal is to make a local desktop VM easier to set up, inspect and run without building a new hypervisor.
 
-**[Read the proof of concept](docs/proof-of-concept.md)** · [Inspect the run counters](docs/evidence/windows-arm64-desktop.json) · [Try the network code without a VM](docs/proof-of-concept.md#try-the-network-code-without-a-vm) · [Security limits](docs/security.md)
+**Windows 11 inside Windows 11:** on a Snapdragon X laptop, an installed Windows 11 Home ARM64 guest booted from virtual NVMe without the installer. The operator reached the desktop and loaded a public HTTPS page in Edge.
 
-The Rust build below produces the launcher, not a bundled Windows VM. The [full lab procedure](docs/proof-of-concept.md#reproduce-the-full-lab-on-a-separate-machine) requires separate firmware, QEMU, a software TPM and licensed Windows media. No physical device passthrough or guest GPU acceleration is required for this demonstration.
+[Read the proof of concept](docs/proof-of-concept.md) · [Inspect the run counters](docs/evidence/windows-arm64-desktop.json) · [Try the offline demo](#offline-demo) · [Contribute](CONTRIBUTING.md)
+
+## What works today
+
+| In the lab | Limits |
+| --- | --- |
+| Two hardware-virtualized ARM64 CPUs, 4 GiB RAM, 64 GiB sparse NVMe, controlled cold restarts | One demonstrated configuration. Clock checks can require retries and memory pressure can pause the VM. |
+| Secure Boot enforcement in WinPE, persistent software TPM 2.0 with encrypted state | Separate firmware, enrolled keys, TPM worker and verified builds required. Not a certified sandbox. |
+| Win32 keyboard and mouse, fullscreen, hardware D3D11/DXGI host presentation | Sluggish interaction at 800×600. No guest Direct3D acceleration or physical GPU passthrough. |
+| Experimental USB CDC-NCM Ethernet with opt-in IPv4 NAT | Offline by default. DNS and web requests can be inconsistent. |
+
+The [VM manager](docs/manager.md) is read-only. [Two-way text sharing](docs/graphics/text-paste.md) has synthetic tests, not end-to-end guest verification. There is **no installer or downloadable VM**, and no established near-native performance benchmark.
+
+## Offline demo
+
+Run the virtual Ethernet adapter’s [actual packet codec](tools/morph_ncm.h) from the repository root. Only a C11 compiler is required. No VM, network access or Windows media needed.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror tools/test_ncm.c -o ncm-test
+./ncm-test
+```
+
+In Windows PowerShell with GCC, replace `cc` with `gcc`, use `-o ncm-test.exe` and run `.\ncm-test.exe`. Expect `PASS: 3002 CDC-NCM round trips, aggregation, short transfers and malformed tables`. This checks framing and error handling, not internet connectivity.
 
 ## Build
 
-On ARM64 Windows with native Rust and the Windows SDK:
+On Windows ARM64, use native stable Rust (MSVC, edition 2024), Visual Studio C++ tools for ARM64 and the Windows SDK:
 
 ```powershell
-cargo build --release --offline
-.\target\release\morph.exe doctor
-.\target\release\morph.exe qemu-check C:\path\to\qemu-system-aarch64.exe
+cargo build --locked --offline --release
+.\target\release\morph.exe --help
+cargo test --locked --offline
 ```
 
-`doctor` creates a temporary WHPX partition, configures the ARM64 interrupt controller, creates and deletes a virtual CPU, then explicitly releases the partition. No guest RAM, disk or resident service is created. `qemu-check` reads only the PE header to reject non-ARM64 executables, then checks whether the build advertises WHPX. It does not establish guest boot compatibility.
+**This builds the launcher only.** The [desktop lab record](docs/proof-of-concept.md#desktop-lab-record) describes separately built components and licensed Windows ARM64 media. Historical artifacts have expired. A fresh clone cannot reproduce that installation on its own.
 
-To inspect managed VMs without starting a guest or probing WHPX, run `.\target\release\morph.exe manager`. The [read-only Windows VM Manager](docs/manager.md) shows host allocation and logical disk capacity side by side. Press `Alt+R` to refresh.
+## Architecture
 
-WHPX reference: https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/funcs/whvpartitionpropertydatatypes
+MORPH’s Rust launcher has no third-party Rust dependencies. It checks resources and starts patched QEMU under Windows process limits. A Python controller verifies the boot configuration and restart handoff. QEMU supplies the virtual machine and devices; Windows Hypervisor Platform (WHPX) runs the ARM64 guest CPUs on ARM64 hardware.
 
-## Design constraints
+[![Desktop lab architecture: host supervisors, QEMU guest, WHPX, storage, presentation and optional network](docs/assets/architecture.png)](docs/proof-of-concept.md#what-morph-adds)
 
-- Zero third-party Rust dependencies; native ARM64; no background process when closed.
-- Hardware acceleration only for ARM64 guests; no silent fallback to CPU emulation.
-- User-provided Windows media and license; preserve host security settings.
-- System lab profile: 2 vCPUs, 4 GiB guest RAM, sparse virtual NVMe, UEFI, virtual TPM and a RAM framebuffer. The installer smoke test uses a smaller, separate profile.
-- Measure controller overhead separately from guest and hypervisor costs; report real boot times, idle CPU, working set, and storage consumption before making performance claims. See the [optimization priorities and opt-in system profiler](docs/performance.md).
-- Keep VM storage out of the source repository and cloud-sync folders.
+## Documentation
 
-## Experimental native display
+<a id="design-constraints"></a>
+<a id="windows-arm64-installer"></a>
+<a id="installer-smoke-test"></a>
+<a id="persistent-experimental-firmware"></a>
+<a id="optional-private-nvme-disk-experimental"></a>
 
-The disk-only lab offers a [native GDI or hardware D3D11 viewer](docs/performance.md#d3d11-and-host-counters) on compatible builds. This presents existing framebuffer pixels on the host, not a virtual 3D adapter for the guest. Input, graphics counters and networking are independent opt-ins. For [two-way Unicode clipboard sharing](docs/graphics/text-paste.md), opt in with `--shared-clipboard` and run the guest helper. The separate typing fallback accepts up to 128 printable US ASCII characters without a helper. The title bar reports actual guest pixels; [firmware mode selection](docs/graphics/widescreen.md) is separate from window scaling.
+- **Launcher:** [design constraints](docs/launcher-reference.md#design-constraints), [Windows media](docs/launcher-reference.md#windows-arm64-installer), [smoke test](docs/launcher-reference.md#installer-smoke-test), [persistent firmware](docs/launcher-reference.md#persistent-experimental-firmware), [NVMe](docs/launcher-reference.md#optional-private-nvme-disk-experimental)
+- **Boot:** [Setup and disk handoff](docs/system-boot-lab.md), [Secure Boot](docs/secure-boot-lab.md), [TPM](docs/tpm-lab.md), [offline engine changes](docs/engine-upgrade.md)
 
-## Experimental networking
+<a id="experimental-native-display"></a>
+<a id="experimental-networking"></a>
 
-Networking is off by default. The [disk-only network lab](docs/network-lab.md) supports virtual USB Ethernet with restricted networking or opt-in IPv4 NAT. The desktop trial demonstrated web browsing with CDC-NCM. RNDIS previously acquired a lease but timed out on DNS. Neither the adapter's packet counters nor the browser observation establish sustained performance. Never replace a bound package in place. See the [offline engine upgrade and rollback procedure](docs/engine-upgrade.md) for an existing system lab.
+- **Desktop:** [native display and input](docs/performance.md#d3d11-and-host-counters), [resolution limits](docs/graphics/widescreen.md), [disk-only networking](docs/network-lab.md), [GPU research](docs/research/gpu-acceleration.md)
+- **Research:** [performance plan](docs/performance.md), [standalone ARM64 timer reproducer](docs/whp-timer-reproducer.md), [clock investigation](docs/native-timer-investigation.md)
 
-## Windows ARM64 installer
+## Roadmap and contributing
 
-[Download Windows 11 ARM64 from Microsoft](https://www.microsoft.com/software-download/windows11arm64). For older media, see [Microsoft's UEFI CA 2023 update instructions](https://support.microsoft.com/help/5053484) or [MORPH's experimental optical ISO patcher](docs/secure-boot-lab.md#optical-iso-patcher). The patcher creates a separate file, never edits the original, and supports only one verified boot-image pair.
+The [roadmap](ROADMAP.md) starts with reproducible inputs and measurements. A useful first contribution is a [timer comparison](CONTRIBUTING.md#compare-arm64-timer-behavior) on a different Windows build. No Snapdragon? Try the codec, improve a synthetic test or report a confusing step. See [contributing](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
 
-## Installer smoke test
+## Security
 
-```powershell
-.\target\release\morph.exe boot-test C:\path\to\qemu-system-aarch64.exe C:\path\to\Windows-arm64.iso C:\path\to\test-vm
-```
-
-Defaults to WHPX, one vCPU and 2 GiB RAM for the installer smoke test only. `--diagnostic-tcg` explicitly selects software emulation with two vCPUs. `--headless` exposes QMP over stdio without a network listener. No guest disk or network is attached by default. Optional `--cpus N` and `--memory-mib N` configure 1–4 vCPUs and 1024–8192 MiB of guest RAM (256 MiB increments). MORPH checks available host memory and requires an additional 1024 MiB reserve before launching. The VM process is assigned to a Windows Job Object at creation time using PROC_THREAD_ATTRIBUTE_JOB_LIST, with a committed-memory cap equal to guest RAM plus 1024 MiB and kill-on-close cleanup. The handle list is limited to standard streams plus two dedicated pipes only in the opt-in TPM lab. Forced launcher termination was tested against its exact QEMU child. Job limits are not guarantees of total hypervisor memory, working set or power consumption, or a security sandbox. This is not a complete Windows 11 installation profile; the normal installation requires more memory, disk and TPM/security configuration.
-
-QEMU `virt` RAM starts at 1 GiB. WHPX and experimental firmware profiles keep `highmem=off` up to 3072 MiB; larger requests enable high RAM while keeping GIC redistributors, PCI ECAM and PCI MMIO low. Standard diagnostic TCG retains its default mapping. `tools/launcher_smoke.py` checks the configured RAM via QMP before input. In the [4096 MiB WHPX test](docs/secure-boot-lab.md#four-gib-cold-boots), WinPE independently reported 4086.18 MiB of physical memory ranges extending above 4 GiB. Launch requires at least 5120 MiB of available host RAM.
-
-Status: On Snapdragon X, two [experimental dual-vCPU WHPX cold boots](docs/native-timer-investigation.md#experimental-qemu-dual-vp-clock-gate) first matched the Windows 11 Setup screen at 46.1 and 46.2 seconds. WinPE reported `10.0.26100.9457` and `NUMBER_OF_PROCESSORS=2`. A [separate NVMe test](docs/nvme-lab.md) verified that WinPE wrote a file and read it back after a fresh cold boot on the same private disk. Neither clock experiment is enabled by default. This is an installer environment, not an installed Windows system. [Guest Secure Boot was off](docs/sp804-experiment.md#guest-secure-boot-baseline) with the empty firmware template. [Enrolled firmware](docs/secure-boot-lab.md#enrolled-winpe-cold-boot) rejected unsigned EFI code and the legacy-signed installer. With the updated 2023 optical copy, WinPE reported Secure Boot **on** under WHPX. With the [experimental Windows QEMU TPM backend](docs/tpm-lab.md#windows-qemu-backend), WinPE identified **Trusted Platform Module 2.0** and reported its `tpm.inf` driver started. A [combined 4096 MiB test](docs/tpm-lab.md#combined-4-gib-cold-boots) verified a guest file, Secure Boot and the TPM driver across four ISO cold boots of one VM with persistent flash, encrypted TPM state and a disposable 256 MiB NVMe disk.
-
-The separate [Windows 11 Home installation](docs/system-boot-lab.md#first-iso-free-boot) reached [first-run setup](docs/system-boot-lab.md#first-run-setup) and later the [desktop](docs/proof-of-concept.md). These are different milestones from the WinPE smoke test above.
-
-Experimental headless boot (paired QEMU artifact from Actions run 49039256495 and EDK2 artifact from run 49035527834):
-
-```powershell
-.\target\release\morph.exe boot-test C:\path\to\qemu.exe C:\path\to\Windows-arm64.iso C:\path\to\test-vm --headless --experimental-firmware C:\path\to\QEMU_EFI.fd --cpus 2 --memory-mib 2048
-```
-
-Use the matching, independently hash-verified diagnostic artifacts. Experimental mode checks the pinned QEMU SHA256SUMS manifest, all listed executable/DLL bytes, and firmware before executing QEMU, and rejects additional unlisted executables/DLLs in its directory. For a different independently verified diagnostic build, supply `--experimental-hashes MANIFEST_SHA256 FIRMWARE_SHA256`. This is integrity checking, not signature verification or validation of all QEMU data files and dependencies. This direct-BIOS mode does not persist UEFI variables and has no graphical frontend beyond QMP framebuffer capture. No automatic TCG fallback occurs. See `docs/boot-lab.md` and `docs/sp804-experiment.md` for measured results and limitations.
-
-## Persistent experimental firmware
-
-CI run 49072788418 produces separate 64 MiB code and variable images in `edk2-sp804-pflash` and a distinct security-capable `edk2-sp804-secure` variant. Use `--experimental-firmware` with the padded code image, `--experimental-hashes` with independent QEMU manifest and code SHA256 pins, and `--experimental-vars-template VARS.fd SHA256` with the matching padded variable template. The VM must be a managed directory under `%LOCALAPPDATA%\MORPH\vms`. The private writable flash is initialized once; its firmware code/template identity is checked on subsequent boots. Existing unbound experimental variable files are preserved and rejected rather than implicitly adopted. Use a new test VM directory for a new firmware pair. This identity is not a cryptographic authentication of guest variable contents. Use the [enrolled lab template](docs/secure-boot-lab.md) for the Secure Boot experiment; a secure-capable build alone does not enroll keys or provide a virtual TPM.
-
-## Optional private NVMe disk (experimental)
-
-**Storage report:** `morph storage-report` shows the host space allocated to VM disks, other VM state, recovery backups and other files under `%LOCALAPPDATA%\MORPH`, plus volume free space above the 20 GiB system reserve. It does not read guest contents, delete anything or start a VM. Development builds under `target/` are separate. This snapshot skips reparse points and reports inaccessible files; it is not a launch admission check.
-
-**Dynamic storage:** `disk-create <name> --dynamic` creates a blank, sparse NTFS file in a new managed VM directory. The guest sees 64 GiB; NTFS allocates space as the guest writes. `disk-info <name>` shows logical size, physical allocation and remaining possible growth while the VM is stopped. Use `--dynamic-disk` instead of `--private-disk` in `boot-test`. No file is converted or overwritten.
-
-```powershell
-.\target\release\morph.exe disk-create win11-test --dynamic
-.\target\release\morph.exe disk-info win11-test
-```
-
-Allow **at least 52 GiB free for a new Windows system lab** (`win11-lab-*`) or **72 GiB for an ordinary dynamic disk**, plus space for flash and other VM state. The [guarded Windows profile](docs/nvme-lab.md#guarded-system-disk) requires a matching QEMU build and checks growth in 1 GiB windows while retaining a 20 GiB reserve. Ordinary sparse disks still require all remaining growth plus 8 GiB. Neither policy physically reserves space. Run `py -3.14 -B tools/system_boot_lab.py --check-resources` to check fresh system disk headroom without launching anything. This saves allocation, not a license to overcommit. See the [dynamic NVMe tests](docs/nvme-lab.md#dynamic-ntfs-storage) for results and limits. For TPM-bound Windows media inventory, use the [blank system disk procedure](docs/nvme-lab.md#blank-system-disk-inventory) instead of precreating a disk. The [bounded QCOW2 lab](docs/disk-ceiling.md) is separate and not part of `boot-test`.
-
-**Fixed storage:**
-
-```powershell
-.\target\release\morph.exe disk-create nvme-test 256
-.\target\release\morph.exe boot-test C:\path\to\qemu.exe C:\path\to\Windows-arm64.iso "$env:LOCALAPPDATA\MORPH\vms\nvme-test" --headless --experimental-firmware C:\path\to\QEMU_EFI.fd --private-disk --memory-mib 1024 --cpus 1
-```
-
-This is a hardware smoke test, not a Windows installation configuration. Numeric disk creation allocates and zero-fills a fixed raw file, 256–131072 MiB in 256 MiB increments (up to 128 GiB), verifying full filesystem allocation before attachment, keeping at least 8 GiB free on the local volume. It refuses overwrite, backing chains, sparse/compressed/encrypted disks, reparse-point disk files and hard links. Writable storage is opt-in and confined to the managed VM directory; no physical host disks are attached. An exclusive handle locks the VM directory against other cooperating MORPH processes. QMP confirmed the writable 256 MiB raw NVMe device, read-only installer, and clean shutdown on the WHPX backend. In the experimental host-origin boot, WinPE DiskPart showed Disk 0 online with 256 MB free. The [later NVMe fixture test](docs/nvme-lab.md) also verified writes and cold-read persistence. The runtime memory watchdog checks available host RAM once per second and terminates this VM after three consecutive readings below 512 MiB; this is emergency protection, not a graceful shutdown or a host-wide quota. The launcher also checks the VM volume's 8 GiB storage reserve before launch and once per second during execution. This sampled watchdog is not a hard disk quota.
+Use trusted guests only. Networking and clipboard sharing cross trust boundaries. Read the [hardware and security limits](docs/security.md) and [reporting guidance](SECURITY.md) before sharing a finding.
 
 ## License
 
-The Rust launcher is [MIT-licensed](LICENSE). Files carrying their own SPDX identifiers, including GPL-2.0-or-later QEMU integration code and fixtures, follow those terms. QEMU is an external GPL-licensed dependency. This repository does not distribute QEMU binaries, Windows media, installed disks or firmware. Supply your own media and comply with its licensing terms.
+The Rust launcher is [MIT-licensed](LICENSE). File-specific SPDX terms apply, including GPL-2.0-or-later on marked QEMU integrations, the guest helper and fixtures. External components have their own licenses. Supply your own licensed media; no Windows images, firmware or QEMU binaries are included.
+
+MORPH builds on [QEMU](https://www.qemu.org/), [Microsoft WHPX](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform), [TianoCore EDK2](https://github.com/tianocore/edk2), [libtpms](https://github.com/stefanberger/libtpms) and [libslirp](https://gitlab.freedesktop.org/slirp/libslirp).

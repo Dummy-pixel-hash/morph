@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="588" viewBox="0 0 1120 588" role="img" aria-labelledby="title">
+<title id="title">Desktop lab: Rust and Python supervise patched QEMU. WHPX runs ARM64 CPUs. Storage, display, input and optional NAT are virtual devices or host services.</title>
+<rect x="0" y="0" width="1120" height="588" rx="22" fill="#111D22"/>
+<text x="44" y="55" font-family="Consolas, monospace" font-size="22" font-weight="400" fill="#F5F5ED">MORPH   /   WINDOWS 11 ARM64 HOST</text>
+<text x="876" y="55" font-family="Consolas, monospace" font-size="22" font-weight="400" fill="#FF6336">SNAPDRAGON X</text>
+<rect x="44" y="88" width="498" height="86" rx="10" fill="#26393F"/>
+<text x="64" y="125" font-family="Segoe UI, Arial, sans-serif" font-size="27" font-weight="600" fill="#F5F5ED">Rust launcher</text>
+<text x="64" y="154" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="400" fill="#AEBDBF">Process &amp; resource limits</text>
+<path d="M293 174v33m-7 -7 7 7 7 -7" stroke="#FF6336" stroke-width="3" fill="none"/><rect x="578" y="88" width="498" height="86" rx="10" fill="#26393F"/>
+<text x="598" y="125" font-family="Segoe UI, Arial, sans-serif" font-size="27" font-weight="600" fill="#F5F5ED">Python controller</text>
+<text x="598" y="154" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="400" fill="#AEBDBF">Boot checks &amp; recovery</text>
+<path d="M827 174v33m-7 -7 7 7 7 -7" stroke="#FF6336" stroke-width="3" fill="none"/><rect x="44" y="210" width="1032" height="142" rx="10" fill="#F5F5ED"/>
+<text x="64" y="252" font-family="Segoe UI, Arial, sans-serif" font-size="30" font-weight="600" fill="#111D22">Patched QEMU</text>
+<text x="64" y="295" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="400" fill="#111D22">ARM64 virtual machine</text>
+<text x="64" y="324" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="400" fill="#111D22">EDK2 firmware</text>
+<rect x="447" y="228" width="610" height="106" rx="6" fill="#E5E8E0"/>
+<text x="470" y="272" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="600" fill="#111D22">Windows 11 Home ARM64 guest</text>
+<text x="470" y="307" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="400" fill="#111D22">2 virtual CPUs   /   4 GiB RAM</text>
+<path d="M170 352v44" stroke="#FF6336" stroke-width="3"/><rect x="44" y="396" width="252" height="146" rx="10" fill="#26393F"/>
+<text x="60" y="436" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#FF6336">CPU</text>
+<text x="60" y="478" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#F5F5ED">WHPX</text>
+<text x="60" y="513" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="400" fill="#F5F5ED">Hardware execution</text>
+<path d="M430 352v44" stroke="#FF6336" stroke-width="3"/><rect x="304" y="396" width="252" height="146" rx="10" fill="#26393F"/>
+<text x="320" y="436" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#FF6336">State</text>
+<text x="320" y="478" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#F5F5ED">64 GiB NVMe</text>
+<text x="320" y="513" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="400" fill="#F5F5ED">TPM 2.0 · libtpms</text>
+<path d="M690 352v44" stroke="#FF6336" stroke-width="3"/><rect x="564" y="396" width="252" height="146" rx="10" fill="#26393F"/>
+<text x="580" y="436" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#FF6336">Display &amp; input</text>
+<text x="580" y="478" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#F5F5ED">RAMFB → D3D11</text>
+<text x="580" y="513" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="400" fill="#F5F5ED">Win32 → USB</text>
+<path d="M950 352v44" stroke="#FF6336" stroke-width="3"/><rect x="824" y="396" width="252" height="146" rx="10" fill="#26393F"/>
+<text x="840" y="436" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#FF6336">Network · opt-in</text>
+<text x="840" y="478" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="600" fill="#F5F5ED">USB CDC-NCM</text>
+<text x="840" y="513" font-family="Segoe UI, Arial, sans-serif" font-size="21" font-weight="400" fill="#F5F5ED">libslirp IPv4 NAT</text>
+</svg>
