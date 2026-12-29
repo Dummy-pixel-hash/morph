@@ -14,6 +14,8 @@ FD_SIZES = (2 << 20, 3 << 20)
 FV_LIMIT = 16 << 20
 LZMA_MEMLIMIT = 32 << 20
 FFS2 = UUID('8c8ce578-8a3d-4f1c-9935-896185c32dd3').bytes_le
+# ArmVirtQemuFvMain.fdf.inc FvNameGuid, emitted by GenFv in a leading PAD file.
+MAIN_NAME = UUID('64074afe-340a-4be6-94ba-91b5b4d0f71e').bytes_le
 # ArmVirtQemu.fdf: FVMAIN_COMPACT -> FILE FV_IMAGE -> GUIDED -> FV_IMAGE.
 WRAPPER = UUID('9e21fd93-9c72-4c15-8c4b-e77f1db2d792').bytes_le
 LZMA = UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le
@@ -41,7 +43,13 @@ def fv_file(volume, label, guid, kind):
         raise ValueError(f'{label}: invalid block map size or terminator')
 
     if ext:
-        raise ValueError(f'{label}: unsupported firmware volume extension header')
+        # Only the name-only extension in the pinned ArmVirt layout. The loop
+        # still validates the PAD file checksum, state, bounds and alignment.
+        if (label != 'FVMAIN' or not attrs & 0x800 or ext != header_size + 24
+                or volume[header_size:header_size + 16] != b'\xff' * 16
+                or volume[header_size + 18:header_size + 23] != b'\xf0\x00\x2c\x00\x00'
+                or volume[ext:ext + 20] != MAIN_NAME + struct.pack('<I', 20)):
+            raise ValueError(f'{label}: unsupported firmware volume extension header')
     if label == 'FVMAIN_COMPACT' and not attrs & 0x800:
         raise ValueError(f'{label}: unsupported erase polarity')
     start = header_size

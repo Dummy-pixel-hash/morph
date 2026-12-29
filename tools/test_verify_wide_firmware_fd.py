@@ -88,6 +88,22 @@ class WideFdTests(unittest.TestCase):
                 self.assertEqual(report['embedded_driver_ffs_sha256'],
                                  hashlib.sha256(main[72:72 + len(self.driver)]).hexdigest())
 
+    def test_armvirt_fv_name_must_be_the_complete_first_pad_payload(self):
+        pad = bytes.fromhex('ff'*16 + 'f4aaf0002c000007' + 'fe4a07640a34e64b94ba91b5b4d0f71e14000000')
+        main = bytearray(volume([pad, self.driver]))
+        struct.pack_into('<H', main, 52, 96)
+        checksum = struct.unpack_from('<H', main, 50)[0]
+        struct.pack_into('<H', main, 50, (checksum - 96) & 0xffff)
+        report = self.check(image(wrapper(compressed(section(0x17, main)))))
+        self.assertEqual(report['driver_fvmain_offset'], 120)
+        for index in (72, 88, 90, 91, 92, 95, 96, 112, 116):
+            bad = main.copy()
+            bad[index] ^= 1
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, 'FVMAIN:'):
+                fd.fv_file(bad, 'FVMAIN', fd.DRIVER_GUID.bytes_le, 7)
+        with self.assertRaisesRegex(ValueError, 'unsupported firmware volume extension'):
+            fd.fv_file(main, 'FVMAIN_COMPACT', fd.WRAPPER, 11)
+
     def test_three_megabyte_fd_accepts_zero_raw_section_alignment(self):
         aligned = section(0x19, bytes(8)) + section(0x17, self.main)
         self.check(image(wrapper(compressed(aligned)), size=3 << 20))
