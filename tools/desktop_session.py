@@ -36,11 +36,11 @@ def load_profile(path, expected):
     require(0 < len(raw) <= 16384 and digest(raw) == pin(expected), 'Desktop profile pin mismatch')
     obj = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
     require(isinstance(obj, dict), 'Expected desktop profile object')
-    if obj.get('schema') == 'MORPH-DESKTOP-2':
+    if obj.get('schema') in ('MORPH-DESKTOP-2', 'MORPH-DESKTOP-3'):
         require(set(obj) == FIELDS | {'network_capability', 'clipboard_helper_pin'},
                 'Unexpected desktop profile schema')
         require(obj['network_capability'] in ('ncm', 'off'), 'Invalid network capability')
-        if obj['clipboard_helper_pin'] != 'off':
+        if obj['schema'] == 'MORPH-DESKTOP-3' or obj['clipboard_helper_pin'] != 'off':
             pin(obj['clipboard_helper_pin'])
     else:
         require(set(obj) == FIELDS and obj.get('schema') == 'MORPH-DESKTOP-1',
@@ -80,9 +80,10 @@ def review(profile):
     inputs.worker_package(profile.worker, profile.worker_pin)
     verify_image(inputs.local(profile.firmware), CODE)
     verify_image(inputs.local(profile.vars), ENROLLED)
-    optional = profile.schema == 'MORPH-DESKTOP-2'
+    optional = profile.schema != 'MORPH-DESKTOP-1'
     clipboard = optional and profile.clipboard_helper_pin != 'off'
-    system_graphics.check_build(profile.qemu, True, True, clipboard=clipboard)
+    system_graphics.check_build(profile.qemu, True, True, clipboard=clipboard,
+                                direct=options.direct_clipboard(profile))
     if optional:
         # A marker is only a compatibility check on an already pinned launcher.
         marker = b'opt/org.morph/DisplayModeV1' if options.direct_selector() else b'menu=on,splash-time=10000'
@@ -93,6 +94,9 @@ def review(profile):
             helper = inputs.local(profile.qemu.parent.parent/'guest-tools'/'MORPHCLP.EXE')
             program = engine.read_small(helper, 512 * 1024)
             lab.clipboard_tools.make_image(program, profile.clipboard_helper_pin)
+            if options.direct_clipboard(profile):
+                from verify_desktop_engine import DIRECT_GUEST
+                require(all(marker in program for marker in DIRECT_GUEST), 'Expected the direct clipboard helper')
     return vm
 
 
@@ -122,7 +126,7 @@ def approved(manager, manager_pin, profile, preferences):
 
 def session_args(profile, vm, directory, choice=options.Selection()):
     # Only capabilities approved for this exact session reach the controller.
-    if profile.schema == 'MORPH-DESKTOP-2':
+    if profile.schema in ('MORPH-DESKTOP-2', 'MORPH-DESKTOP-3'):
         choice = options.validate(profile, *choice.fields(), str(int(choice.remember)))
     else:
         require(choice == options.Selection(), 'Offline profile cannot request desktop options')
@@ -133,6 +137,7 @@ def session_args(profile, vm, directory, choice=options.Selection()):
                            iso=None, optical_ref=None, optical_pin=None,
                            network='nat' if choice.internet else 'off', adapter='ncm' if choice.internet else None,
                            shared_clipboard=choice.clipboard,
+                           direct_clipboard=choice.clipboard and options.direct_clipboard(profile),
                            clipboard_helper_pin=profile.clipboard_helper_pin if choice.clipboard else None,
                            firmware_menu=choice.mode != 'default' and not options.direct_selector(),
                            display_mode=choice.mode if choice.mode != 'default' and options.direct_selector() else None,
@@ -148,7 +153,7 @@ def run(args):
         return 'Profile, artifacts and Setup binding match. No VM started. Resources not checked.'
     require(args.manager is not None and args.manager_pin, 'A pinned manager is required')
     lab.preflight()
-    preferences = options.preference_path(args) if profile.schema == 'MORPH-DESKTOP-2' else None
+    preferences = options.preference_path(args) if profile.schema != 'MORPH-DESKTOP-1' else None
     choice = approved(args.manager, args.manager_pin, profile, preferences)
     if choice is None:
         return 'Cancelled. No VM started.'

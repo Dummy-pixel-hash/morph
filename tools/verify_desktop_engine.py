@@ -56,6 +56,11 @@ GUEST_SHARING = ('Approve sharing on the host PC within one minute.'.encode('utf
                  'The host already has a sharing session. Close the other helper, '.encode('utf-16-le'))
 
 
+DIRECT_HOST = b'x-morph-direct-clipboard\0'
+DIRECT_GUEST = ('Connect to share newly copied text with the host PC for this session only.'.encode('utf-16-le'),
+                'Start at &sign-in...\0'.encode('utf-16-le'), GUEST_SHARING[1])
+
+
 class Blocked(ValueError):
     """Fixed diagnostics only. Never put a local path or input bytes in a message."""
 
@@ -219,9 +224,9 @@ def verify_bundle(directory, pin, helper=False, *, runtime_only=False):
     for key, path, size, digest, label in members:
         markers = ()
         if key == QEMU:
-            markers = tuple(marker for group in DESKTOP.values() for marker in group) + WHPX + HOST_SHARING
+            markers = tuple(marker for group in DESKTOP.values() for marker in group) + WHPX + HOST_SHARING + (DIRECT_HOST,)
         elif helper:
-            markers = GUEST_SHARING
+            markers = GUEST_SHARING + DIRECT_GUEST
         found.update(check_member(path, size, digest, label, markers, helper))
     return found
 
@@ -244,8 +249,10 @@ def verify_candidate(directory, pin, variant=BASE, require_sharing=False,
     host_sharing = found.issuperset(HOST_SHARING)
     if (require_sharing or helper_directory is not None) and not host_sharing:
         raise Blocked('QEMU lacks complete host sharing markers; use a matching clipboard-enabled candidate')
-    if helper_directory is not None and not verify_bundle(helper_directory, helper_pin, helper=True).issuperset(GUEST_SHARING):
-        raise Blocked('MORPHCLP.EXE lacks current guest sharing markers; stage the matching guest-tools artifact')
+    if helper_directory is not None:
+        expected = DIRECT_GUEST if DIRECT_HOST in found else GUEST_SHARING
+        if not verify_bundle(helper_directory, helper_pin, helper=True).issuperset(expected):
+            raise Blocked('MORPHCLP.EXE lacks current guest sharing markers; stage the matching guest-tools artifact')
     return host_sharing
 
 

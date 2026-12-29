@@ -60,6 +60,34 @@ class GraphicsTests(unittest.TestCase):
             image.write_bytes(graphics.FIRST_PRESENT + b'\0x-morph-stats\0')
             graphics.check_build(image, True, True)
 
+    def test_direct_grant_cannot_be_reused_across_restarts(self):
+        args = SimpleNamespace(native_view=True, native_input=True, iso=None, handoff=Path('result.json'),
+                               shared_clipboard=True, direct_clipboard=True, clipboard_helper_pin='1'*64,
+                               max_restarts=1)
+        for patch in ({}, {'max_restarts': 0, 'restart_index': 1},
+                      {'max_restarts': 0, 'clipboard_helper_pin': None},
+                      {'max_restarts': 0, 'shared_clipboard': False}):
+            with self.subTest(change=patch), self.assertRaisesRegex(RuntimeError, 'one approved disk session'):
+                lab.run(SimpleNamespace(**(vars(args) | patch)))
+
+    def test_direct_clipboard_requires_explicit_device_property_and_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp)/'test.exe'
+            image.write_bytes(b'morph-usb-clipboard\0')
+            with self.assertRaisesRegex(RuntimeError, 'direct clipboard'):
+                graphics.check_build(image, False, False, clipboard=True, direct=True)
+            image.write_bytes(image.read_bytes() + b'x-morph-direct-clipboard\0')
+            graphics.check_build(image, False, False, clipboard=True, direct=True)
+            with self.assertRaisesRegex(RuntimeError, 'requires'):
+                graphics.check_build(image, False, False, direct=True)
+        execute = Mock(side_effect=[{}, True, True, True])
+        graphics.attach_clipboard(execute, direct=True)
+        self.assertIs(execute.call_args_list[0].args[1]['x-morph-direct-clipboard'], True)
+        self.assertEqual(execute.call_args_list[-1].args[1]['property'], 'x-morph-direct-clipboard')
+        for value in (False, 1, None):
+            with self.assertRaisesRegex(RuntimeError, 'did not attach'):
+                graphics.attach_clipboard(Mock(side_effect=[{}, True, True, value]), direct=True)
+
     def test_clipboard_is_separate_from_typing_and_network(self):
         args = SimpleNamespace(iso=None, native_view=True, native_input=False,
                                handoff=Path('result.json'), shared_clipboard=True)

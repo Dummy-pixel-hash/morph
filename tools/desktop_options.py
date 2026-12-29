@@ -31,9 +31,16 @@ class Selection:
         return [self.mode, str(int(self.internet)), str(int(self.clipboard))]
 
 
+def direct_clipboard(profile):
+    return profile.schema == 'MORPH-DESKTOP-3'
+
+
 def capabilities(profile):
-    return ('1' if profile.network_capability == 'ncm' else '0') + (
-            '1' if profile.clipboard_helper_pin != 'off' else '0')
+    net = '1' if profile.network_capability == 'ncm' else '0'
+    if direct_clipboard(profile):
+        require(profile.clipboard_helper_pin != 'off', 'Direct sharing requires a pinned helper')
+        return net + 'd'
+    return net + ('1' if profile.clipboard_helper_pin != 'off' else '0')
 
 
 def validate(profile, mode, internet, clipboard, remember):
@@ -41,14 +48,15 @@ def validate(profile, mode, internet, clipboard, remember):
     require(mode in modes and internet in ('0', '1') and clipboard in ('0', '1')
             and remember in ('0', '1'), 'Unsupported desktop choice')
     net, clip = capabilities(profile)
-    require((internet == '0' or net == '1') and (clipboard == '0' or clip == '1'),
+    require((internet == '0' or net == '1') and (clipboard == '0' or clip in ('1', 'd')),
             'Desktop choice not available')
     return Selection(mode, internet == '1', clipboard == '1', remember == '1')
 
 
 def response(profile, raw):
     # One line from the pinned manager. No whitespace normalization or V1 fallback.
-    match = re.fullmatch(rb'MORPH_START_V2 ([a-z0-9-]+) ([a-z0-9]+) ([01]) ([01]) ([01])\r?\n', raw)
+    prefix = b'MORPH_START_V3' if direct_clipboard(profile) else b'MORPH_START_V2'
+    match = re.fullmatch(prefix + rb' ([a-z0-9-]+) ([a-z0-9]+) ([01]) ([01]) ([01])\r?\n', raw)
     require(match and match[1] == profile.vm.encode('ascii'), 'Unexpected manager response')
     return validate(profile, *(part.decode('ascii') for part in match.groups()[1:]))
 

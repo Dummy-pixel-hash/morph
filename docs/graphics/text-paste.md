@@ -2,11 +2,14 @@
 
 ## Automatic text sharing (experimental)
 
-Sharing starts off. If your VM has the optional tools drive, you don't need to install anything.
+**Direct clipboard (V3, experimental).** With a matching manager, engine and guest helper, check **Share text both ways with Ctrl+C / Ctrl+V** before Start. This is your host approval for this boot. Only enable it with a trusted guest.
 
-1. In Windows, open **This PC → MORPH TOOLS → SHARE.EXE** (shown as **SHARE** if extensions are hidden). Older builds call the helper **MORPHCLP**.
-2. Only if you trust both systems, choose **Allow sharing** in Windows and approve the separate prompt on the host PC within one minute.
-3. When the viewer title says **Text sharing ON**, copy new text with **Ctrl+C** and paste with **Ctrl+V** in either direction. Leave the helper open. To stop, choose **Stop sharing**, press **Esc** in the helper, or close it.
+1. **First use:** in guest Windows, open **This PC → MORPH TOOLS → SHARE.EXE**. Optionally choose **Start at sign-in** and confirm to avoid reopening this drive on future sign-ins.
+2. **Each session:** choose **Connect** in guest Windows. The helper minimizes when sharing starts. Once the viewer says **Text sharing ON**, use normal **Ctrl+C** and **Ctrl+V** for new text. No menu, simulated typing or per-paste confirmation. To stop, restore the helper and choose **Stop sharing** or close it.
+
+The helper is necessary because the framebuffer and keyboard do not expose the Windows guest clipboard. Without sign-in startup, open the helper manually each session. With startup enabled, the helper looks for a device for up to 15 seconds at sign-in, exits quietly if absent, and never consents for you. **Remove sign-in startup** removes only the matching guest account's startup entry, not its local file. No guest service, administrator access or network is required. End-to-end guest operation still needs verification.
+
+**Older builds and manual lab sessions:** use **Allow sharing** or **Connect** in the helper, then approve the separate host prompt within a minute. Older guest drives may name the file **MORPHCLP**.
 
 **No host prompt?** Right-click the MORPH viewer's title bar on the host PC and choose **Share text both ways…**. If the title bar is hidden, press **Ctrl+Alt+Enter** in the viewer first. The automatic prompt appears at most once per viewer, never on USB discovery alone. Older viewers may require the menu every time.
 
@@ -14,7 +17,7 @@ Sharing starts off. If your VM has the optional tools drive, you don't need to i
 
 **Declined, timed out or disconnected?** Choose **Try again** in the updated helper (or reopen an older helper), allow sharing again in Windows, then use the host menu if there's no prompt. Close any other running helper first. If the viewer already says **Waiting for guest clipboard**, don't toggle the menu item off; allow sharing in the guest. The helper doesn't reconnect automatically.
 
-The host reads and writes clipboard text only while the viewer is focused. A busy clipboard is retried; a newer pending guest copy replaces the older one, and a new local copy isn't overwritten by an older import waiting to be applied. A VM pause/reset, minimization, disarm or loss of guest heartbeat ends sharing and discards queued text. No automatic paste, Enter, or commands are sent.
+The host reads and writes clipboard text only while the viewer is focused. A new guest copy requests immediate synchronization; switching away before it arrives can delay transfer until you refocus. If a host copy is still in flight when you press Ctrl+V, the viewer can hold the original key events for up to 750 ms. Focus loss or timeout cancels queued input. Delivery is not guaranteed; verify the pasted text before submitting it. A busy clipboard is retried; a newer pending guest copy replaces the older one, and a new local copy isn't overwritten by an older import waiting to be applied. A VM pause/reset, minimization, disarm or loss of guest heartbeat ends sharing and discards queued text. No automatic paste, Enter, or commands are sent.
 
 Only new `CF_UNICODETEXT` copies are shared, up to 1,000 UTF-16 code units, including Unicode, tabs and line breaks. Oversized or malformed text, images and file lists are not transferred. A clipboard item marked to exclude monitoring, history or cloud sharing is skipped. Imports are marked to exclude monitoring and aren't reflected back. Never copy secrets while sharing: any guest application could access or replace shared text. See the [trust boundary](../security.md#clipboard-trust-boundary).
 
@@ -24,7 +27,7 @@ The wire format is a fixed-size HID feature report. Guest helper and host valida
 
 Use a trusted disk-only build with `--native-view --native-input --shared-clipboard`. The USB HID channel is initially disabled and doesn't require networking or an installed driver. If you already have a verified guest copy of the helper, run it directly; otherwise request the read-only drive below.
 
-Build the helper in a Windows CLANGARM64 development shell with `clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -o MORPHCLP.EXE`. Keep it in `guest-tools/MORPHCLP.EXE` beside (not inside) the verified `qemu-package` directory. Record the SHA-256 from the trusted build. Add `--clipboard-helper-pin <sha256>` alongside `--shared-clipboard` only if you want to expose this helper in the guest. The controller presents the same pinned bytes as `SHARE.EXE` on an 8 MiB, single-file FAT16 volume under the private capture, holds it read-only, checks the block node before hotplug, and never autoruns or installs the file. This is not installer media or a host folder share. No input, clipboard or helper option is implicit in networking.
+Build the helper in a Windows CLANGARM64 development shell with `clang -std=c11 -O2 -s -static -Wall -Wextra -Werror tools/morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -ladvapi32 -o MORPHCLP.EXE`. Keep it in `guest-tools/MORPHCLP.EXE` beside (not inside) the verified `qemu-package` directory. Record the SHA-256 from the trusted build. Add `--clipboard-helper-pin <sha256>` alongside `--shared-clipboard` only if you want to expose this helper in the guest. The controller presents the same pinned bytes as `SHARE.EXE` on an 8 MiB, single-file FAT16 volume under the private capture, holds it read-only, checks the block node before hotplug, and never autoruns or installs the file. This is not installer media or a host folder share. No input, clipboard or helper option is implicit in networking.
 
 ## One-way typing without the helper
 

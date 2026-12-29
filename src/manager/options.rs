@@ -25,6 +25,7 @@ struct Request {
     target: String,
     network: bool,
     clipboard: bool,
+    direct: bool,
     wide: bool,
     saved_mode: usize,
     saved_network: bool,
@@ -57,8 +58,8 @@ impl Request {
             return None;
         }
         let caps = caps.to_str()?.as_bytes();
-        let (&[net @ (b'0' | b'1'), clip @ (b'0' | b'1')]
-        | &[net @ (b'0' | b'1'), clip @ (b'0' | b'1'), b'w']) = caps
+        let (&[net @ (b'0' | b'1'), clip @ (b'0' | b'1' | b'd')]
+        | &[net @ (b'0' | b'1'), clip @ (b'0' | b'1' | b'd'), b'w']) = caps
         else {
             return None;
         };
@@ -66,7 +67,8 @@ impl Request {
         Some(Self {
             target: target.into(),
             network: net == b'1',
-            clipboard: clip == b'1',
+            clipboard: clip != b'0',
+            direct: clip == b'd',
             wide: caps.len() == 3,
             saved_mode: MODES.iter().position(|m| *m == mode)?,
             saved_network: bit(network)?,
@@ -109,7 +111,8 @@ impl Request {
     fn signal(&self, result: isize, choice: Option<Choice>) -> Option<String> {
         let choice = choice.filter(|_| result == APPROVED)?;
         Some(format!(
-            "MORPH_START_V2 {} {} {} {} {}\n",
+            "MORPH_START_V{} {} {} {} {} {}\n",
+            if self.direct { 3 } else { 2 },
             self.target,
             choice.mode,
             u8::from(choice.network),
@@ -196,7 +199,11 @@ fn template(request: &Request) -> Template<1024> {
             ),
             button(
                 CLIPBOARD,
-                if request.saved_clipboard {
+                if request.direct && request.saved_clipboard {
+                    "Share &text both ways with Ctrl+C / Ctrl+V (previously on)"
+                } else if request.direct {
+                    "Share &text both ways with Ctrl+C / Ctrl+V"
+                } else if request.saved_clipboard {
                     "Allow &two-way clipboard (previously saved on)"
                 } else {
                     "Allow &two-way clipboard"
@@ -206,7 +213,9 @@ fn template(request: &Request) -> Template<1024> {
             ),
             text(
                 CLIPBOARD_DETAIL,
-                if request.clipboard {
+                if request.direct {
+                    "Lets this VM read and replace new clipboard text. Avoid secrets.\r\nFirst use in Windows: open MORPH TOOLS → SHARE.EXE."
+                } else if request.clipboard {
                     "Open MORPH TOOLS → SHARE.EXE in Windows. Approve on both sides."
                 } else {
                     "Clipboard sharing is unavailable for this lab."
@@ -456,6 +465,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_consent_is_a_distinct_protocol_and_never_implicit() {
+        for caps in ["0d", "1dw"] {
+            let request = Request::parse(&argv(caps, "default", "1", "1")).unwrap();
+            assert!(request.clipboard && request.direct);
+            for checked in [false, true] {
+                let choice = request.choose(0, false, checked, false);
+                assert_eq!(request.signal(1, choice), None);
+                assert_eq!(
+                    request.signal(APPROVED, choice),
+                    Some(format!(
+                        "MORPH_START_V3 win11-lab-v2 default 0 {} 0\n",
+                        u8::from(checked)
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn widest_mode_requires_capability_even_if_saved() {
         for (caps, count) in [("11", 4), ("00w", 8)] {
             for (index, mode) in MODES.iter().enumerate() {
@@ -504,7 +532,7 @@ mod tests {
 
     #[test]
     fn native_template_has_room_for_longest_labels() {
-        for caps in ["11", "00w"] {
+        for caps in ["11", "00w", "1d", "0dw"] {
             let request = Request::parse(&argv(caps, "default", "1", "1")).unwrap();
             let template = template(&request);
             assert_eq!(template.0[4], 13);

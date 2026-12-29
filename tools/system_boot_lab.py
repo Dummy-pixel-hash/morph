@@ -711,12 +711,15 @@ def run_qmp(a, process, expected_start, performance=None):
                     armed = True
                     if getattr(a, 'shared_clipboard', False):
                         try:
-                            system_graphics.attach_clipboard(execute)
+                            system_graphics.attach_clipboard(execute, direct=getattr(a, 'direct_clipboard', False))
                             clipboard_attached = True
                             if getattr(a, 'clipboard_helper_pin', None) is not None:
                                 clipboard_tools.attach(execute, a.capture_dir)
                                 tools_attached = True
-                                print('In Windows, open MORPH TOOLS and run SHARE.EXE.', flush=True)
+                                if getattr(a, 'direct_clipboard', False):
+                                    print('Connect in Windows for Ctrl+C / Ctrl+V. First use: MORPH TOOLS > SHARE.EXE.', flush=True)
+                                else:
+                                    print('In Windows, open MORPH TOOLS and run SHARE.EXE.', flush=True)
                             else:
                                 print('Clipboard device attached. Run the guest helper to share text.', flush=True)
                         except (RuntimeError, TimeoutError, queue.Empty) as error:
@@ -912,7 +915,8 @@ def boot_once(a, previous=None):
     arm64(a.morph);arm64(a.qemu);arm64(a.worker)
     require(sha(a.qemu.parent/'SHA256SUMS') == a.manifest, 'Manifest does not match pin')
     system_graphics.check_build(a.qemu, *system_graphics.options(a),
-                                clipboard=getattr(a, 'shared_clipboard', False))
+                                clipboard=getattr(a, 'shared_clipboard', False),
+                                direct=getattr(a, 'direct_clipboard', False))
     network = getattr(a, 'network', 'off')
     if network != 'off':
         require(network in system_network.MODES and not a.iso and a.handoff,
@@ -1067,6 +1071,10 @@ def run(a):
     require(not getattr(a, 'shared_clipboard', False) or (a.native_input and a.handoff),
             'Shared clipboard requires disk-only --native-view --native-input')
     helper = getattr(a, 'clipboard_helper_pin', None)
+    # No CLI switch: a fresh supervised approval never spans a guest reset.
+    if getattr(a, 'direct_clipboard', False):
+        require(a.direct_clipboard is True and helper and getattr(a, 'shared_clipboard', False) and not a.max_restarts
+                and not getattr(a, 'restart_index', 0), 'Direct clipboard requires one approved disk session')
     require(helper is None or (getattr(a, 'shared_clipboard', False) and re.fullmatch('[0-9a-f]{64}', helper)),
             'Guest helper requires --shared-clipboard and a reviewed SHA256 pin')
     require(not getattr(a, 'firmware_menu', False) or (a.native_input and a.handoff),

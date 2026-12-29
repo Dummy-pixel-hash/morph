@@ -105,6 +105,29 @@ class DesktopSessionTests(unittest.TestCase):
                 self.assertEqual((a.iso, a.maximum_seconds, a.max_restarts), (None, 3600, 0))
                 self.assertNotIn('--diagnostic-tcg', cmd)
 
+    def test_direct_clipboard_only_from_matching_manager_and_fresh_click(self):
+        v2 = self.options_profile()
+        token = f'MORPH_START_V3 {self.name} default 0 1 0\n'.encode()
+        with self.assertRaises(ValueError):
+            desktop.options.response(v2, token)
+        v3 = self.options_profile(schema='MORPH-DESKTOP-3')
+        self.assertEqual(desktop.options.capabilities(v3), '1d')
+        with self.assertRaises(ValueError):
+            desktop.options.response(v3, token.replace(b'V3', b'V2'))
+        for checked in (False, True):
+            raw = token if checked else token.replace(b'0 1 0', b'0 0 1')
+            a = desktop.session_args(v3, self.vm, self.root, desktop.options.response(v3, raw))
+            self.assertIs(a.direct_clipboard, checked)
+            self.assertIs(a.shared_clipboard, checked)
+            self.assertEqual(a.network, 'off')
+            self.assertEqual(a.max_restarts, 0)
+            self.assertEqual(a.clipboard_helper_pin, '1'*64 if checked else None)
+        with self.assertRaises(ValueError):
+            self.options_profile(schema='MORPH-DESKTOP-3', clipboard_helper_pin='off')
+        legacy = desktop.session_args(v2, self.vm, self.root, desktop.options.Selection(clipboard=True))
+        self.assertTrue(legacy.shared_clipboard)
+        self.assertFalse(legacy.direct_clipboard)
+
     def test_one_boot_selector_requires_independent_firmware_qualification(self):
         profile = self.options_profile()
         choice = desktop.options.Selection('1920x1080')

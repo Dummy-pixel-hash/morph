@@ -6,6 +6,8 @@ MORPH is an experimental virtualization toolkit, not a security-certified sandbo
 
 [Automatic text sharing](graphics/text-paste.md) is off by default. The optional USB interface carries plain text in both directions, not commands or virtual keystrokes. After host and guest consent, software inside the guest could read text copied on the host or replace the host clipboard. Only enable it with a trusted VM. The virtual device cannot authenticate a particular guest application. Clipboard-manager exclusion formats are honored conservatively, but not every application marks sensitive data. Avoid passwords and inspect pasted text before submitting it. No clipboard contents belong in QMP, diagnostics or screenshots.
 
+In the direct V3 flow the unchecked-by-default Start option is the host's consent for one connection. A guest request alone cannot grant access. A malicious guest could request that connection without using the provided helper. In guest Windows, optional **Start at sign-in** copies the helper to `%LOCALAPPDATA%\MorphTextGuest\MORPHCLP.EXE` and registers the quoted path with `--sign-in` as the guest user's `MorphTextGuest` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. This requires a separate confirmation and never grants sharing permission. **Remove sign-in startup** removes the matching value but leaves the file. Windows startup controls and account policy may prevent launch. Only use a trusted local guest account; this is not isolation from other applications running as that account.
+
 ## Current controls
 
 - ARM64 WHPX is explicitly selected for hardware acceleration; no automatic fallback to TCG.

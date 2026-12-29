@@ -177,6 +177,13 @@ class DesktopEngine(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         self.assertIn('guest helper pinned', out)
 
+    def test_direct_host_requires_matching_guest_onboarding(self):
+        pin = self.package(engine.HOST_SHARING, (engine.DIRECT_HOST,))
+        for expected, markers in [(False, engine.GUEST_SHARING), (True, engine.DIRECT_GUEST)]:
+            helper_pin = self.bundle(self.helper, {'MORPHCLP.EXE': pe(*markers)})
+            code, _, err = self.command(pin, '--helper-dir', str(self.helper), '--helper-manifest', helper_pin)
+            self.assertEqual(code == 0, expected, err)
+
     def test_marker_scan_spans_chunks(self):
         pin = self.package()
         with patch.object(engine, 'CHUNK', 17):
