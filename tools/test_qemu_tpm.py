@@ -27,14 +27,18 @@ class BackendTests(unittest.TestCase):
                 worker_budget(**(base | dict(system_window=900) | invalid))
 
     def test_system_controller_detects_tpm_transport_failure(self):
-        from system_boot_lab import tpm_transport_failed
+        from system_boot_lab import LiveStderr
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp)/'launcher-stderr.log'
-            log.write_bytes(b'x'*24000)
-            self.assertFalse(tpm_transport_failed(log))
+            live = LiveStderr()
+            log.write_bytes(b'x'*24000 + b'QEMU: MORPH TPM relay')
+            live.update(log)
+            self.assertFalse(live.tpm_failed)
             with log.open('ab') as f:
-                f.write(b'QEMU: MORPH TPM relay failed\n')
-            self.assertTrue(tpm_transport_failed(log))
+                f.write(b' failed\n' + b'x'*32768)
+            live.update(log)
+            self.assertTrue(live.tpm_failed)
+            self.assertFalse(live.storage_blocked)
 
     def test_reject_absent_duplicate_or_unexpected_backend(self):
         device = {'id': 'lab', 'model': 'tpm-tis', 'options': {'type': 'morph'}}

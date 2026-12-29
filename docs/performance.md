@@ -17,7 +17,7 @@ Physical device assignment is later research, not a prerequisite for display or 
 
 ## A4: live launcher log reads
 
-The controller scans only newly appended launcher stderr for live storage, display and network markers. It reads in blocks of at most 16 KiB and keeps marker state rather than the transcript. An unchanged log costs zero bytes on this scan; for example, 100 unchanged polls of an 8 MiB log avoid 800 MiB of reads into Python, not necessarily 800 MiB of physical disk I/O. The separate TPM tail check and the one-time admission and final report reads are unchanged. The capture log is launcher-owned and append-only while running.
+The controller scans newly appended launcher stderr for storage, TPM transport, display and network markers. It reads in blocks of at most 16 KiB and keeps marker state rather than the transcript. An unchanged log costs zero bytes on this scan; for example, 100 unchanged polls of an 8 MiB log avoid 800 MiB of reads into Python, not necessarily 800 MiB of physical disk I/O. The launcher owns the append-only log. Admission and final reporting still read the full log. A TPM transport failure found at shutdown vetoes a restart even if the process exited between polls.
 
 This reduces controller work, not the guest memory requirement or the job cap. The desktop trial paused and recorded a minimum of 582 MiB host memory available; that does not establish the cause of the pressure or how much this change will help on a live run.
 

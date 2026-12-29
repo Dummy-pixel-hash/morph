@@ -70,6 +70,30 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(record['shutdown_count'], 2)
         self.assertFalse(lab.guest_restart(record))
 
+    def test_final_tpm_failure_disqualifies_otherwise_clean_reset(self):
+        directory = self.args.capture_dir
+        directory.mkdir()
+        log = directory/'launcher-stderr.log'
+        log.write_bytes(b'MORPH: dual clock bounds accepted attempt=1\nMORPH: dual clock preflight complete\n')
+        args = SimpleNamespace(capture_dir=directory, vm=directory, native_view=True,
+                               maximum_seconds=120, optical_ref=None)
+        replies = [{}, [], {'base-memory': 4096 << 20}, [{'target': 'aarch64'}] * 2]
+        messages = [{'QMP': {}}] + [dict(id=i, **{'return': value}) for i, value in enumerate(replies, 1)]
+        proc = MagicMock()
+        proc.stdout = [json.dumps(item) for item in [*messages, self.reset]]
+        proc.poll.return_value = 0
+        def late_failure(timeout):
+            with log.open('ab') as stream:
+                stream.write(b'QEMU: MORPH TPM relay failed\n')
+            return 0
+        proc.wait.side_effect = late_failure
+        with patch.object(lab, 'check_inventory'), patch.object(lab, 'validate_blocks', return_value=1), \
+                patch.object(lab, 'available_mib', return_value=4096):
+            record = lab.run_qmp(args, proc, 1)
+        self.assertEqual(record['reason'], 'tpm-transport-failed')
+        self.assertTrue(lab.guest_restart(record | dict(reason='guest-exited')))
+        self.assertFalse(lab.guest_restart(record))
+
     def test_events_without_greeting_are_not_an_empty_clock_attempt(self):
         proc = MagicMock()
         proc.stdout = [json.dumps(self.reset)] * 64

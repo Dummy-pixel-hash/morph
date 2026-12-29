@@ -182,11 +182,8 @@ def sha(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-def tpm_transport_failed(log):
-    with log.open('rb') as f:
-        f.seek(0, 2)
-        f.seek(max(0, f.tell()-16384))
-        return b'MORPH TPM relay failed' in f.read()
+TPM_FAILURE = b'MORPH TPM relay failed'
+FAILURE_OVERLAP = max(len(GUARD_FAILURE), len(TPM_FAILURE)) - 1
 
 
 # The live consumers need only these exact lines and one failure prefix.
@@ -201,8 +198,8 @@ class LiveStderr:
     """Scan an append-only launcher log without holding or replaying its contents."""
     def __init__(self):
         self.size = 0
-        self.storage_blocked = False
-        self._guard_tail = self._line = b''
+        self.storage_blocked = self.tpm_failed = False
+        self._tail = self._line = b''
         self._seen = {}
 
     @staticmethod
@@ -231,11 +228,12 @@ class LiveStderr:
                 if not block:
                     break
                 self.size += len(block)
-                overlap = len(GUARD_FAILURE) - 1
-                if not self.storage_blocked:
-                    self.storage_blocked = (GUARD_FAILURE in block or
-                                            GUARD_FAILURE in self._guard_tail + block[:overlap])
-                    self._guard_tail = (self._guard_tail + block[-overlap:])[-overlap:]
+                # Both failures can appear inside a longer diagnostic. Scan the
+                # entire append, including bursts larger than one read block.
+                boundary = self._tail + block[:FAILURE_OVERLAP]
+                self.storage_blocked |= GUARD_FAILURE in block or GUARD_FAILURE in boundary
+                self.tpm_failed |= TPM_FAILURE in block or TPM_FAILURE in boundary
+                self._tail = (self._tail + block[-FAILURE_OVERLAP:])[-FAILURE_OVERLAP:]
                 for part in block.splitlines(keepends=True):
                     # The extra byte rules out exact matches with trailing text.
                     self._line += part[:LIVE_LINE_LIMIT - len(self._line)].rstrip(b'\r\n')
@@ -507,9 +505,6 @@ def run_qmp(a, process, expected_start, performance=None):
         free_ram = available_mib()
         minimum = min(minimum, free_ram)
         low_memory = low_memory+1 if free_ram < 1024 else 0
-        if tpm_transport_failed(log):
-            reason = 'tpm-transport-failed'
-            break
         free = shutil.disk_usage(a.vm).free
         minimum_free = min(free, minimum_free)
         transition = storage_transition(free, allocated, storage_paused)
@@ -518,6 +513,9 @@ def run_qmp(a, process, expected_start, performance=None):
             stop_detail = 'host-ram' if low_memory >= 3 else 'host-storage'
             break
         live_stderr.update(log)
+        if live_stderr.tpm_failed:
+            reason = 'tpm-transport-failed'
+            break
         if live_stderr.storage_blocked:
             reason = 'storage-write-blocked'
             break
@@ -765,6 +763,10 @@ def run_qmp(a, process, expected_start, performance=None):
     final_stderr = log.read_bytes()
     if GUARD_FAILURE in final_stderr:
         reason = 'storage-write-blocked'
+    elif TPM_FAILURE in final_stderr:
+        # The process may have exited between polls. Never classify a reset
+        # alongside a failed TPM transport as permission for a fresh boot.
+        reason = 'tpm-transport-failed'
     elif d3d and any(line.startswith(system_graphics.FAILURE) for line in final_stderr.splitlines()):
         reason = 'display-failed'
     elif d3d and reason == 'guest-exited' and not display_ready:
