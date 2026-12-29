@@ -156,6 +156,19 @@ class DesktopSessionTests(unittest.TestCase):
         self.gui.assert_not_called()
         self.run_vm.assert_not_called()
 
+    def test_resource_stop_reports_cause_without_paths(self):
+        for detail, expected in [('host-storage', '20 GiB reserve'), ('host-ram', 'host RAM'),
+                                 ('private info', 'host resource guard')]:
+            text = io.StringIO()
+            with self.subTest(detail=detail), contextlib.redirect_stderr(text), \
+                    patch.object(desktop, 'run', side_effect=desktop.lab.ResourceGuardStop(detail)):
+                code = desktop.main(['--profile', str(self.args.profile), '--profile-pin', '0'*64,
+                                     '--manager', str(self.args.manager), '--manager-pin', 'f'*64])
+                self.assertEqual(code, 1)
+                self.assertIn(expected, text.getvalue())
+                self.assertNotIn('private info', text.getvalue())
+                self.assertNotIn(str(self.root), text.getvalue())
+
     def simulate(self):
         self.review = self.stack.enter_context(patch.object(desktop, 'review', return_value=self.vm))
         self.stack.enter_context(patch.object(desktop.sys, 'version_info', (3, 14)))

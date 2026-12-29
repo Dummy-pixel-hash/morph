@@ -8,7 +8,7 @@ Open the supervisor with the reviewed arguments below, or save that command in a
 
 This profile has **no network or clipboard**, two ARM64 vCPUs, 4 GiB guest RAM, D3D11 presentation, focused input and a 60-minute limit. Use **Start → Power → Shut down** inside Windows before the deadline. A guest restart ends this session; start again manually. Closing the viewer twice is a forced stop, not a Windows shutdown. Keep the supervisor running until Windows exits.
 
-The Start workflow has been tested with simulated inventory and a mocked boot controller, not a live Windows boot. No clipboard or network options are inherited from other desktop sessions.
+A supervised disk-only trial on December 29 reached the first D3D11 frame and armed local input. The storage watchdog then stopped the VM when free space fell below the 20 GiB host reserve. This was not a clean Windows shutdown or a verified desktop login. The check before launch does not reserve space: leave headroom for other host activity. No clipboard or network options are inherited from other desktop sessions.
 
 ## One-time local setup
 

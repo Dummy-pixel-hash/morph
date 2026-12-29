@@ -54,6 +54,27 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+class ResourceGuardStop(RuntimeError):
+    """A protection stopped the guest, even if the launcher exited nonzero."""
+    def __init__(self, detail):
+        self.detail = detail if detail in ('host-storage', 'host-ram') else 'unknown'
+        super().__init__('Resource guard stopped VM: ' + self.detail)
+
+
+def launcher_guard(exit_code, stderr):
+    # The Rust watchdog can terminate the job between controller polls. Only
+    # classify the launcher's actual failure message, never an arbitrary exit.
+    if exit_code != 1:
+        return None
+    prefix = b'morph: QEMU launch or resource enforcement: '
+    for line in reversed(stderr.splitlines()):
+        if line.startswith(prefix + b'VM stopped by host storage reserve watchdog: '):
+            return 'host-storage'
+        if line == prefix + b'VM stopped after three consecutive critical host RAM samples (<512 MiB)':
+            return 'host-ram'
+    return None
+
+
 def required_free_bytes(allocated):
     require(type(allocated) is int and 0 <= allocated <= CAPACITY, 'Unexpected allocation')
     # Match src/storage/dynamic.rs. Setup gets a larger initial budget than
@@ -822,6 +843,7 @@ def run_qmp(a, process, expected_start, performance=None):
     reader.join(timeout=5)
     require(not reader.is_alive(), 'QMP stream did not close after launcher exit')
     final_stderr = log.read_bytes()
+    watchdog = launcher_guard(exit_code, final_stderr)
     if GUARD_FAILURE in final_stderr:
         reason = 'storage-write-blocked'
     elif TPM_FAILURE in final_stderr:
@@ -830,6 +852,8 @@ def run_qmp(a, process, expected_start, performance=None):
         reason = 'tpm-transport-failed'
     elif d3d and any(line.startswith(system_graphics.FAILURE) for line in final_stderr.splitlines()):
         reason = 'display-failed'
+    elif watchdog and reason in ('guest-exited', 'resource-guard'):
+        reason, stop_detail = 'resource-guard', watchdog
     elif d3d and reason == 'guest-exited' and not display_ready:
         reason = 'display-unconfirmed'
     elif ram_paused and reason == 'deadline':
@@ -983,6 +1007,8 @@ def boot_once(a, previous=None):
         except OSError:
             print('Performance report could not be written', file=sys.stderr)
     print(json.dumps(record), flush=True)
+    if record['reason'] == 'resource-guard':
+        raise ResourceGuardStop(record['stop_detail'])
     require(record['exit'] == 0, 'Launcher failed; the captured result is not a successful boot')
     require(record['gate_verified'], 'Clock gate changed during boot')
     if a.iso:
@@ -994,8 +1020,6 @@ def boot_once(a, previous=None):
             raise RuntimeError('Clipboard setup failed; VM stopped without fallback')
         if record['reason'] == 'network-setup-failed':
             raise RuntimeError('Network setup failed; VM stopped without fallback')
-        if record['reason'] == 'resource-guard':
-            raise RuntimeError('Resource guard stopped VM: ' + record['stop_detail'])
         require(record['guest_restart'] or record['guest_shutdown'] or record['reason'] == 'operator-stop',
                 'Disk boot ended without a verified guest restart, shutdown or reviewed stop')
     return record

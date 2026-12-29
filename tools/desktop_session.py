@@ -156,6 +156,12 @@ def main(argv=None):
         parser.error('missing manager')
     try:
         print(run(args))
+    except lab.ResourceGuardStop as error:
+        message = {'host-storage': 'VM stopped to protect host disk space. Free space on the managed '
+                                  'volume before restarting. Keep extra space above the 20 GiB reserve.',
+                   'host-ram': 'VM stopped to protect host RAM. Close unused host apps before restarting.'}
+        print(message.get(error.detail, 'VM stopped by a host resource guard.'), file=sys.stderr)
+        return 1
     except (inputs.Blocked, ValueError, RuntimeError, OSError, subprocess.SubprocessError,
             RecursionError, TypeError, KeyError, OverflowError, struct.error) as error:
         # Keep CLI errors free of private profile data, local paths and QMP output.

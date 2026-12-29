@@ -60,6 +60,19 @@ class LiveStderrTests(unittest.TestCase):
 
 
 class ResourceTests(unittest.TestCase):
+    def test_rust_resource_watchdog_can_win_the_race_with_live_polling(self):
+        prefix = b'morph: QEMU launch or resource enforcement: '
+        disk = prefix + (b'VM stopped by host storage reserve watchdog: Insufficient storage: '
+                         b'19683 MiB free; 20480 MiB required including 20 GiB reserve\r\n')
+        ram = prefix + b'VM stopped after three consecutive critical host RAM samples (<512 MiB)\n'
+        self.assertEqual(lab.launcher_guard(1, b'other\n' + disk), 'host-storage')
+        self.assertEqual(lab.launcher_guard(1, ram), 'host-ram')
+        self.assertIsNone(lab.launcher_guard(0, disk))
+        self.assertIsNone(lab.launcher_guard(1, b'other ' + disk))
+        self.assertIsNone(lab.launcher_guard(1, prefix + b'unknown failure'))
+        self.assertEqual(str(lab.ResourceGuardStop('host-storage')),
+                         'Resource guard stopped VM: host-storage')
+
     def test_incremental_system_admission(self):
         gib = 1024**3
         self.assertEqual(lab.required_free_bytes(0), 52 * gib)
