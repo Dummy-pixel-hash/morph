@@ -105,6 +105,27 @@ class DesktopSessionTests(unittest.TestCase):
                 self.assertEqual((a.iso, a.maximum_seconds, a.max_restarts), (None, 3600, 0))
                 self.assertNotIn('--diagnostic-tcg', cmd)
 
+    def test_one_boot_selector_requires_independent_firmware_qualification(self):
+        profile = self.options_profile()
+        choice = desktop.options.Selection('1920x1080')
+        with self.assertRaises(ValueError):
+            desktop.session_args(profile, self.vm, self.root, choice)
+        with patch.object(desktop.options, 'QUALIFIED_SELECTORS', {desktop.CODE}):
+            for mode in desktop.options.WIDE_MODES[1:]:
+                a = desktop.session_args(profile, self.vm, self.root, desktop.options.Selection(mode))
+                self.assertFalse(a.firmware_menu)
+                cmd = desktop.lab.binary_recipe(a, (11, 12), [])
+                self.assertEqual(cmd[cmd.index('--experimental-display-mode')+1], mode)
+                self.assertNotIn('--experimental-firmware-menu', cmd)
+            for change in (dict(display_mode='640x480,file=x'),
+                           dict(iso='setup.iso', native_d3d11=False, graphics_stats=False),
+                           dict(native_view=False, native_d3d11=False, graphics_stats=False),
+                           dict(firmware_menu=True), dict(handoff=None)):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'Unqualified'):
+                    desktop.lab.binary_recipe(NS(**(vars(a) | change)), (11, 12), [])
+        with self.assertRaisesRegex(RuntimeError, 'Unqualified'):
+            desktop.lab.binary_recipe(a, (11, 12), [])
+
     def test_reject_wrong_version_target_or_capabilities(self):
         profile = self.options_profile(network_capability='off', clipboard_helper_pin='off')
         token = f'MORPH_START_V2 {self.name} default 0 0 0\n'.encode()

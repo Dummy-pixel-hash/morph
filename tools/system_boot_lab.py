@@ -356,6 +356,13 @@ def binary_recipe(a, handles, binding):
         '--experimental-tpm-pipes', *map(str, handles), *binding,
     ])
     d3d, stats = system_graphics.options(a)
+    display_mode = getattr(a, 'display_mode', None)
+    if display_mode is not None:
+        import desktop_options
+        require(desktop_options.direct_selector() and display_mode in desktop_options.WIDE_MODES[1:]
+                and a.native_view and not a.iso and not a.firmware_menu and a.handoff,
+                'Unqualified firmware display request')
+        command.extend(['--experimental-display-mode', display_mode])
     if getattr(a, 'native_view', False):
         require(not a.iso, 'Native display preview requires disk-only boot')
         command.append('--experimental-native-view')

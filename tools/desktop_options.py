@@ -6,10 +6,19 @@ import uuid
 
 import lab_prerequisites as inputs
 from engine_transition import pin, require
+from enroll_lab_keys import CODE
 
 # The installed CODE pin is the original three-mode RAMFB build. Do not infer
 # support for a wide table from the viewer, a saved choice or a firmware path.
 MODES = ('default', '640x480', '800x600', '1024x768')
+WIDE_MODES = MODES + ('1280x720', '1280x800', '1600x900', '1920x1080')
+# No wide image has passed hardware qualification. This list grants no new
+# firmware trust: the controller still requires its independent CODE pin.
+QUALIFIED_SELECTORS = frozenset()
+
+
+def direct_selector():
+    return CODE in QUALIFIED_SELECTORS
 
 @dataclass(frozen=True)
 class Selection:
@@ -28,7 +37,8 @@ def capabilities(profile):
 
 
 def validate(profile, mode, internet, clipboard, remember):
-    require(mode in MODES and internet in ('0', '1') and clipboard in ('0', '1')
+    modes = WIDE_MODES if direct_selector() else MODES
+    require(mode in modes and internet in ('0', '1') and clipboard in ('0', '1')
             and remember in ('0', '1'), 'Unsupported desktop choice')
     net, clip = capabilities(profile)
     require((internet == '0' or net == '1') and (clipboard == '0' or clip == '1'),

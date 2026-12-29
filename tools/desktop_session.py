@@ -85,8 +85,8 @@ def review(profile):
     system_graphics.check_build(profile.qemu, True, True, clipboard=clipboard)
     if optional:
         # A marker is only a compatibility check on an already pinned launcher.
-        require(b'menu=on,splash-time=10000' in profile.morph.read_bytes(),
-                'Launcher lacks the firmware menu')
+        marker = b'opt/org.morph/DisplayModeV1' if options.direct_selector() else b'menu=on,splash-time=10000'
+        require(marker in profile.morph.read_bytes(), 'Launcher lacks the display option')
         if profile.network_capability == 'ncm':
             lab.system_network.check_network_bundle(profile.qemu, profile.manifest, 'ncm')
         if clipboard:
@@ -103,7 +103,8 @@ def approved(manager, manager_pin, profile, preferences):
     command = [manager, 'manager', '--select-start', name]
     if preferences is not None:
         hints = options.saved(profile, preferences)
-        command = [manager, 'manager', '--select-options', name, options.capabilities(profile), *hints.fields()]
+        caps = options.capabilities(profile) + ('w' if options.direct_selector() else '')
+        command = [manager, 'manager', '--select-options', name, caps, *hints.fields()]
     with engine.locked_file(inputs.local(manager)):
         inputs.launcher(manager, manager_pin)
         result = subprocess.run(command, stdin=subprocess.DEVNULL,
@@ -133,7 +134,8 @@ def session_args(profile, vm, directory, choice=options.Selection()):
                            network='nat' if choice.internet else 'off', adapter='ncm' if choice.internet else None,
                            shared_clipboard=choice.clipboard,
                            clipboard_helper_pin=profile.clipboard_helper_pin if choice.clipboard else None,
-                           firmware_menu=choice.mode != 'default',
+                           firmware_menu=choice.mode != 'default' and not options.direct_selector(),
+                           display_mode=choice.mode if choice.mode != 'default' and options.direct_selector() else None,
                            native_view=True, native_d3d11=True, native_input=True, interactive=False,
                            graphics_stats=True, profile=False, maximum_seconds=3600, max_restarts=0)
 

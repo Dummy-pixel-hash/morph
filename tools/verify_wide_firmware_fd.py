@@ -124,8 +124,7 @@ def decompress_fv(data):
     return fv_section(memoryview(decoded), 0x17)  # EFI_SECTION_FIRMWARE_VOLUME_IMAGE
 
 
-def verify_fd(source, ffs, fd):
-    report = verify(source, ffs)
+def main_volume(fd):
     if len(fd) not in FD_SIZES or fd[:4] != bytes.fromhex('00040014'):
         raise ValueError('Unsupported FD: expected raw AArch64 ArmVirt QEMU_EFI.fd (2 or 3 MiB)')
     compact = memoryview(fd)[COMPACT_OFFSET:]
@@ -134,7 +133,12 @@ def verify_fd(source, ffs, fd):
     if (len(guided) < 20 or guided[:16] != LZMA
             or struct.unpack_from('<HH', guided, 16) != (24, 1)):
         raise ValueError('Unsupported GUID-defined section (expected simple processing-required LZMA)')
-    main_fv = decompress_fv(guided[20:])
+    return wrapper_offset, decompress_fv(guided[20:])
+
+
+def verify_fd(source, ffs, fd):
+    report = verify(source, ffs)
+    wrapper_offset, main_fv = main_volume(fd)
     driver_offset, driver = fv_file(main_fv, 'FVMAIN', DRIVER_GUID.bytes_le, 0x07)
     # GenFv encodes the state byte with the containing FV's erase polarity.
     # The walk already checked that byte; all other bytes must match the FFS.

@@ -251,6 +251,9 @@ fn update_guide(window: Window, request: &Request) -> bool {
         "default" if request.saved_mode >= request.modes().len() =>
             "The saved widescreen mode is unavailable. Firmware default leaves the current firmware setting as-is.".into(),
         "default" => "Firmware default leaves the current firmware setting as-is.".into(),
+        mode if request.wide => format!(
+            "Request {mode} for this boot only. Windows may choose a different mode."
+        ),
         mode => format!(
             "At startup press Esc or F2 → EFI Firmware Setup → Device Manager → OVMF Platform Configuration. Choose {mode} under Change Preferred Resolution for Next Boot, then Commit Changes and Exit."
         ),

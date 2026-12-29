@@ -42,6 +42,7 @@ jobs:
           test ! -e output
           test ! -L output
           python3 -B -m unittest discover -s tools -p test_ramfb_modes.py -v
+          python3 -B -m unittest discover -s tools -p test_display_choice.py -v
           python3 -B -m unittest discover -s tools -p test_verify_wide_firmware.py -v
       - name: Apply diagnostic variant
         working-directory: edk2
@@ -69,6 +70,7 @@ jobs:
               subprocess.run([sys.executable, '../tools/patch_sp804_edk2.py', '.'], check=True)
               if variant == 'sp804-secure-wide':
                   subprocess.run([sys.executable, '../tools/patch_ramfb_modes.py', '.'], check=True)
+                  subprocess.run([sys.executable, '../tools/patch_display_choice.py', '.'], check=True)
           elif variant != 'control':
               raise ValueError(variant)
           PY
@@ -121,6 +123,7 @@ jobs:
         if: matrix.variant == 'sp804-secure-wide'
         run: |
           PYTHONPATH=tools python3 -B -c 'from verify_wide_bundle import check_staging; check_staging("output")'
+          python3 -B tools/verify_display_choice.py output/QEMU_EFI.fd
           sha256sum output/SHA256SUMS
       - name: Upload diagnostic image
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
