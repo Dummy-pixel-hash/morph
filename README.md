@@ -36,7 +36,7 @@ In Windows PowerShell with GCC, replace `cc` with `gcc`, use `-o ncm-test.exe` a
 
 ## Build
 
-On Windows ARM64, use native stable Rust (MSVC, edition 2024), Visual Studio C++ tools for ARM64 and the Windows SDK:
+On Windows ARM64, use native stable Rust 1.88 or newer (`aarch64-pc-windows-msvc`), Visual Studio C++ tools for ARM64 and the Windows SDK with `WinHvPlatform.lib`:
 
 ```powershell
 cargo build --locked --offline --release
