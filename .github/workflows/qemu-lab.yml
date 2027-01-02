@@ -183,6 +183,10 @@ jobs:
           if [[ -f MORPHCLP.EXE ]]; then
             mkdir guest-tools
             cp MORPHCLP.EXE tools/morph_clip_guest.c tools/morph_clipboard.h tools/morph_clip_exchange.inc tools/morph_clip_startup.inc guest-tools/
+            cp LICENSES/GPL-2.0.txt guest-tools/COPYING
+            printf '%s\n' 'MORPH text sharing helper (GPL-2.0-or-later). See COPYING.' \
+              'Rebuild in a Windows CLANGARM64 shell from this directory:' \
+              'clang -std=c11 -O2 -s -static -Wall -Wextra -Werror morph_clip_guest.c -lhid -lcfgmgr32 -luser32 -ladvapi32 -o MORPHCLP.EXE' > guest-tools/README.txt
             (cd guest-tools && sha256sum MORPHCLP.EXE > SHA256SUMS)
           fi
           tar --exclude=.git --exclude=build -czf qemu-corresponding-source.tar.gz -C qemu .

@@ -18,7 +18,7 @@ MORPH is an **experimental, source-only** toolkit for running ARM64 virtual mach
 | --- | --- |
 | Two hardware-virtualized ARM64 CPUs, 4 GiB RAM, 64 GiB sparse NVMe, controlled cold restarts | One demonstrated configuration. Clock checks can require retries and memory pressure can pause the VM. |
 | Secure Boot enforcement in WinPE, persistent software TPM 2.0 with encrypted state | Separate firmware, enrolled keys, TPM worker and verified builds required. Not a certified sandbox. |
-| Win32 keyboard and mouse, fullscreen, hardware D3D11/DXGI host presentation | Sluggish interaction at 800×600. No guest Direct3D acceleration or physical GPU passthrough. |
+| Win32 keyboard and mouse, fullscreen, hardware D3D11/DXGI host presentation | Sluggish interaction at 800×600. No guest audio, guest Direct3D acceleration or physical GPU passthrough. |
 | Experimental USB CDC-NCM Ethernet with opt-in IPv4 NAT | Offline by default. DNS and web requests can be inconsistent. |
 
 The [VM manager](docs/manager.md) is read-only by default. A separate [desktop supervisor](docs/desktop-session.md) offers a Start button for an already installed, pinned lab VM. [Two-way text sharing](docs/graphics/text-paste.md) has synthetic tests, not end-to-end guest verification. There is **no installer or downloadable VM**, and no established near-native performance benchmark.
@@ -79,6 +79,6 @@ Use trusted guests only. Networking and clipboard sharing cross trust boundaries
 
 ## License
 
-The Rust launcher is [MIT-licensed](LICENSE). File-specific SPDX terms apply, including GPL-2.0-or-later on marked QEMU integrations, the guest helper and fixtures. External components have their own licenses. Supply your own licensed media; no Windows images, firmware or QEMU binaries are included.
+The Rust launcher is [MIT-licensed](LICENSE). File-specific SPDX terms apply. Marked QEMU integrations, the guest helper and fixtures are licensed under the [GNU GPL version 2](LICENSES/GPL-2.0.txt) or, at your option, any later version. External components have their own licenses. Supply your own licensed media; no Windows images, firmware or QEMU binaries are included.
 
 MORPH builds on [QEMU](https://www.qemu.org/), [Microsoft WHPX](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform), [TianoCore EDK2](https://github.com/tianocore/edk2), [libtpms](https://github.com/stefanberger/libtpms) and [libslirp](https://gitlab.freedesktop.org/slirp/libslirp).

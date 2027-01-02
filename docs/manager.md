@@ -17,10 +17,10 @@ The standalone manager does not take VM locks, report running state, read disk c
 
 ## Desktop session consent
 
-For a [desktop session](desktop-session.md), use the supervisor:
+For a [desktop session](desktop-session.md), use the supervisor with native Windows Python 3.13 or newer. If `python` points to an older interpreter, use the [version selection instructions](desktop-session.md#one-time-local-setup).
 
 ```text
-py -3.14 -B tools/desktop_session.py --profile <file> --profile-pin <sha256> --manager <exe> --manager-pin <sha256>
+python -B tools/desktop_session.py --profile <file> --profile-pin <sha256> --manager <exe> --manager-pin <sha256>
 ```
 
 For an offline V1 profile, the supervisor verifies the pinned profile and calls `morph manager --select-start <vm-name>` for one exact `win11-lab-[a-z0-9-]{1,32}` name. This internal mode alone never boots anything. It shows the target and a fixed offline session: 2 vCPUs, 4 GiB RAM, D3D11, local input, 60 minutes, no automatic restarts.

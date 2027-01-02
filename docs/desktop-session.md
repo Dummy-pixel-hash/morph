@@ -16,7 +16,7 @@ Only the V2 and V3 options dialogs present these controls. They apply to the nam
 
 - **Preferred firmware resolution**: leave **Firmware default** to keep the current guest setting. Choosing 640×480, 800×600 or 1024×768 requests a ten-second firmware menu on this start. It does **not** write a resolution into the installed firmware. Focus the viewer, press **Esc** or **F2** at startup and follow the [firmware instructions](graphics/widescreen.md#pick-a-firmware-mode-on-a-later-authorized-boot). After saving a mode in firmware, return the manager to **Firmware default** to skip the menu. Fullscreen (`Ctrl+Alt+Enter`) only scales the image. 1080p requires separate firmware qualification.
 - **Allow Internet**: attaches one [CDC-NCM adapter with outbound IPv4 NAT](network-lab.md). Reachable LAN and VPN services may also be accessible. No port forwarding. Unchecked means no virtual NIC.
-- **Share text both ways with Ctrl+C / Ctrl+V** (V3): checking this box before Start is the host consent. In guest Windows, open **MORPH TOOLS → SHARE.EXE** once, optionally enable **Start at sign-in**, and choose **Connect** each session. See [direct clipboard](graphics/text-paste.md) for removal and limits. A saved hint cannot enable it.
+- **Share text both ways with Ctrl+C / Ctrl+V** (V3): checking this box before Start is the host consent. In guest Windows, open **MORPH TOOLS → SHARE.EXE**. Keep the viewer focused when choosing **Connect** and until **Text sharing ON** appears. Switching away can use up the one-time approval. A retry may require **Share text both ways…** from the host viewer’s title bar. See [direct clipboard](graphics/text-paste.md) for troubleshooting and optional sign-in startup. A saved hint cannot enable it.
 - **Allow two-way clipboard** (V2): offers the USB text device and a pinned read-only helper. In Windows, open **This PC → MORPH TOOLS → SHARE.EXE**. Approve in the guest and on the host. On older viewers, right-click the viewer title bar and choose **Share text both ways…**. Wait for **Text sharing ON** before copying new text. [Limits and troubleshooting](graphics/text-paste.md). This is independent of networking.
 - **Remember these options**: saves the resolution selection and hints about previously checked sharing options in a private `morph-<profile-pin>.prefs` beside the profile, after approval and resource checks. Both sharing boxes still start unchecked. Starting with **Remember** unchecked clears previous hints. Cancel changes nothing. A new profile digest starts fresh. This file is not an authorization token or a source of launch arguments.
 
@@ -50,16 +50,16 @@ For direct text sharing, use a new `MORPH-DESKTOP-3` profile with the same field
 
 Use the original ISO Setup result, **not** a disk-only result. `vars` is the enrolled template, never the VM's writable flash. Obtain the [component pins](lab-prerequisites.md) and receipt from trusted build and transition records. Review the profile's exact bytes and store its digest and the manager executable digest independently. Do not calculate fresh expected values on every start. Keep the profile, command and logs private.
 
-From the repository root, first check the inputs without executing the manager or launcher:
+From the repository root, first check the inputs without executing the manager or launcher. Use `python --version` to confirm that `python` selects your native Windows Python 3.13 or newer. Otherwise replace `python` in both commands with the appropriate launcher command, such as `py -3.13` or `py -3.14`.
 
 ```powershell
-py -3.14 -B tools/desktop_session.py --profile $Profile --profile-pin $ProfilePin --check-only
+python -B tools/desktop_session.py --profile $Profile --profile-pin $ProfilePin --check-only
 ```
 
 Then, only for an authorized launch, supply the absolute path to the separate manager and its pin:
 
 ```powershell
-py -3.14 -B tools/desktop_session.py --profile $Profile --profile-pin $ProfilePin --manager $Manager --manager-pin $ManagerPin
+python -B tools/desktop_session.py --profile $Profile --profile-pin $ProfilePin --manager $Manager --manager-pin $ManagerPin
 ```
 
 `--check-only` verifies the profile, supplied component packages and original handoff against the approved binding. It does not prove the VM is bootable or check available resources. The supervisor rejects additional fields, duplicate keys, wrong or missing pins, unfinished engine transitions and unexpected manager responses. After approval the existing [disk-only controller](system-boot-lab.md) still enforces resource gates, identity, TPM restore, clock admission and storage guards. A failed check never silently changes profile or switches engines. Session records and logs under `target/desktop-sessions/` are private. Keep the checkout and local packages trusted: this is not isolation from another application running as the same user.
